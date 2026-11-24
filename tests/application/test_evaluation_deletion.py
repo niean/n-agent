@@ -41,6 +41,7 @@ from app.application.evaluation_deletion import (
 from app.domain.evaluation.errors import (
     EvaluationConflictError,
     EvaluationDeletionConflictError,
+    EvaluationNotFoundError,
 )
 from app.domain.evaluation.models import EvaluatorDefinition, EvaluationValue
 from app.infrastructure.evaluation.store import SQLiteEvaluationStore
@@ -1367,10 +1368,12 @@ def _column_names(db_path, table: str) -> set[str]:
 
 
 class TestSchemaV5Migration:
-    async def test_v5_migration_adds_result_id_preserving_rows(self, tmp_path):
+    async def test_v9_reset_recreates_deletion_tasks_with_result_id(
+        self, tmp_path
+    ):
         db_path = tmp_path / "evaluations.db"
         store = SQLiteEvaluationStore(str(db_path))
-        task_id = await store.save_deletion_task(
+        await store.save_deletion_task(
             {
                 "sink": "langfuse",
                 "subject_kind": "result",
@@ -1383,11 +1386,10 @@ class TestSchemaV5Migration:
 
         reopened = SQLiteEvaluationStore(str(db_path))
         assert "result_id" in _column_names(db_path, "evaluation_deletion_tasks")
-        # 旧任务行保留（v5 列对旧行为 NULL——DROP COLUMN 丢弃列数据）
-        task = await reopened.get_deletion_task(task_id)
-        assert task["external_id"] == "lf-1"
-        assert task["result_id"] is None
-        # v5 后新登记的任务持久 result_id
+        # v9 重置：旧账本历史清空，旧任务行不保留
+        with pytest.raises(EvaluationNotFoundError):
+            await reopened.get_deletion_task("any-legacy-task")
+        # v9 后新登记的任务持久 result_id
         new_task_id = await reopened.save_deletion_task(
             {
                 "sink": "langfuse",
@@ -1412,22 +1414,20 @@ class TestSchemaV5Migration:
             results = list(pool.map(lambda _: _open(), range(2)))
         assert all("result_id" in cols for cols in results)
 
-    async def test_v8_schema_version_recorded(self, tmp_path):
+    async def test_current_schema_version_recorded(self, tmp_path):
         db_path = tmp_path / "evaluations.db"
         store = SQLiteEvaluationStore(str(db_path))
-        # schema v7（results 增 evaluation_trace_id/span_id、samples 增
-        # cohort）+ v8（definition usage 表 + feedback 完整线程唯一索引）：
-        # 版本行随 SCHEMA_VERSION 单一权威（旧行仅存在于旧库迁移路径，
-        # 新库只落当前版本行）
-        assert store.SCHEMA_VERSION == 8
+        # schema 版本行随 SCHEMA_VERSION 单一权威（旧行仅存在于旧库重置
+        # 路径，新库只落当前版本行）
+        assert store.SCHEMA_VERSION == 9
         with sqlite3.connect(str(db_path)) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
             row = conn.execute(
                 "SELECT name FROM evaluation_schema_migrations "
-                "WHERE version = 8"
+                "WHERE version = 9"
             ).fetchone()
         assert row is not None
-        assert "definition-usage" in row[0]
+        assert row[0] == "v9-multi-target-kind"
 
     async def test_v5_migration_creates_jobs_sample_id_index(self, tmp_path):
         """Mi2：v5 迁移补 idx_jobs_sample_id（新库由 SCHEMA_SQL 建全，

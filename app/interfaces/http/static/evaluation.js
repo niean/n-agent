@@ -303,6 +303,15 @@
     return el('span', 'badge badge--' + badgeVariant(status), status || '-');
   }
 
+  // 目标类型统一文本渲染（multi_target）：聚合行/详情/目录的 target_kind
+  // 为成员数组，以“成员, 成员”文本展示；兼容旧标量与空值。成员按
+  // 字符串过滤，脏数据（嵌套数组/对象/空串）不进入渲染
+  function targetKindText(value) {
+    const kinds = (Array.isArray(value) ? value : (value ? [value] : []))
+      .filter((kind) => typeof kind === 'string' && kind.trim());
+    return kinds.length ? kinds.join(', ') : '-';
+  }
+
   // 共享表格构建（与 observations-otel.js 同款 document-table 组件）。
   // headers 允许字符串或 { label, numeric?, tip? }；numeric 为唯一数值列
   // 声明，纯文本数值单元格右对齐并经 formatNumber 千分位；Node 单元格
@@ -928,8 +937,8 @@
   // 共享类，不新增 CSS 文件）；标签文本复用 evaluations-filter__label
   // （共享类显式声明字号 token，不依赖 body 继承）。label 挂
   // evaluations-checkbox-label：覆盖全局 label 的 flex-direction:column
-  // （styles.css 全局规则会把 checkbox 与文本压成上下两行），恢复行内
-  // 水平居中对齐。
+  // （styles.css 全局规则会把 checkbox 与文本压成上下两行），名称在左、
+  // checkbox 在右，文本 span 撑满剩余宽度使同列 checkbox 右缘垂直对齐。
   function buildSessionSourceCheckboxGroup(checkedValues) {
     const group = el('div');
     group.setAttribute('role', 'group');
@@ -944,7 +953,8 @@
       input.name = 'evaluation_session_source_allowlist';
       input.value = value;
       input.checked = checkedValues.includes(value);
-      item.append(input, el('span', 'evaluations-filter__label', label));
+      // 名称在前、checkbox 在后；点击 label 文本仍可切换勾选
+      item.append(el('span', 'evaluations-filter__label', label), input);
       group.appendChild(item);
       inputs.push(input);
     });
@@ -1856,6 +1866,13 @@
     } catch (_) { return '无法展示'; }
   }
 
+  // 数值型评分统一保留两位小数，仅用于展示。
+  function formatScoreValue(value) {
+    if (value === undefined || value === null) return '-';
+    if (Number.isFinite(value)) return value.toFixed(2);
+    return safeDetailText(value);
+  }
+
   function isBlankDetailValue(value) {
     return value === null || value === undefined
       || (typeof value === 'string' && value.trim() === '');
@@ -1898,7 +1915,7 @@
     if (status === 'value') {
       const gateText = passed === true ? '通过' : passed === false ? '不通过' : '无门禁判定';
       const valueText = isBlankDetailValue(result.typed_value)
-        ? '-' : safeDetailText(result.typed_value);
+        ? '-' : formatScoreValue(result.typed_value);
       sections.push('判定值：' + valueText + '；门禁判定：' + gateText);
     }
     if (!isBlankDetailValue(result.explanation)) {
@@ -1946,17 +1963,11 @@
   });
   // 专用视图固定 target_kind（spec-261119）：视图身份即类型，不计为用户
   // 筛选；普通 results/experiment-results 不应用锁定
-  const LOCKED_RESULTS_TARGET_KIND = {
-    'session-scores': 'session_feedback',
-    'run-scores': 'agent_run',
-  };
   const resultFiltersByView = {
     results: defaultResultsFilters(),
     'experiment-results': { ...defaultResultsFilters(), experiment_id: '' },
-    'session-scores': { ...defaultResultsFilters(),
-      target_kind: LOCKED_RESULTS_TARGET_KIND['session-scores'] },
-    'run-scores': { ...defaultResultsFilters(),
-      target_kind: LOCKED_RESULTS_TARGET_KIND['run-scores'] },
+    'session-scores': { created_from: '', created_to: '' },
+    'run-scores': defaultResultsFilters(),
   };
   let resultsFilters = resultFiltersByView.results;
   let experimentResultExperiments = null;
@@ -1980,23 +1991,9 @@
 
   async function renderResults(body, token) {
     body.textContent = '';
-    // 会话评分专用视图（spec-261119）按视图身份锁定 target_kind：
-    // seq 按视图独立递增，锁定类型在请求构造前强制覆盖，不依赖筛选状态。
-    // run-scores 已切换独立端点 renderRunScores（plan-261124 T7），不再
-    // 进入本函数。
-    const viewAtStart = currentView;
-    const seqKey = viewAtStart === 'session-scores' ? viewAtStart : 'results';
+    const seqKey = 'results';
     const seq = ++viewRequestSeq[seqKey];
-    const lockedKind = LOCKED_RESULTS_TARGET_KIND[viewAtStart] || '';
     const experimentView = currentView === 'experiment-results';
-    // 会话评分视图头部操作区挂「评估配置」入口（spec-261119）：renderResults
-    // 为 results/experiment-results/session-scores 共享 renderer，按钮只在
-    // session-scores 出现；先清空再追加，防筛选重绘重复叠加。
-    if (viewAtStart === 'session-scores' && body.evaluationsHeaderActions) {
-      body.evaluationsHeaderActions.textContent = '';
-      body.evaluationsHeaderActions.appendChild(actionButton('评估配置', () =>
-        openSessionEvalConfigModal(() => renderResults(body, renderToken))));
-    }
     const wrap = el('div', 'evaluations-results');
     body.appendChild(wrap);
 
@@ -2042,15 +2039,13 @@
     defIdInput.value = resultsFilters.definition_id;
     defIdInput.placeholder = 'DefinitionKey（如 kb.recall_at_5）';
     bindResultsFilter(defIdInput, 'definition_id', true);
-    // 目标类型下拉仅在非锁定视图渲染；锁定视图的类型即视图身份，不提供
-    // 切换入口（spec-261119）。评分明细下拉补全 session_feedback。
-    const kindSelect = lockedKind ? null : selectControl('results_target_kind', [
+    const kindSelect = selectControl('results_target_kind', [
       ['', '全部目标'],
       ['agent_run', 'agent_run'],
       ['retrieval', 'retrieval'],
       ['session_feedback', 'session_feedback'],
     ], resultsFilters.target_kind);
-    if (kindSelect) bindResultsFilter(kindSelect, 'target_kind', false);
+    bindResultsFilter(kindSelect, 'target_kind', false);
     const provenanceSelect = selectControl('results_provenance', [
       ['', '全部来源'],
       ['automatic', 'automatic'],
@@ -2068,7 +2063,7 @@
       filterControl('开始时间', createdFromInput),
       filterControl('结束时间', createdToInput),
     );
-    if (kindSelect) filterRow.append(filterControl('目标类型', kindSelect));
+    filterRow.append(filterControl('目标类型', kindSelect));
     filterRow.append(
       filterControl('DefinitionKey', defIdInput),
       filterControl('来源', provenanceSelect),
@@ -2092,8 +2087,6 @@
     showLoading(dataBody, '评估结果加载中...');
 
     const params = resultsQueryParams();
-    // 锁定视图以映射覆盖请求类型：筛选状态被意外改写也不影响请求目标
-    if (lockedKind) params.target_kind = lockedKind;
     const hadCursor = !!params.cursor;
     let data;
     try {
@@ -2143,20 +2136,12 @@
       },
     });
     if (!items.length) {
-      // 空态分支：空分页优先（保留上一页入口），其次按有无"用户筛选"给
-      // 下一步；锁定视图的固定 target_kind 是视图身份不计入用户筛选，
-      // 空数据给出类型语义提示（spec-261119）
-      const userFilterKeys = Object.keys(resultsFilters)
-        .filter((key) => !(lockedKind && key === 'target_kind'));
-      const hasUserFilter = userFilterKeys.some((key) => resultsFilters[key]);
+      const hasUserFilter = Object.values(resultsFilters).some(Boolean);
       if (resultsPageIndex > 0) {
         dataBody.appendChild(el('div', 'empty-state', '当前分页无结果，请返回上一页'));
       } else if (hasUserFilter) {
         dataBody.appendChild(el('div', 'empty-state',
           '暂无评估结果，可调整或清空筛选条件后重试。'));
-      } else if (lockedKind === 'session_feedback') {
-        dataBody.appendChild(el('div', 'empty-state',
-          '暂无会话评分，会话人评提交后将展示在此处。'));
       } else {
         dataBody.appendChild(el('div', 'empty-state',
           '暂无评估结果，评估作业完成后结果将展示在此处。'));
@@ -2172,7 +2157,7 @@
       resultSessionCell(item, sessionTitles),
       resultExperimentCell(item.experiment_id),
       item.metric_name,
-      item.typed_value === undefined || item.typed_value === null ? '-' : String(item.typed_value),
+      formatScoreValue(item.typed_value),
       statusBadge(resultState(item)),
       item.provenance,
       formatTime(item.created_at),
@@ -2227,77 +2212,117 @@
   }
 
   // ------------------------------------------------------------------
-  // 运行评分视图（plan-261124 T7）：run 粒度独立端点 /chat/evaluations/
-  // run-scores。与 renderResults 同构（筛选/游标分页/过期防护/空态），
-  // 差异：无目标类型下拉（类型即视图身份）、八项白名单请求参数、5 列
-  // 表格 + run 级详情弹窗（复用列表已加载 sessionTitles，零额外请求）。
-  // ------------------------------------------------------------------
-
-  // run-scores 请求/空态判定白名单：不含 target_kind（端点固定 run 粒度，
-  // 锁定类型不得外发）；definition_version 预留给后续版本筛选。
+  const SCORE_DATE_FILTERS = ['created_from', 'created_to'];
   const RUN_SCORES_FILTER_KEYS = [
-    'definition_id', 'definition_version', 'provenance', 'status',
-    'created_from', 'created_to',
+    ...SCORE_DATE_FILTERS, 'definition_id', 'definition_version', 'provenance', 'status',
   ];
 
-  async function renderRunScores(body, token) {
+  const SCORE_METRIC_LABELS = {
+    'agent.answer_relevance': '回答相关度',
+    'agent.answer_faithfulness': '回答忠实度',
+    'agent.task_success': '任务成功',
+    'agent.tool_contract': '工具契约',
+  };
+  const COMPOSITE_STATUS_LABELS = {
+    value: '有值',
+    error: '评估失败',
+    insufficient: '证据不足',
+    pending: '评估中',
+    not_applicable: '不适用',
+    unscored: '未评分',
+  };
+
+  function scoreWeightTip(weights) {
+    const entries = Object.entries(weights || {})
+      .map(([name, weight]) => (SCORE_METRIC_LABELS[name] || name) + ' ' + weight + '%');
+    return entries.length ? '运行权重：' + entries.join('、') + '。' : '';
+  }
+
+  function compositeStatusLabel(status) {
+    return COMPOSITE_STATUS_LABELS[status] || COMPOSITE_STATUS_LABELS.unscored;
+  }
+
+  function compositeScoreCell(score, isSession) {
+    const cell = el('div');
+    if (score && score.status === 'value' && Number.isFinite(score.value)) {
+      cell.textContent = formatScoreValue(score.value);
+    } else {
+      cell.appendChild(statusBadge(compositeStatusLabel(score && score.status)));
+    }
+    if (isSession && score) {
+      const coverage = Number.isInteger(score.total_runs)
+        ? '已评分 ' + score.scored_runs + '/' + score.total_runs
+        : '覆盖率未知';
+      cell.appendChild(document.createTextNode('（' + coverage + '）'));
+    }
+    return cell;
+  }
+
+  async function renderOnlineScores(body, token) {
     body.textContent = '';
-    const seqKey = 'run-scores';
-    const seq = ++viewRequestSeq[seqKey];
+    const view = currentView;
+    const isSession = view === 'session-scores';
+    const seq = ++viewRequestSeq[view];
+    const isCurrent = () => token === renderToken && seq === viewRequestSeq[view];
+    const reload = () => renderOnlineScores(body, renderToken);
+    const filters = resultFiltersByView[view];
+    const filterKeys = isSession ? SCORE_DATE_FILTERS : RUN_SCORES_FILTER_KEYS;
+    if (isSession && body.evaluationsHeaderActions) {
+      body.evaluationsHeaderActions.textContent = '';
+      body.evaluationsHeaderActions.appendChild(actionButton('评估配置', () =>
+        openSessionEvalConfigModal(reload)));
+    }
     const wrap = el('div', 'evaluations-results');
     body.appendChild(wrap);
-    // 持久筛选对象清除锁定字段：resultFiltersByView 初始化播种时保留
-    // LOCKED_RESULTS_TARGET_KIND['run-scores']（锁定口径占位），本视图随后
-    // 剥离该字段——请求与 hasUserFilter 均不把 target_kind 当作筛选键。
-    const filters = resultFiltersByView['run-scores'];
-    delete filters.target_kind;
 
-    // 筛选区：时间范围/DefinitionKey/来源/状态（无目标类型下拉，与
-    // renderResults 锁定分支一致）；变更任一过滤重置游标栈并重渲染。
     const filterRow = filterBar();
-    const bindRunFilter = (control, key, trim) => {
+    const bindScoreFilter = (control, key, trim) => {
       control.addEventListener('change', () => {
         const raw = String(control.value || '');
         filters[key] = trim ? raw.trim() : raw;
         resetResultsPaging();
-        renderRunScores(body, renderToken);
+        reload();
       });
     };
     const createdFromInput = document.createElement('input');
     createdFromInput.name = 'results_created_from';
     createdFromInput.value = filters.created_from;
     createdFromInput.placeholder = '开始时间（ISO，如 2026-11-05T00:00:00Z）';
-    bindRunFilter(createdFromInput, 'created_from', true);
+    bindScoreFilter(createdFromInput, 'created_from', true);
     const createdToInput = document.createElement('input');
     createdToInput.name = 'results_created_to';
     createdToInput.value = filters.created_to;
     createdToInput.placeholder = '结束时间（ISO，不含该时刻）';
-    bindRunFilter(createdToInput, 'created_to', true);
-    const defIdInput = document.createElement('input');
-    defIdInput.name = 'results_definition_id';
-    defIdInput.value = filters.definition_id;
-    defIdInput.placeholder = 'DefinitionKey（如 kb.recall_at_5）';
-    bindRunFilter(defIdInput, 'definition_id', true);
-    const provenanceSelect = selectControl('results_provenance', [
-      ['', '全部来源'],
-      ['automatic', 'automatic'],
-      ['human', 'human'],
-    ], filters.provenance);
-    bindRunFilter(provenanceSelect, 'provenance', false);
-    const statusSelect = selectControl('results_status', [
-      ['', '全部状态'],
-      ['value', '有值'],
-      ['error', '评估失败'],
-      ['skipped', '跳过'],
-    ], filters.status);
-    bindRunFilter(statusSelect, 'status', false);
+    bindScoreFilter(createdToInput, 'created_to', true);
     filterRow.append(
       filterControl('开始时间', createdFromInput),
       filterControl('结束时间', createdToInput),
-      filterControl('DefinitionKey', defIdInput),
-      filterControl('来源', provenanceSelect),
-      filterControl('状态', statusSelect),
     );
+    if (!isSession) {
+      const defIdInput = document.createElement('input');
+      defIdInput.name = 'results_definition_id';
+      defIdInput.value = filters.definition_id;
+      defIdInput.placeholder = 'DefinitionKey（如 kb.recall_at_5）';
+      bindScoreFilter(defIdInput, 'definition_id', true);
+      const provenanceSelect = selectControl('results_provenance', [
+        ['', '全部来源'],
+        ['automatic', 'automatic'],
+        ['human', 'human'],
+      ], filters.provenance);
+      bindScoreFilter(provenanceSelect, 'provenance', false);
+      const statusSelect = selectControl('results_status', [
+        ['', '全部状态'],
+        ['value', '有值'],
+        ['error', '评估失败'],
+        ['skipped', '跳过'],
+      ], filters.status);
+      bindScoreFilter(statusSelect, 'status', false);
+      filterRow.append(
+        filterControl('DefinitionKey', defIdInput),
+        filterControl('来源', provenanceSelect),
+        filterControl('状态', statusSelect),
+      );
+    }
     wrap.appendChild(filterRow);
     // 数据容器独立于筛选区：Loading/错误/空态/重试只清 dataBody，
     // 不删除筛选控件与当前查询条件。
@@ -2305,20 +2330,20 @@
     wrap.appendChild(dataBody);
     showLoading(dataBody, '评估结果加载中...');
 
-    // 请求参数：八项白名单逐个构造（limit/cursor + 筛选键），不透传
-    // target_* 或 experiment_id（run-scores 端点固定类型）
     const params = { limit: LIST_PAGE_SIZE };
     const cursor = resultsCursorStack[resultsPageIndex];
     if (cursor) params.cursor = cursor;
-    RUN_SCORES_FILTER_KEYS.forEach((key) => {
+    filterKeys.forEach((key) => {
       if (filters[key]) params[key] = filters[key];
     });
     const hadCursor = !!params.cursor;
     let data;
     try {
-      data = await api.evaluations.listRunScores(params);
+      data = await (isSession
+        ? api.evaluations.listSessionScores(params)
+        : api.evaluations.listRunScores(params));
     } catch (err) {
-      if (token !== renderToken || seq !== viewRequestSeq[seqKey]) return;
+      if (!isCurrent()) return;
       dataBody.textContent = '';
       const code = err && err.message ? err.message : '';
       if (hadCursor && (code === 'cursor_invalid' || code === 'protocol_invalid')) {
@@ -2328,14 +2353,14 @@
           '游标已失效（过滤条件或查询快照不匹配），请重新查询'));
         dataBody.appendChild(actionButton('重新查询', () => {
           resetResultsPaging();
-          renderRunScores(body, renderToken);
+          reload();
         }));
         return;
       }
-      renderErrorState(dataBody, '结果加载失败：' + code, () => renderRunScores(body, renderToken));
+      renderErrorState(dataBody, '结果加载失败：' + code, () => reload());
       return;
     }
-    if (token !== renderToken || seq !== viewRequestSeq[seqKey]) return;
+    if (!isCurrent()) return;
     dataBody.textContent = '';
     const items = Array.isArray(data.items) ? data.items : [];
     // 游标分页：上一页走历史游标栈回退，下一页携带响应 next_cursor 入栈；
@@ -2348,19 +2373,17 @@
       hasNext: !!nextCursor,
       onPrev: () => {
         resultsPageIndex -= 1;
-        return renderRunScores(body, renderToken);
+        return reload();
       },
       onNext: () => {
         resultsCursorStack = resultsCursorStack.slice(0, resultsPageIndex + 1);
         resultsCursorStack.push(nextCursor);
         resultsPageIndex += 1;
-        return renderRunScores(body, renderToken);
+        return reload();
       },
     });
     if (!items.length) {
-      // 空态分支：空分页优先（保留上一页入口），其次按有无"用户筛选"
-      // 给下一步；target_kind 已从筛选对象清除，锁定类型不计入用户筛选
-      const hasUserFilter = RUN_SCORES_FILTER_KEYS.some((key) => filters[key]);
+      const hasUserFilter = filterKeys.some((key) => filters[key]);
       if (resultsPageIndex > 0) {
         dataBody.appendChild(el('div', 'empty-state', '当前分页无结果，请返回上一页'));
       } else if (hasUserFilter) {
@@ -2368,7 +2391,7 @@
           '暂无评估结果，可调整或清空筛选条件后重试。'));
       } else {
         dataBody.appendChild(el('div', 'empty-state',
-          '暂无运行评分，运行人评提交后将展示在此处。'));
+          isSession ? '暂无会话评分' : '暂无运行评分'));
       }
       dataBody.appendChild(pagerRow);
       return;
@@ -2376,39 +2399,43 @@
     const sessionTitles = await loadSessionTitles();
     // loadSessionTitles 跨模块缓存 Promise，解析晚于切换/重渲染时旧渲染
     // 不得把旧 items 追加回 DOM（与列表响应同等的过期防护）
-    if (token !== renderToken || seq !== viewRequestSeq[seqKey]) return;
-    const rows = items.map((item) => [
-      resultSessionCell({ session_id: item.session_id, target_service: item.target_service }, sessionTitles),
-      item.run_id,
-      runScoreCell(item.metrics),
-      formatTime(item.last_created_at),
-      actionButton('详情', () => openRunModal(item, sessionTitles)),
-    ]);
-    dataBody.appendChild(scrollTable(table(
-      ['来源会话', 'AgentRun', '评分', '最近时间', '操作'], rows)));
+    if (!isCurrent()) return;
+    const weights = scoreWeightTip(data.score_weights);
+    const runTip = '综合分按适用项的权重计算，不适用项移出分母。适用项缺少证据时显示证据不足，执行失败时显示评估失败。';
+    const sessionTip = '会话分等权平均已有综合分的运行。覆盖率以已执行并结束的运行为分母，包含未抽样运行。';
+    const scoreHeader = { label: '综合分', tip: (isSession ? sessionTip : runTip) + weights };
+    if (isSession) {
+      const rows = items.map((item) => [
+        resultSessionCell(item, sessionTitles),
+        compositeScoreCell(item.composite, true),
+        sessionFeedbackCell(item.human_feedback),
+        formatTime(item.last_created_at),
+      ]);
+      dataBody.appendChild(scrollTable(table(
+        ['来源会话', scoreHeader, '会话人评', '最近时间'], rows)));
+    } else {
+      const rows = items.map((item) => [
+        resultSessionCell(item, sessionTitles),
+        item.run_id,
+        compositeScoreCell(item.composite, false),
+        formatTime(item.last_created_at),
+        actionButton('详情', () => openRunModal(item, sessionTitles)),
+      ]);
+      dataBody.appendChild(scrollTable(table(
+        ['来源会话', 'AgentRun', scoreHeader, '最近时间', '操作'], rows)));
+    }
     dataBody.appendChild(pagerRow);
   }
 
-  // 评分值文本化：undefined/null 显示 '-'，对象 JSON 文本，0/false 原样
-  // 字符串化（textContent 渲染，载荷不注入节点）
-  function runScoreValue(value) {
-    if (value === undefined || value === null) return '-';
-    if (typeof value === 'object') return JSON.stringify(value);
-    return String(value);
-  }
-
-  // 评分列：同 run 多指标逐行展示 指标名=值 + 状态徽标（passed 三态判定
-  // 复用 resultState 的 Mi-#19 口径）
-  function runScoreCell(metrics) {
-    const cell = el('div', 'evaluations-run-score-cell');
-    (Array.isArray(metrics) ? metrics : []).forEach((m) => {
-      const line = el('div', 'evaluations-run-score-line');
-      const label = el('span', 'evaluations-run-score-metric');
-      label.textContent = m.metric_name + '=' + runScoreValue(m.typed_value);
-      line.appendChild(label);
-      line.appendChild(statusBadge(resultState(m)));
-      cell.appendChild(line);
-    });
+  function sessionFeedbackCell(feedback) {
+    if (!Array.isArray(feedback) || !feedback.length) return '未标注';
+    const cell = el('div', 'row-actions');
+    for (const result of feedback) {
+      const label = result.typed_value === true ? '有帮助'
+        : result.typed_value === false ? '没帮助'
+          : resultState(result);
+      cell.appendChild(actionButton(label, () => openResultModal(result.result_id)));
+    }
     return cell;
   }
 
@@ -2422,14 +2449,29 @@
     kv.appendChild(kvRow('来源会话', resultSessionCell(
       { session_id: item.session_id, target_service: item.target_service },
       sessionTitles)));
+    if (item.composite) {
+      kv.appendChild(kvRow('综合分', compositeScoreCell(item.composite, false)));
+    }
     frame.form.appendChild(kv);
+    const components = (item.composite && item.composite.components) || [];
+    if (components.length) {
+      frame.form.appendChild(blockTitle('综合分计算'));
+      frame.form.appendChild(scrollTable(table(['指标', '权重', '值', '状态', '原因'],
+        components.map((component) => [
+          component.metric_name,
+          component.weight + '%',
+          formatScoreValue(component.value),
+          statusBadge(compositeStatusLabel(component.status)),
+          component.reason,
+        ]))));
+    }
     frame.form.appendChild(el('div', 'evaluations-note',
       '当前筛选下的评分结果（非该运行全量历史）。'));
     frame.form.appendChild(scrollTable(table(
       ['指标', '值', '状态', '评分来源', '时间'],
       (Array.isArray(item.metrics) ? item.metrics : []).map((m) => [
         m.metric_name,
-        runScoreValue(m.typed_value),
+        formatScoreValue(m.typed_value),
         statusBadge(resultState(m)),
         m.provenance,
         formatTime(m.created_at),
@@ -2470,7 +2512,7 @@
     kv.appendChild(kvRow('指标', result.metric_name));
     kv.appendChild(kvRow('来源', result.provenance));
     kv.appendChild(kvRow('状态', statusBadge(resultState(result))));
-    kv.appendChild(kvRow('值', result.typed_value === null || result.typed_value === undefined ? '-' : result.typed_value));
+    kv.appendChild(kvRow('值', formatScoreValue(result.typed_value)));
     kv.appendChild(kvRow('时间', formatTime(result.created_at)));
     kv.appendChild(kvRow('证据快照 hash', evidence.snapshot_hash || '-'));
     kv.appendChild(kvRow('捕获时间', formatTime(evidence.captured_at)));
@@ -2613,7 +2655,7 @@
           item.metric_name,
           item.provenance,
           item.query ? item.query : '-',
-          item.typed_value === undefined || item.typed_value === null ? '-' : String(item.typed_value),
+          formatScoreValue(item.typed_value),
           formatTime(item.created_at),
         ]);
         listBody.appendChild(scrollTable(table(
@@ -2902,14 +2944,14 @@
         dataBody.appendChild(el('div', 'empty-state',
           '暂无能力目录。当前没有可注册的指标组合，请检查评估服务配置。'));
       } else {
-        // spec 4.2：仅目录内组合可注册自动评估器
-        dataBody.appendChild(blockTitle('能力目录（仅目录内组合可注册自动评估器）'));
+        // spec 4.2：仅目录内组合可注册自动评估器（页面即目录，不再重复标题）
         dataBody.appendChild(scrollTable(table(
-          ['方法', '指标', '目标类型', '输出类型', '状态'],
+          ['方法', '指标', '描述', '目标类型', '输出类型', '状态'],
           sliced.pageItems.map((entry) => [
             EVALUATOR_METHOD_LABELS[entry.method] || entry.method,
             entry.metric_name,
-            entry.target_kind,
+            entry.description || '-',
+            targetKindText(entry.target_kind),
             entry.output_type,
             evaluatorStatusText(entry, judgeConfigured),
           ]),
@@ -2992,6 +3034,14 @@
     } catch (err) {
       if (token !== renderToken || seq !== viewRequestSeq.evaluators) return;
       const code = err && err.message ? err.message : '';
+      // 旧格式游标（服务端游标格式版本 v=1 起拒绝）返回 protocol_invalid：
+      // 仅在携带游标时自动恢复一次——清空游标栈、保留筛选，立即重取首页，
+      // 不要求手动重新查询；无游标时 protocol_invalid 属参数校验错误，
+      // 走通用重试分支，不误清栈也不形成循环
+      if (evaluatorCursor && code === 'protocol_invalid') {
+        resetEvaluatorPaging();
+        return renderEvaluators(body, renderToken);
+      }
       // protocol_invalid 在本接口也用于非游标参数校验，只有确认游标错误码
       // 才走「重新查询」清栈分支；其余错误保留筛选并给出同页重试。
       if (evaluatorCursor && code === 'cursor_invalid') {
@@ -3049,46 +3099,29 @@
 
     dataBody.appendChild(scrollTable(table(
       ['评估器ID', '版本', '指标', '目标类型', '方法',
-        { label: '在线状态', tip: '注册版本默认关闭，启用后才参与线上评估；同指标多版本结果不合并' },
+        { label: '在线状态', tip: '注册版本默认关闭；启用一个版本时，同一评估器的其他版本会自动停用' },
         '操作'],
       items.map((item) => {
         const usage = item.usage || {};
         const actions = el('div', 'row-actions');
-        if (item.method === 'human') {
-          // spec 4.3：human 禁线上启用（服务端 422）。置灰不隐藏：
-          // 无 click handler，不产生任何启停请求
-          actions.appendChild(disabledButton('停用'));
-          actions.appendChild(actionButton('详情',
-            () => openEvaluatorDetail(item.definition_id, item.version)));
+        const refreshList = () => renderEvaluators(body, renderToken);
+        actions.appendChild(evaluatorUsageButton(item, refreshList));
+        actions.appendChild(actionButton('详情',
+          () => openEvaluatorDetail(item.definition_id, item.version)));
+        // 历史：依据完整时间线版本数（history_version_count，独立于筛选后
+        // 的匹配版本数 version_count）控制入口——multi_target 聚合行在目标
+        // 筛选下匹配数可能为 1，但完整时间线仍有多个版本可回看
+        if ((item.history_version_count || 0) > 1) {
+          actions.appendChild(actionButton('历史',
+            () => openEvaluatorHistory(item.definition_id, refreshList)));
         } else {
-          // 操作列顺序：先启停后详情
-          const enable = !usage.online_enabled;
-          const clickToken = renderToken;
-          actions.appendChild(actionButton(enable ? '启用' : '停用', async () => {
-            try {
-              await api.evaluations.setEvaluatorUsage(item.definition_id, item.version, {
-                online_enabled: enable,
-                expected_revision: typeof usage.revision === 'number' ? usage.revision : 0,
-              });
-              alertMessage(enable ? '评估器已启用在线使用' : '评估器已停用在线使用');
-              if (clickToken === renderToken) await renderEvaluators(body, renderToken);
-            } catch (err) {
-              if (err && err.message === 'conflict') {
-                // spec 4.3：409 不自动覆盖，提示显式刷新后重试
-                alertMessage('启停冲突（409）：使用状态已被他人修改，请刷新列表核对后重试');
-              } else {
-                alertMessage('在线启停失败：' + (err && err.message ? err.message : ''));
-              }
-            }
-          }));
-          actions.appendChild(actionButton('详情',
-            () => openEvaluatorDetail(item.definition_id, item.version)));
+          actions.appendChild(disabledButton('历史'));
         }
         return [
           item.definition_id,
           item.version,
           item.metric_name,
-          item.target_kind,
+          targetKindText(item.target_kind),
           EVALUATOR_METHOD_LABELS[item.method] || item.method,
           statusBadge(usage.online_enabled ? '已启用' : '未启用'),
           actions,
@@ -3096,6 +3129,81 @@
       }),
       )));
     dataBody.appendChild(evaluatorPager);
+  }
+
+  function evaluatorUsageButton(item, onSuccess) {
+    // 人工评估器不参与线上自动派发。
+    if (item.method === 'human') return disabledButton('停用');
+    const usage = item.usage || {};
+    const enable = !usage.online_enabled;
+    const button = actionButton(enable ? '启用' : '停用', async () => {
+      const clickToken = renderToken;
+      button.disabled = true;
+      try {
+        await api.evaluations.setEvaluatorUsage(item.definition_id, item.version, {
+          online_enabled: enable,
+          expected_revision: typeof usage.revision === 'number' ? usage.revision : 0,
+        });
+        alertMessage(enable ? '评估器已启用在线使用' : '评估器已停用在线使用');
+        if (clickToken === renderToken) await onSuccess();
+      } catch (err) {
+        button.disabled = false;
+        if (err && err.message === 'conflict') {
+          alertMessage('启停冲突（409）：使用状态已被他人修改，请刷新列表核对后重试');
+        } else {
+          alertMessage('在线启停失败：' + (err && err.message ? err.message : ''));
+        }
+      }
+    });
+    return button;
+  }
+
+  // 评估器历史 Modal：详情类弹窗（mountDetailModal，不响应 backdrop 点击），
+  // 风格对齐数据集历史。仅传 definition_id 拉取完整时间线（新到旧）——
+  // multi_target 聚合行的 target_kind 是成员数组，回传目标成员会静默把
+  // 时间线缩小成单成员切片；入口可见性由列表依据 history_version_count
+  // 控制，这里不再过滤最新匹配版本，完整时间线包含全部版本。行内详情先
+  // 关弹窗再复用 openEvaluatorDetail 的逐版本请求。
+  async function openEvaluatorHistory(definitionId, refreshList) {
+    const requestToken = renderToken;
+    let data;
+    try {
+      data = await api.evaluations.listEvaluators({ definition_id: definitionId });
+    } catch (err) {
+      alertMessage('评估器历史加载失败：' + (err && err.message ? err.message : ''));
+      return;
+    }
+    if (requestToken !== renderToken) return;
+    const items = Array.isArray(data.items) ? data.items : [];
+    const frame = buildFrame('评估器历史 - ' + definitionId);
+    if (!items.length) {
+      frame.form.appendChild(el('div', 'empty-state', '该评估器没有历史版本。'));
+    } else {
+      frame.form.appendChild(scrollTable(table(
+        ['版本', '目标类型', '方法', '在线状态', '操作'],
+        items.map((item) => {
+          const usage = item.usage || {};
+          const actions = el('div', 'row-actions');
+          actions.appendChild(evaluatorUsageButton(item, () => {
+            closeBackdrop(frame.backdrop);
+            return refreshList();
+          }));
+          actions.appendChild(actionButton('详情', () => {
+            closeBackdrop(frame.backdrop);
+            openEvaluatorDetail(item.definition_id, item.version);
+          }));
+          return [
+            item.version,
+            targetKindText(item.target_kind),
+            EVALUATOR_METHOD_LABELS[item.method] || item.method,
+            statusBadge(usage.online_enabled ? '已启用' : '未启用'),
+            actions,
+          ];
+        }),
+      )));
+    }
+    formActions(frame.form, '关闭');
+    mountDetailModal(frame);
   }
 
   async function openEvaluatorDetail(definitionId, version) {
@@ -3116,7 +3224,7 @@
     const kv = el('div', 'policy-list');
     kv.appendChild(kvRow('指标', definition.metric_name));
     kv.appendChild(kvRow('方法', EVALUATOR_METHOD_LABELS[definition.method] || definition.method));
-    kv.appendChild(kvRow('目标类型', definition.target_kind));
+    kv.appendChild(kvRow('目标类型', targetKindText(definition.target_kind)));
     kv.appendChild(kvRow('输出类型', definition.output_type));
     kv.appendChild(kvRow('方向', definition.direction));
     kv.appendChild(kvRow('必填字段', (definition.required_fields || []).join(', ')));
@@ -3236,35 +3344,59 @@
       methods.map((m) => [m, EVALUATOR_METHOD_LABELS[m] || m]),
       source && methods.includes(source.method) ? source.method : methods[0]);
 
-    // 动态区：指标/输出类型/Judge 字段随 method 变化，选项由能力目录生成
+    // 动态区：指标/输出类型/目标多选/Judge 字段随 method/指标/输出联动变化，
+    // 选项由能力目录生成；目标为多选控件（multi_target），成员按所选组合
+    // 从目录推导，组合变化时清除不再合法的已选成员
     const dynamic = el('div', 'evaluations-export-cases');
-    const kindSelect = document.createElement('select');
-    kindSelect.className = 'select-control';
-    kindSelect.name = 'target_kind';
     let metricControl = null;
     let outputTypeSelect = null;
+    let targetGroup = null;
     let judgeModelInput = null;
     let judgeModelDatalist = null;
     let rubricInput = null;
     let temperatureInput = null;
+    // 已选目标成员：复制场景回填来源定义的合法成员（标量兼容归一为数组），
+    // 后续组合变化只保留仍合法的成员（失效成员清除）
+    let selectedTargetKinds = source
+      ? (Array.isArray(source.target_kind) ? source.target_kind.map(String)
+        : (source.target_kind ? [String(source.target_kind)] : []))
+      : [];
+    // 来源回填只在首次构建生效，之后的联动重建以用户当前选择为准
+    let sourceApplied = false;
+
+    // 目录兼容目标成员：按方法+指标（human 指标由创建者提供，目录按 '*'
+    // 声明，不参与匹配）+输出过滤后合并各条目的目标数组
+    function catalogTargetKinds(scoped, metricValue, outputValue, method) {
+      const kinds = [];
+      scoped.forEach((entry) => {
+        if (method !== 'human' && entry.metric_name !== metricValue) return;
+        if (entry.output_type !== outputValue) return;
+        const members = (Array.isArray(entry.target_kind)
+          ? entry.target_kind
+          : (entry.target_kind ? [entry.target_kind] : []))
+          .filter((kind) => typeof kind === 'string' && kind.trim());
+        members.forEach((kind) => {
+          if (!kinds.includes(kind)) kinds.push(kind);
+        });
+      });
+      return kinds;
+    }
 
     function rebuildDynamic() {
       dynamic.textContent = '';
       const method = methodSelect.value;
       const scoped = entries.filter((entry) => entry.method === method);
-      const kinds = [];
-      scoped.forEach((entry) => {
-        if (!kinds.includes(entry.target_kind)) kinds.push(entry.target_kind);
-      });
-      setOptions(kindSelect, kinds.map((k) => [k, k]),
-        source && source.method === method ? String(source.target_kind || '') : '');
-      fieldRow(dynamic, '目标类型', kindSelect);
+      // 联动重建时保留用户当前选择；首次构建优先回填来源定义（复制场景）
+      const preferSource = source && !sourceApplied && source.method === method;
+      sourceApplied = true;
+      const prevMetric = metricControl ? String(metricControl.value || '') : '';
+      const prevOutput = outputTypeSelect ? String(outputTypeSelect.value || '') : '';
+
       // 指标：human 由创建者提供（目录按 '*' 声明）；其余从目录生成
       if (method === 'human') {
         metricControl = document.createElement('input');
         metricControl.name = 'metric_name';
-        metricControl.value = source && source.method === 'human'
-          ? String(source.metric_name || '') : '';
+        metricControl.value = preferSource ? String(source.metric_name || '') : prevMetric;
       } else {
         const metrics = [];
         scoped.forEach((entry) => {
@@ -3273,11 +3405,15 @@
         metricControl = document.createElement('select');
         metricControl.className = 'select-control';
         metricControl.name = 'metric_name';
+        const sourceMetric = preferSource ? String(source.metric_name || '') : '';
         setOptions(metricControl, metrics.map((m) => [m, m]),
-          source && source.method === method && metrics.includes(source.metric_name)
-            ? source.metric_name : (metrics[0] || ''));
+          sourceMetric && metrics.includes(sourceMetric) ? sourceMetric
+            : (metrics.includes(prevMetric) ? prevMetric : (metrics[0] || '')));
+        // 指标变化联动重建输出/目标选项
+        metricControl.addEventListener('change', rebuildDynamic);
       }
       fieldRow(dynamic, '指标', metricControl);
+
       // 输出类型：目录内该组合可用的 output_type（human 枚举全部）
       const outputTypes = [];
       scoped.forEach((entry) => {
@@ -3287,10 +3423,45 @@
       outputTypeSelect = document.createElement('select');
       outputTypeSelect.className = 'select-control';
       outputTypeSelect.name = 'output_type';
+      const sourceOutput = preferSource && outputTypes.includes(source.output_type)
+        ? String(source.output_type) : '';
       setOptions(outputTypeSelect, outputTypes.map((o) => [o, o]),
-        source && source.method === method && outputTypes.includes(source.output_type)
-          ? source.output_type : (outputTypes[0] || ''));
+        sourceOutput || (outputTypes.includes(prevOutput) ? prevOutput : (outputTypes[0] || '')));
+      // 输出变化联动重建目标选项
+      outputTypeSelect.addEventListener('change', rebuildDynamic);
       fieldRow(dynamic, '输出类型', outputTypeSelect);
+
+      // 目标多选：选项由目录按方法+指标+输出推导；已选成员仅保留仍合法的
+      // 部分（失效成员清除）。成员文本复用 evaluations-filter__label（共享
+      // 类显式声明字号 token，不依赖 body 继承）；label 挂
+      // evaluations-checkbox-label 使名称在左、checkbox 在右；两列排布经
+      // 内联 grid style，样式全部复用共享类（对齐会话类型白名单组）
+      const kindOptions = catalogTargetKinds(scoped, String(metricControl.value || ''),
+        String(outputTypeSelect.value || ''), method);
+      selectedTargetKinds = selectedTargetKinds.filter((kind) => kindOptions.includes(kind));
+      targetGroup = el('div', 'evaluations-target-kind-group');
+      targetGroup.setAttribute('role', 'group');
+      targetGroup.setAttribute('aria-label', '目标类型多选');
+      targetGroup.setAttribute('style',
+        'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:12px;row-gap:4px;');
+      kindOptions.forEach((kind) => {
+        const item = el('label', 'evaluations-checkbox-label');
+        const check = document.createElement('input');
+        check.type = 'checkbox';
+        check.name = 'target_kind';
+        check.value = kind;
+        check.checked = selectedTargetKinds.includes(kind);
+        check.addEventListener('change', () => {
+          if (check.checked) {
+            if (!selectedTargetKinds.includes(kind)) selectedTargetKinds.push(kind);
+          } else {
+            selectedTargetKinds = selectedTargetKinds.filter((k) => k !== kind);
+          }
+        });
+        item.append(el('span', 'evaluations-filter__label', kind), check);
+        targetGroup.appendChild(item);
+      });
+      fieldRow(dynamic, '目标类型', targetGroup);
       if (method === 'llm_judge') {
         judgeModelInput = document.createElement('input');
         judgeModelInput.name = 'judge_model';
@@ -3363,11 +3534,18 @@
         errorLine.hidden = false;
         return;
       }
+      // 目标为多选控件：至少选择一个目录兼容成员（无选择给校验反馈，
+      // 不发请求）；提交数组（multi_target 契约，服务端归一词表与顺序）
+      if (!selectedTargetKinds.length) {
+        errorLine.textContent = '请至少选择一个目标类型';
+        errorLine.hidden = false;
+        return;
+      }
       const payload = {
         definition_id: definitionId,
         version: version,
         metric_name: metricName,
-        target_kind: String(kindSelect.value || ''),
+        target_kind: selectedTargetKinds.slice(),
         method: String(methodSelect.value || ''),
         output_type: String(outputTypeSelect.value || ''),
       };
@@ -3743,7 +3921,8 @@
   // Sector 渲染：Provider 列表表格 + 评估供给精简区（全部 textContent/value
   // 渲染，不拼接 HTML；empty-state 复用共享样式类）。表格列与主模型页
   // Provider 列表同构（名称/类型/Base URL/Model/Key/Vision/操作），"启用"
-  // 列替换为"默认"（是/否，当前评估默认）；不包滚动层，宽度与主模型页一致。
+  // 列替换为"默认"（badge 徽章：是/否，当前评估默认，渲染效果与主模型页
+  // "启用"列一致）；不包滚动层，宽度与主模型页一致。
   function renderJudgeSupplySectors(providerBody, supplyBody, body) {
     const projection = judgeSupply.projection || {};
     const defaultId = String(projection.default_provider_id || '');
@@ -3765,7 +3944,10 @@
             provider.model || '-',
             provider.api_key_present ? '已配置' : '未配置',
             provider.supports_vision ? '✓' : '-',
-            String(provider.id) === defaultId ? '是' : '否',
+            // 默认列渲染效果与主模型页"启用"列一致：badge 徽章（是=success，否=warning）
+            String(provider.id) === defaultId
+              ? el('span', 'badge badge--success', '是')
+              : el('span', 'badge badge--warning', '否'),
             judgeProviderActions(provider, body),
           ]),
         ));
@@ -4036,8 +4218,8 @@
           item.source_result_id,
           item.metric_name,
           item.target_service + '/' + item.target_kind + '/' + item.target_subject_id,
-          item.typed_value === undefined || item.typed_value === null ? '-' : String(item.typed_value),
-          human.value === undefined || human.value === null ? '-' : String(human.value),
+          formatScoreValue(item.typed_value),
+          formatScoreValue(human.value),
           human.revision === undefined || human.revision === null ? null : human.revision,
           formatTime(item.created_at),
           actionButton('详情', () => openAnnotationDetail(item, body)),
@@ -4079,9 +4261,9 @@
       target.service, target.kind, target.subject_id, target.subject_revision,
     ].map((part) => (part === undefined || part === null || part === '' ? '-' : part)).join(' / ')));
     contract.appendChild(kvRow('原自动值',
-      item.typed_value === undefined || item.typed_value === null ? '-' : String(item.typed_value)));
+      formatScoreValue(item.typed_value)));
     contract.appendChild(kvRow('当前人工值',
-      human && human.value !== undefined && human.value !== null ? String(human.value) : '未标注'));
+      human && human.value !== undefined && human.value !== null ? formatScoreValue(human.value) : '未标注'));
     contract.appendChild(kvRow('修订号', context.current_revision));
     contract.appendChild(kvRow('人工反馈时间', human ? formatTime(human.created_at) : '-'));
     contract.appendChild(kvRow('证据状态',
@@ -4244,12 +4426,8 @@
     executions: { title: '执行任务', render: renderExecutions },
     experiments: { title: '实验汇总', render: renderExperiments },
     'experiment-results': { title: '评分明细', render: renderResults },
-    'session-scores': { title: '会话评分', render: renderResults, shellTip: resultsShellTip },
-    // run-scores 切换 run 粒度独立端点（plan-261124 T7）：不再走 renderResults
-    // 锁定分支；LOCKED_RESULTS_TARGET_KIND 保留 'run-scores' 条目仅作锁定
-    // 口径占位，供 resultFiltersByView 初始化播种筛选对象（renderRunScores
-    // 随后剥离其中锁定字段），视图身份/空态不读取该映射
-    'run-scores': { title: '运行评分', render: renderRunScores, shellTip: resultsShellTip },
+    'session-scores': { title: '会话评分', render: renderOnlineScores },
+    'run-scores': { title: '运行评分', render: renderOnlineScores, shellTip: resultsShellTip },
     results: { title: '评分明细', render: renderResults, shellTip: resultsShellTip },
     annotations: { title: '人工标注', render: renderAnnotations },
     review: { title: '待复核', render: renderReviewQueue },
@@ -4302,11 +4480,6 @@
     if (view !== currentView) deactivate();
     if (resultFiltersByView[view]) {
       resultsFilters = resultFiltersByView[view];
-      // 锁定视图重进时强制回写固定类型，防止外部改写筛选状态；
-      // run-scores 已切换 run 粒度独立端点（plan-261124 T7）：端点固定
-      // 类型，target_kind 不进入请求参数，持久筛选对象保持无锁定字段
-      const lockedKind = LOCKED_RESULTS_TARGET_KIND[view];
-      if (lockedKind && view !== 'run-scores') resultsFilters.target_kind = lockedKind;
       if (view !== currentView && view === 'experiment-results' && global.location && global.URLSearchParams) {
         const query = new global.URLSearchParams(global.location.search || '');
         if (query.has('experiment_id')) resultsFilters.experiment_id = query.get('experiment_id') || '';

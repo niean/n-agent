@@ -240,7 +240,7 @@ def _valid_definition_kwargs() -> dict:
         "definition_id": "kb.recall_at_5",
         "version": "1",
         "metric_name": "kb.recall_at_5",
-        "target_kind": "retrieval",
+        "target_kind": ("retrieval",),
         "method": "deterministic",
         "required_fields": ("retrieved_ids", "qrels"),
         "evidence_policy": "require_frozen_corpus",
@@ -420,6 +420,77 @@ class TestEvaluatorDefinition:
         definition = EvaluatorDefinition(**_valid_definition_kwargs())
         with pytest.raises(dataclasses.FrozenInstanceError):
             definition.version = "2"
+
+
+# ---------------------------------------------------------------------------
+# EvaluatorDefinition 多值 target_kind（T1：一份定义声明多个适用目标）
+# ---------------------------------------------------------------------------
+
+
+def _multi_target_definition_kwargs() -> dict:
+    kwargs = _valid_definition_kwargs()
+    kwargs["target_kind"] = ("session_feedback", "agent_run")
+    return kwargs
+
+
+class TestEvaluatorDefinitionMultiTarget:
+    def test_multi_target_tuple_sorted_normalized(self):
+        definition = EvaluatorDefinition(**_multi_target_definition_kwargs())
+        assert definition.target_kind == ("agent_run", "session_feedback")
+
+    def test_multi_target_single_tuple_accepted(self):
+        kwargs = _valid_definition_kwargs()
+        kwargs["target_kind"] = ("retrieval",)
+        definition = EvaluatorDefinition(**kwargs)
+        assert definition.target_kind == ("retrieval",)
+
+    def test_multi_target_reorder_yields_equal_definition(self):
+        first = EvaluatorDefinition(**_multi_target_definition_kwargs())
+        kwargs = _valid_definition_kwargs()
+        kwargs["target_kind"] = ("agent_run", "session_feedback")
+        second = EvaluatorDefinition(**kwargs)
+        assert first == second
+
+    def test_multi_target_empty_tuple_rejected(self):
+        kwargs = _valid_definition_kwargs()
+        kwargs["target_kind"] = ()
+        with pytest.raises(EvaluationValidationError):
+            EvaluatorDefinition(**kwargs)
+
+    def test_multi_target_list_rejected(self):
+        kwargs = _valid_definition_kwargs()
+        kwargs["target_kind"] = ["agent_run", "retrieval"]
+        with pytest.raises(EvaluationValidationError):
+            EvaluatorDefinition(**kwargs)
+
+    def test_multi_target_plain_string_rejected(self):
+        kwargs = _valid_definition_kwargs()
+        kwargs["target_kind"] = "agent_run"
+        with pytest.raises(EvaluationValidationError):
+            EvaluatorDefinition(**kwargs)
+
+    def test_multi_target_duplicate_entries_rejected(self):
+        kwargs = _valid_definition_kwargs()
+        kwargs["target_kind"] = ("agent_run", "agent_run")
+        with pytest.raises(EvaluationValidationError):
+            EvaluatorDefinition(**kwargs)
+
+    def test_multi_target_non_string_entry_rejected(self):
+        kwargs = _valid_definition_kwargs()
+        kwargs["target_kind"] = ("agent_run", 123)
+        with pytest.raises(EvaluationValidationError):
+            EvaluatorDefinition(**kwargs)
+
+    def test_multi_target_unknown_member_rejected(self):
+        kwargs = _valid_definition_kwargs()
+        kwargs["target_kind"] = ("agent_run", "experiment")
+        with pytest.raises(EvaluationValidationError):
+            EvaluatorDefinition(**kwargs)
+
+    def test_multi_target_frozen(self):
+        definition = EvaluatorDefinition(**_multi_target_definition_kwargs())
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            definition.target_kind = ("retrieval",)
 
 
 # ---------------------------------------------------------------------------

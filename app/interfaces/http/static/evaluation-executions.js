@@ -92,8 +92,10 @@
       own.form.append(filterItem('实验名称', name), filterItem('数据集 / 版本', dataset), hash, requestKey);
       const checks = [];
       const choices = el('div', 'policy-list');
+      // 推荐兜底链（multi_target 正本契约）：当前 Judge 模型匹配优先，
+      // 其次正本 v1，再按指标取目录首个候选；提交真实版本
       let recommended = definitions.findIndex(item => item.metric_name === 'agent.answer_correctness' && item.judge_model === caps.judge_model);
-      if (recommended < 0) recommended = definitions.findIndex(item => item.metric_name === 'agent.answer_correctness' && item.definition_version === 'experiment-v1');
+      if (recommended < 0) recommended = definitions.findIndex(item => item.metric_name === 'agent.answer_correctness' && item.definition_version === 'v1');
       if (recommended < 0) recommended = definitions.findIndex(item => item.metric_name === 'agent.answer_correctness');
       definitions.forEach((item, index) => {
         const check = document.createElement('input'); check.type = 'checkbox';

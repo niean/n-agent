@@ -175,7 +175,12 @@ class EvaluationExecutionService:
         metric_names = set()
         for key in request["evaluator_set"]:
             row = await self.ledger.get_definition(key["definition_id"], key["definition_version"])
-            if row["target_kind"] != "experiment_item" or row["metric_name"] not in _SUPPORTED.get(row["method"], ()):
+            # 兜底风格差异说明（T5 Minor 4）：本处与 experiment.py 的
+            # _resolve_definitions 均读 store.get_definition 的已校验行
+            # （列与正文一致、target_kind 为非空元组、字段完备）；experiment
+            # 侧 tuple(row.get(...) or ()) 兜底属其历史聚合投影风格，本处
+            # 直接索引依赖 get_definition 的字段完备性契约。
+            if "experiment_item" not in row["target_kind"] or row["metric_name"] not in _SUPPORTED.get(row["method"], ()):
                 raise EvaluationValidationError("incompatible evaluator")
             if row["method"] == "llm_judge" and not ready.get("judge_ready"):
                 raise ExecutionNotReadyError("judge_not_ready")

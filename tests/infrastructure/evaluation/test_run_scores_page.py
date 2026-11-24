@@ -246,7 +246,7 @@ async def _seed_auto_raw(
     store, *, ts, run_id, session_id=None, result_id=None,
     metric_name="answer_relevance", definition_id="def-A",
     definition_version="v1", status="value", typed_value=0.87,
-    supersedes_result_id=None, service="n-agent",
+    supersedes_result_id=None, service="n-agent", provenance="automatic",
 ):
     """可控时间戳/身份/结果 id 的自动结果种子，返回 result_id。"""
     target = _run_target(run_id, session_id, service)
@@ -271,6 +271,7 @@ async def _seed_auto_raw(
             metric_version=definition_version,
             status=status,
             typed_value=typed_value,
+            provenance=provenance,
         )
         if result_id is not None:
             payload["result_id"] = result_id
@@ -295,6 +296,15 @@ async def test_run_scores_groups_by_service_and_run(tmp_path):
     # 缺失身份行：run 身份空串，不得成组
     await _seed_auto_raw(
         store, ts=_ts(5), run_id="", session_id="sess-orphan",
+    )
+    # 历史线上结果可能含有现已仅适用于实验的参考答案指标。
+    await _seed_auto_raw(
+        store, ts=_ts(6), run_id="run-1", session_id="sess-1",
+        definition_id="agent.answer_correctness", metric_name="agent.answer_correctness",
+    )
+    await _seed_auto_raw(
+        store, ts=_ts(7), run_id="run-experiment-only",
+        definition_id="agent.answer_completeness", metric_name="agent.answer_completeness",
     )
 
     page = await store.query_run_scores_page_counted()
@@ -740,3 +750,81 @@ async def test_run_scores_definition_filters_and_human_auto_mix(tmp_path):
     assert to_created["total_count"] == 1
     assert [m["result_id"] for m in to_created["items"][0]["metrics"]] == [
         v1_id]
+
+
+@pytest.mark.asyncio
+async def test_composite_inputs_prefer_latest_result_and_include_pending(tmp_path):
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluation.db"))
+    relevance = "agent.answer_relevance"
+    for result_id, value in (("result-a", 0.9), ("result-z", 0.7)):
+        await _seed_auto_raw(
+            store, ts=_ts(1), run_id="run-composite", session_id="session",
+            metric_name=relevance, result_id=result_id, typed_value=value,
+            definition_id=relevance, provenance="calibration",
+        )
+    with _fixed_store_now(_ts(2)):
+        faithfulness = "agent.answer_faithfulness"
+        await store.save_definition(
+            _definition_payload(definition_id=faithfulness, metric_name=faithfulness)
+        )
+        sample_id = await store.save_sample(_sample_payload(
+            producer_event_id="pending", target=_run_target("run-composite", "session"),
+            snapshot_ref="latest-snapshot",
+        ))
+        await store.save_job(_job_payload(sample_id, definition_id=faithfulness))
+        await store.save_job(_job_payload(
+            sample_id, definition_id=relevance, idempotency_key="newer-relevance",
+        ))
+
+    keys = [("n-agent", "run-composite")]
+    latest = await store.query_composite_run_inputs(keys, snapshot_at=_ts(3))
+    assert latest[0]["snapshot_ref"] == "latest-snapshot"
+    assert latest[0]["session_id"] == "session"
+    metrics = {row["metric_name"]: row for row in latest[0]["metrics"]}
+    assert metrics[relevance]["typed_value"] == 0.7
+    assert metrics[relevance]["provenance"] == "calibration"
+    assert metrics[faithfulness]["status"] == "queued"
+
+    old = await store.query_composite_run_inputs(
+        [("n-agent", "session")], by_session=True, snapshot_at=_ts(2)
+    )
+    assert [row["metric_name"] for row in old[0]["metrics"]] == [relevance]
+    assert old[0]["snapshot_ref"] != "latest-snapshot"
+
+
+@pytest.mark.asyncio
+async def test_composite_session_page_includes_sample_and_feedback_only_sessions(tmp_path):
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluation.db"))
+    with _fixed_store_now(_ts(2)):
+        await store.save_sample(_sample_payload(
+            producer_event_id="sample-only", target=_run_target("run-pending", "a-session"),
+        ))
+        result_id = await _seed_human_result(store, target={
+            "service": "n-agent", "kind": "session_feedback", "subject_id": "z-session",
+            "subject_revision": "v1",
+        })
+    with _fixed_store_now(_ts(3)):
+        first = await store.query_composite_session_page(limit=1)
+    assert first["total_count"] == 2
+    assert first["items"][0]["session_id"] == "a-session"
+    assert first["items"][0]["human_feedback"] == []
+    assert first["next_cursor"]
+
+    with _fixed_store_now(_ts(4)):
+        await store.save_sample(_sample_payload(
+            producer_event_id="newer", target=_run_target("run-newer", "new-session"),
+        ))
+        second = await store.query_composite_session_page(
+            cursor=first["next_cursor"], limit=1,
+        )
+        with pytest.raises(EvaluationValidationError):
+            await store.query_composite_session_page(
+                cursor=first["next_cursor"], created_from=_ts(2), limit=1,
+            )
+    amended = await store.query_composite_session_page(created_from=_ts(3))
+
+    assert second["total_count"] == 2
+    assert second["items"][0]["session_id"] == "z-session"
+    assert second["items"][0]["human_feedback"][0]["result_id"] == result_id
+    assert second["next_cursor"] is None
+    assert [row["session_id"] for row in amended["items"]] == ["new-session"]

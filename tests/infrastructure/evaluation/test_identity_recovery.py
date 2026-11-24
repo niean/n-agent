@@ -173,3 +173,60 @@ async def test_cli_reports_rejections_with_nonzero_exit(env, tmp_path, monkeypat
     summary = json.loads(capsys.readouterr().out)
     assert summary["summary"]["rejected"] == 1
     assert json.loads(report.read_text())["summary"]["rejected"] == 1
+
+
+async def test_v9_plan_on_legacy_ledger_is_readonly_and_not_reset(env):
+    """T6 只读接线：旧账本（user_version=8）上的只读诊断不触发重置、
+    不升级版本标记，文件字节原样，且仍能读取实验样本制定计划。"""
+    await seed(env, {"business_run_id": "run-1"})
+    evaluation = env[0]
+    with sqlite3.connect(evaluation) as conn:
+        conn.execute("PRAGMA user_version = 8")
+        conn.commit()
+    before = evaluation.read_bytes()
+    plan = plan_recovery(*env[:3])
+    assert plan["summary"]["planned"] == 1
+    assert evaluation.read_bytes() == before, "只读诊断不得改写账本文件"
+    with sqlite3.connect(evaluation) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+
+
+async def test_v9_apply_refuses_non_current_schema_ledger(env, tmp_path):
+    """T6 审阅修复：恢复写入拒绝非当前 schema 账本——写模式打开旧账本
+    会触发 v9 原子重置清空待恢复历史，守卫必须在备份/写打开之前生效。"""
+    sample_id = await seed(env, {"business_run_id": "run-1"})
+    plan = plan_recovery(*env[:3])
+    assert plan["summary"]["planned"] == 1
+    evaluation = env[0]
+    with sqlite3.connect(evaluation) as conn:
+        conn.execute("PRAGMA user_version = 8")
+        conn.commit()
+    before = evaluation.read_bytes()
+    with pytest.raises(ValueError, match="恢复写入仅支持当前"):
+        await apply_plan(plan, tmp_path / "audit.json")
+    assert plan["summary"]["applied"] == 0
+    assert evaluation.read_bytes() == before, "拒绝后账本文件原样"
+    # 待恢复样本仍可正常读取（未触发重置清空）
+    sample = await env[3].load_sample(sample_id)
+    assert sample["producer_event_id"]
+
+
+def test_v9_plan_reports_unreadable_incompatible_schema(tmp_path):
+    """T6 只读接线：无法读取的不兼容 schema（未来版本、缺必需表）报告
+    明确错误——只读诊断不建库、不猜测、不静默返回空计划。"""
+    business = tmp_path / "business.db"
+    snapshots = tmp_path / "evidence"
+    snapshots.mkdir()
+    with sqlite3.connect(business) as conn:
+        conn.execute("CREATE TABLE agent_runs(id TEXT, session_id TEXT)")
+    future = tmp_path / "future.db"
+    with sqlite3.connect(future) as conn:
+        conn.execute("PRAGMA user_version = 10")
+    with pytest.raises(ValueError, match="版本超前"):
+        plan_recovery(future, business, snapshots)
+    empty = tmp_path / "uninitialized.db"
+    with sqlite3.connect(empty) as conn:
+        # 旧版本号但无必需表：版本检查通过后按缺表拒绝
+        conn.execute("PRAGMA user_version = 9")
+    with pytest.raises(ValueError, match="缺少必需表"):
+        plan_recovery(empty, business, snapshots)

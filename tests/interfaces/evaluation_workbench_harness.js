@@ -84,6 +84,9 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.deepEqual(JSON.parse(fetchCalls.at(-1).options.body), { online_enabled: true, expected_revision: 3 });
   await evaluationsApi.getCapabilities();
   assert.equal(fetchCalls.at(-1).url, '/chat/evaluations/evaluators/capabilities');
+  await evaluationsApi.listSessionScores({ created_from: '2026-11-19T00:00:00Z', cursor: 'c1' });
+  assert.equal(fetchCalls.at(-1).url,
+    '/chat/evaluations/session-scores?created_from=2026-11-19T00%3A00%3A00Z&cursor=c1');
 
   // Part A2（Task 12/spec 4.4）：人工标注 API——队列/上下文/提交端点契约
   for (const method of ['listAnnotations', 'getAnnotation', 'submitAnnotation']) {
@@ -230,21 +233,22 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   };
   const CAPS = {
     judge_configured: false,
+    // plan-261125 T7：目录条目 target_kind 为数组（multi_target 契约）
     entries: [
-      { metric_name: 'kb.recall_at_5', method: 'deterministic', target_kind: 'retrieval',
+      { metric_name: 'kb.recall_at_5', method: 'deterministic', target_kind: ['retrieval'],
         output_type: 'number', executable: true, judge_required: false, online_forbidden: false },
-      { metric_name: 'agent.answer_relevance', method: 'llm_judge', target_kind: 'agent_run',
+      { metric_name: 'agent.answer_relevance', method: 'llm_judge', target_kind: ['agent_run'],
         output_type: 'number', executable: false, judge_required: true, online_forbidden: false },
-      { metric_name: '*', method: 'human', target_kind: 'agent_run',
+      { metric_name: '*', method: 'human', target_kind: ['agent_run', 'retrieval'],
         output_type: 'number', executable: false, judge_required: false, online_forbidden: true },
-      { metric_name: '*', method: 'human', target_kind: 'retrieval',
-        output_type: 'number', executable: false, judge_required: false, online_forbidden: true },
+      { metric_name: '*', method: 'human', target_kind: ['agent_run', 'retrieval'],
+        output_type: 'category', executable: false, judge_required: false, online_forbidden: true },
     ],
   };
   const DETAIL = {
     definition: {
       definition_id: 'kb.recall_at_5', version: 'v1', metric_name: 'kb.recall_at_5',
-      target_kind: 'retrieval', method: 'deterministic', output_type: 'number',
+      target_kind: ['agent_run', 'retrieval'], method: 'deterministic', output_type: 'number',
       direction: '<script>unsafe</script>', required_fields: ['query'],
       judge_model: '', judge_params: {}, timeout_seconds: 30, budget: {},
       material_hash: 'abc12345',
@@ -419,6 +423,8 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.match(root.textContent, /未配置 Judge/, 'llm_judge 条目须显示未配置 Judge');
   assert.match(root.textContent, /执行已就绪/);
   assert.match(root.textContent, /可配置/);
+  // plan-261125 T7：目录目标列为数组，按 multi_target 语义以“成员, 成员”文本渲染
+  assert.match(root.textContent, /agent_run, retrieval/, '能力目录目标列按数组文本渲染');
   assert.ok(!find(root, node => node.textContent === '新建评估器' && node.handlers.click),
     '能力目录为只读视图，不提供新建评估器入口');
   // 回到评估器视图继续后续过滤/列表用例
@@ -517,6 +523,8 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.match(body.textContent, /<script>unsafe<\/script>/);
   assert.ok(!createdTags.includes('script'), '安全渲染：不得创建 script 元素');
   assert.match(body.textContent, /未校准/, '未校准不得显示已校准');
+  // plan-261125 T7：详情目标字段按数组文本渲染（multi_target）
+  assert.match(body.textContent, /目标类型：agent_run, retrieval/, '详情目标按数组文本渲染');
   await findButton('基于此版本新建', body).handlers.click();
   const form = find(body, node => node.tag === 'form');
   assert.ok(form, '复制新建表单未打开');
@@ -534,9 +542,12 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   versionInput.value = 'v2';
   await form.handlers.submit({ preventDefault() {} });
   assert.equal(createdPayloads.length, 1);
+  // plan-261125 T7：来源 target_kind 数组回填后按目录组合裁剪（multi_target
+  // 派生回填 + 失效成员清除：agent_run 不在 deterministic/kb.recall_at_5/
+  // number 目录组合内，仅 retrieval 合法），提交数组
   assert.deepEqual(JSON.parse(JSON.stringify(createdPayloads[0])), {
     definition_id: 'kb.recall_at_5', version: 'v2', metric_name: 'kb.recall_at_5',
-    target_kind: 'retrieval', method: 'deterministic', output_type: 'number',
+    target_kind: ['retrieval'], method: 'deterministic', output_type: 'number',
   });
   assert.match(alerts.at(-1), /已注册/);
   assert.ok(!alerts.join('\n').includes('已就绪执行'), '注册成功不得显示"已就绪执行"');
@@ -590,6 +601,15 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   find(judgeForm, node => node.name === 'version').value = 'v1';
   find(judgeForm, node => node.name === 'judge_model').value = 'gpt-x';
   find(judgeForm, node => node.name === 'rubric').value = '按事实核对';
+  // plan-261125 T7：目标为多选控件（checkbox），成员由目录按方法/指标/输出
+  // 推导；非复制新建不预选，提交前须显式勾选
+  const judgeKindCheck = find(judgeForm,
+    node => node.name === 'target_kind' && node.tag === 'input');
+  assert.ok(judgeKindCheck, 'llm_judge 表单须提供目标多选控件');
+  assert.equal(judgeKindCheck.value, 'agent_run', '目标成员由目录按方法/指标/输出推导');
+  assert.equal(judgeKindCheck.checked, false, '非复制新建不预选目标成员');
+  judgeKindCheck.checked = true;
+  await judgeKindCheck.handlers.change();
   const tempInput = find(judgeForm, node => node.name === 'temperature');
   tempInput.value = 'abc';
   await judgeForm.handlers.submit({ preventDefault() {} });
@@ -619,11 +639,17 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   find(judgeForm2, node => node.name === 'judge_model').value = 'gpt-x';
   find(judgeForm2, node => node.name === 'rubric').value = '按事实核对';
   find(judgeForm2, node => node.name === 'temperature').value = '1';
+  const judgeKind2 = find(judgeForm2,
+    node => node.name === 'target_kind' && node.tag === 'input');
+  assert.ok(judgeKind2, '第二个新建表单同样提供目标多选控件');
+  judgeKind2.checked = true;
+  await judgeKind2.handlers.change();
   await judgeForm2.handlers.submit({ preventDefault() {} });
   assert.equal(createdPayloads.length, 2, '合法 llm_judge 提交应发出请求');
+  // plan-261125 T7：multi_target 契约——目标提交数组
   assert.deepEqual(JSON.parse(JSON.stringify(createdPayloads[1])), {
     definition_id: 'judge.metric', version: 'v1',
-    metric_name: 'agent.answer_relevance', target_kind: 'agent_run',
+    metric_name: 'agent.answer_relevance', target_kind: ['agent_run'],
     method: 'llm_judge', output_type: 'number',
     judge_model: 'gpt-x', judge_params: { rubric: '按事实核对', temperature: 1 },
   });
@@ -639,6 +665,153 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   api.getCapabilities = realCaps;
   assert.match(alerts.join('\n'), /能力目录为空/);
   assert.ok(!find(body, node => node.tag === 'form'), '目录为空不得打开创建表单');
+
+  // -------------------------------------------------------------------------
+  // Part B2：multi_target 工作台（plan-261125 T7）：列表聚合行目标数组文本、
+  // 历史入口依据 history_version_count、历史仅传 definition_id 且展示完整
+  // 时间线、创建表单目标多选（目录联动推导/失效成员清除/无选择反馈/
+  // 提交数组）。
+  // -------------------------------------------------------------------------
+  {
+    const savedListEvaluators = api.listEvaluators;
+    const savedListResult = listResult;
+    const savedCaps = api.getCapabilities;
+    try {
+      // B2-1) 列表：目标列按数组文本渲染；历史入口依据 history_version_count
+      //       （筛选后匹配版本数 version_count=1 仍可打开完整历史）
+      listResult = { items: [
+        { definition_id: 'multi.kind', version: 'v1', metric_name: 'multi.kind',
+          target_kind: ['agent_run', 'retrieval'], method: 'deterministic',
+          version_count: 1, history_version_count: 2,
+          usage: { online_enabled: false, revision: 1 } },
+        { definition_id: 'single.kind', version: 'v1', metric_name: 'single.kind',
+          target_kind: ['agent_run'], method: 'deterministic',
+          version_count: 1, history_version_count: 1,
+          usage: { online_enabled: false, revision: 1 } },
+      ], next_cursor: null };
+      await moduleApi.refresh(state('evaluators'));
+      const rowOf = id => {
+        const rowNode = findAll(root, node => node.tag === 'tr')
+          .find(tr => new RegExp(id.replace('.', '\\.')).test(tr.textContent));
+        assert.ok(rowNode, '列表存在聚合行: ' + id);
+        return rowNode;
+      };
+      const multiRow = rowOf('multi.kind');
+      const singleRow = rowOf('single.kind');
+      assert.match(multiRow.textContent, /agent_run, retrieval/,
+        '列表目标列按数组文本渲染（multi_target）');
+      const multiHistoryBtn = find(multiRow,
+        node => node.tag === 'button' && node.textContent === '历史');
+      assert.ok(multiHistoryBtn && multiHistoryBtn.handlers.click,
+        'history_version_count>1 提供可用历史入口（独立于 version_count）');
+      const singleHistoryBtn = find(singleRow,
+        node => node.tag === 'button' && node.textContent === '历史');
+      assert.ok(singleHistoryBtn && singleHistoryBtn.disabled && !singleHistoryBtn.handlers.click,
+        'history_version_count<=1 历史入口置灰');
+
+      // B2-2) 历史：仅传 definition_id（不传 target_kind），筛选后匹配数为 1
+      //       仍能打开包含全部版本的完整时间线，行内目标按数组文本渲染
+      listResult = { items: [
+        { definition_id: 'multi.kind', version: 'v2', metric_name: 'multi.kind',
+          target_kind: ['agent_run', 'retrieval'], method: 'deterministic',
+          usage: { online_enabled: false, revision: 1 } },
+        { definition_id: 'multi.kind', version: 'v1', metric_name: 'multi.kind',
+          target_kind: ['agent_run'], method: 'deterministic',
+          usage: { online_enabled: true, revision: 2 } },
+      ], next_cursor: null };
+      await multiHistoryBtn.handlers.click();
+      assert.deepEqual(JSON.parse(JSON.stringify(listParamsHistory.at(-1))),
+        { definition_id: 'multi.kind' }, '历史请求仅传 definition_id');
+      const evalHistoryBackdrop = () => find(body, node => typeof node.className === 'string'
+        && node.className.split(/\s+/).includes('modal-backdrop')
+        && /评估器历史 - multi\.kind/.test(node.textContent));
+      const historyModal = evalHistoryBackdrop();
+      assert.ok(historyModal, '历史 Modal 挂载');
+      const historyRows = findAll(find(historyModal, node => node.tag === 'table'),
+        node => node.tag === 'tr' && node.parentElement.tag === 'tbody');
+      assert.equal(historyRows.length, 2, '历史展示完整时间线（含最新匹配版本）');
+      assert.match(historyRows[0].textContent, /agent_run, retrieval/,
+        '历史行目标按数组文本渲染');
+      const disableLegacy = find(historyRows[1],
+        node => node.tag === 'button' && node.textContent === '停用');
+      assert.ok(disableLegacy && !disableLegacy.disabled, '历史已启用版本可停用');
+      await disableLegacy.handlers.click();
+      assert.deepEqual(JSON.parse(JSON.stringify(usageCalls.at(-1))),
+        ['multi.kind', 'v1', { online_enabled: false, expected_revision: 2 }],
+        '历史停用提交该版本的 revision');
+      assert.ok(!evalHistoryBackdrop(), '停用成功后关闭历史弹窗');
+
+      // B2-3) 创建表单目标多选：选项由目录按方法/指标/输出联动推导；组合
+      //       变化时失效成员清除；无选择提交给出校验反馈；提交数组
+      api.getCapabilities = async () => ({ judge_configured: true, entries: [
+        { metric_name: 'm.num', method: 'deterministic',
+          target_kind: ['agent_run', 'retrieval'], output_type: 'number',
+          executable: true, judge_required: false, online_forbidden: false },
+        { metric_name: 'm.num', method: 'deterministic', target_kind: ['retrieval'],
+          output_type: 'score', executable: true, judge_required: false,
+          online_forbidden: false },
+        { metric_name: 'm.alt', method: 'deterministic', target_kind: ['kb_chunk'],
+          output_type: 'number', executable: true, judge_required: false,
+          online_forbidden: false },
+        { metric_name: 'm.txt', method: 'llm_judge', target_kind: ['agent_run'],
+          output_type: 'category', executable: false, judge_required: true,
+          online_forbidden: false },
+      ] });
+      await moduleApi.refresh(state('evaluators'));
+      await findButton('新建评估器').handlers.click();
+      const mtForm = find(body, node => node.tag === 'form');
+      assert.ok(mtForm, 'multi_target 新建表单打开');
+      const kindChecks = () => findAll(mtForm,
+        node => node.name === 'target_kind' && node.tag === 'input');
+      let kinds = kindChecks();
+      assert.deepEqual(kinds.map(c => c.value), ['agent_run', 'retrieval'],
+        '目标选项由目录按方法/指标/输出推导');
+      // 指标联动：切到 m.alt 后目标选项重建为 kb_chunk，切回 m.num 还原
+      // （动态区每次联动重建控件，须重新查找节点后再设值触发）
+      const metricOf = () => find(mtForm, node => node.name === 'metric_name');
+      assert.ok(metricOf() && metricOf().handlers.change, '指标变化须联动重建目标选项');
+      metricOf().value = 'm.alt';
+      await metricOf().handlers.change();
+      assert.deepEqual(kindChecks().map(c => c.value), ['kb_chunk'],
+        '指标变化联动重建目标选项');
+      metricOf().value = 'm.num';
+      await metricOf().handlers.change();
+      assert.deepEqual(kindChecks().map(c => c.value), ['agent_run', 'retrieval'],
+        '切回原指标还原目标选项');
+      kinds.forEach(c => { c.checked = true; });
+      await Promise.all(kinds.map(c => c.handlers.change()));
+      const mtOutput = find(mtForm, node => node.name === 'output_type');
+      assert.ok(mtOutput && mtOutput.handlers.change, '输出类型变化须联动重建目标选项');
+      mtOutput.value = 'score';
+      await mtOutput.handlers.change();
+      kinds = kindChecks();
+      assert.deepEqual(kinds.map(c => c.value), ['retrieval'],
+        '组合变化后目标选项按目录重新推导');
+      assert.equal(kinds[0].checked, true, '失效成员清除后合法成员保留勾选');
+      find(mtForm, node => node.name === 'definition_id').value = 'multi.new';
+      find(mtForm, node => node.name === 'version').value = 'v1';
+      // 无选择反馈：取消勾选后提交不得发请求
+      kinds[0].checked = false;
+      await kinds[0].handlers.change();
+      createdPayloads = [];
+      await mtForm.handlers.submit({ preventDefault() {} });
+      assert.equal(createdPayloads.length, 0, '未选择目标不得提交');
+      assert.match(body.textContent, /请至少选择一个目标类型/, '无选择给出校验反馈');
+      // 重新勾选提交：载荷目标为数组
+      kinds[0].checked = true;
+      await kinds[0].handlers.change();
+      await mtForm.handlers.submit({ preventDefault() {} });
+      assert.equal(createdPayloads.length, 1, '勾选目标后提交成功');
+      assert.deepEqual(JSON.parse(JSON.stringify(createdPayloads[0])), {
+        definition_id: 'multi.new', version: 'v1', metric_name: 'm.num',
+        target_kind: ['retrieval'], method: 'deterministic', output_type: 'score',
+      }, '提交目标为数组');
+    } finally {
+      api.listEvaluators = savedListEvaluators;
+      api.getCapabilities = savedCaps;
+      listResult = savedListResult;
+    }
+  }
 
   // -------------------------------------------------------------------------
   // Part C：annotations 视图（Task 12/spec 4.4 人工标注）
@@ -2800,7 +2973,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
         assert.equal(resultBox.children.length, 0, '结果文字框 textContent 安全渲染，无子元素');
         assert.ok(/\n\n/.test(resultBox.textContent), '结果文字框各段以空行分隔');
         assert.match(resultBox.textContent, /状态：通过 — 评估器产出了判定值，质量判定通过/);
-        assert.match(resultBox.textContent, /判定值：0\.9；门禁判定：通过/);
+        assert.match(resultBox.textContent, /判定值：0\.90；门禁判定：通过/);
         assert.match(resultBox.textContent, /结果说明：tool contract satisfied/);
         assert.equal(resultFrameCount(), 1, '评分详情 frame 打开时恰好挂载一个');
         assert.equal(findResultBoxCount(), 1, '结果文字框在详情弹窗内恰为一个');
@@ -2822,7 +2995,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
         // 按预期段落数组核对顺序与 join('\n\n')（基准 fixture 全段确定）
         assert.equal(resultBox.textContent, [
           '状态：通过 — 评估器产出了判定值，质量判定通过',
-          '判定值：0.9；门禁判定：通过',
+          '判定值：0.90；门禁判定：通过',
           '结果说明：tool contract satisfied',
         ].join('\n\n'), '基准用例段落顺序与空行分隔');
       }
@@ -2842,8 +3015,8 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
           expect: [/状态：质量不通过 — 评估器产出了判定值，但未达到通过标准/, /判定值：false；门禁判定：不通过/] },
         { name: 'value-passed-null-zero',
           result: { status: 'value', passed: null, typed_value: 0 }, job: null,
-          segments: [valueNeutralText, '判定值：0；门禁判定：无门禁判定'],
-          expect: [/状态：数值 — 已产出判定值，未提供门禁判定，不推断通过或质量不通过/, /判定值：0；门禁判定：无门禁判定/] },
+          segments: [valueNeutralText, '判定值：0.00；门禁判定：无门禁判定'],
+          expect: [/状态：数值 — 已产出判定值，未提供门禁判定，不推断通过或质量不通过/, /判定值：0.00；门禁判定：无门禁判定/] },
         { name: 'value-passed-undefined-dash',
           result: { status: 'value', passed: undefined, typed_value: null }, job: null,
           segments: [valueNeutralText, '判定值：-；门禁判定：无门禁判定'],
@@ -3007,12 +3180,12 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       await runResultBoxCase({
         name: 'value-passed-string-true',
         result: { status: 'value', passed: 'true', typed_value: 1 },
-        segments: [valueNeutralText, '判定值：1；门禁判定：无门禁判定'],
+        segments: [valueNeutralText, '判定值：1.00；门禁判定：无门禁判定'],
       });
       await runResultBoxCase({
         name: 'value-passed-number-1',
         result: { status: 'value', passed: 1, typed_value: 2.5 },
-        segments: [valueNeutralText, '判定值：2.5；门禁判定：无门禁判定'],
+        segments: [valueNeutralText, '判定值：2.50；门禁判定：无门禁判定'],
       });
       await runResultBoxCase({
         name: 'value-passed-object-typed-object',
@@ -3152,7 +3325,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
           '长说明和原始换行完整保留不截断');
         assert.equal(findResultBox().textContent, [
           valueNeutralText,
-          '判定值：0；门禁判定：无门禁判定',
+          '判定值：0.00；门禁判定：无门禁判定',
           '结果说明：首行\n' + '长'.repeat(500) + '\n末行',
         ].join('\n\n'), '长说明段落顺序与空行分隔完整');
       }
@@ -3624,6 +3797,31 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       await flush();
       assert.deepEqual(JSON.parse(JSON.stringify(listParamsHistory.at(-1))), { limit: 20 },
         '重新查询清空游标栈回首页');
+      // plan-261125 T7：旧格式游标（服务端游标格式版本 v=1 起返回 422
+      // protocol_invalid）——携带游标时自动恢复一次：清空游标栈、保留筛选，
+      // 立即重取首页，不渲染「重新查询」按钮
+      evalMethodFilter().value = 'deterministic';
+      await evalMethodFilter().handlers.change();
+      await flush();
+      listParamsHistory.length = 0;
+      api.listEvaluators = async params => {
+        listParamsHistory.push(params);
+        if (params.cursor) throw new Error('protocol_invalid');
+        return listResult;
+      };
+      await pagerBtn('下一页').handlers.click();
+      await flush();
+      assert.deepEqual(JSON.parse(JSON.stringify(listParamsHistory.at(-1))),
+        { limit: 20, method: 'deterministic' }, 'protocol_invalid 自动清栈并带原筛选重取首页');
+      assert.equal(findButton('重新查询', root), undefined, '自动恢复不渲染重新查询按钮');
+      assert.match(root.textContent, /eval-page1/, '恢复后渲染首页内容');
+      // 恢复仅执行一次：带游标失败触发一次重取；重取（无游标）仍失败时走
+      // 通用同页重试，不形成清栈循环
+      api.listEvaluators = async () => { throw new Error('protocol_invalid'); };
+      await pagerBtn('下一页').handlers.click();
+      await flush();
+      assert.match(root.textContent, /评估器列表加载失败/, '恢复仅一次：重取失败走通用重试');
+      assert.ok(findButton('重试', root), '无游标 protocol_invalid 保留同页重试');
       // 非游标 422（protocol_invalid 也用于参数校验）：不得走重新查询清栈分支
       api.listEvaluators = async () => { throw new Error('protocol_invalid'); };
       await moduleApi.refresh(state('evaluators'));
@@ -4487,6 +4685,12 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     srcMethod2.value = 'deterministic';
     srcMethod2.handlers.change();
     find(srcForm2, node => node.name === 'version').value = 'v9';
+    // plan-261125 T7：multi_target 多选——方法切到 deterministic 后来源的
+    // agent_run 成员失效被清除，不自动重选，须显式勾选目录兼容成员再提交
+    const kind2 = find(srcForm2, node => node.name === 'target_kind' && node.tag === 'input');
+    assert.ok(kind2 && !kind2.checked, '失效成员清除后不自动重选');
+    kind2.checked = true;
+    await kind2.handlers.change();
     createdPayloads = [];
     await srcForm2.handlers.submit({ preventDefault() {} });
     assert.equal(createdPayloads.length, 1, 'deterministic 合法提交');
@@ -4512,6 +4716,11 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     assert.equal(judgeModelInputOf(emptyForm).value, '', '无有效供给时预填留空');
     find(emptyForm, node => node.name === 'definition_id').value = 'judge.none';
     find(emptyForm, node => node.name === 'version').value = 'v1';
+    // plan-261125 T7：目标为多选控件，提交前须显式勾选
+    const emptyKind = find(emptyForm, node => node.name === 'target_kind' && node.tag === 'input');
+    assert.ok(emptyKind, 'llm_judge 表单提供目标多选控件');
+    emptyKind.checked = true;
+    await emptyKind.handlers.change();
     createdPayloads = [];
     await emptyForm.handlers.submit({ preventDefault() {} });
     assert.equal(createdPayloads.length, 1, '无供给留空可提交');
@@ -4590,39 +4799,25 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   }
 
   // -------------------------------------------------------------------------
-  // Part J（spec-261119 + plan-261124 T8）：会话评分锁定 target_kind；
-  // 运行评分切换 run 粒度独立端点 + 视图隔离
-  // J1：init(state.route={scope:'session-scores'}) 后 calls 含 listResults，
-  //     params.target_kind === 'session_feedback'；筛选区不含
-  //     results_target_kind 下拉；页面标题外壳为“会话评分”
-  // J2：run-scores 走独立端点 listRunScores（calls 含 listRunScores、
-  //     runParamsHistory 参数无 target_kind），标题“运行评分”，5 列表头
-  //     [来源会话, AgentRun, 评分, 最近时间, 操作]、每行 5 单元格，
-  //     AgentRun 列显示 run_id，评分列 指标名=值 + 状态徽标
-  // J2b：同一会话两个 run 各自成行，行序与接口返回一致
-  // J2c：同 run 多指标逐条（0/false/null/对象值原样 + passed 三态徽标）
-  // J2d：session 冲突/缺失行回退“未关联会话”，不生成 observations 链接
-  // J2e：XSS（metrics/run_id 含 <img onerror>/&）在列表与弹窗均文本渲染，
-  //      仅保留合法 observations 直达链接；打开弹窗零新请求
-  // J3：会话页变更状态筛选 -> listResults 仍带 target_kind=session_feedback
-  //     且游标重置（不带旧 cursor）
-  // J4：会话页下一页 -> listResults 携带游标且 target_kind 不变；返回第 1 页同理
-  // J5：会话页 -> run-scores -> 再切回：会话页筛选保留、两视图游标各自
-  //     重置；runParams 不含 target_kind，会话参数不含运行类型
-  // J6：乱序防护——listResults 可控延迟返回，后发请求先渲染时，迟到的
-  //     成功响应不落 DOM（旧数据区不被旧 items 覆盖）
-  // J7：空态——锁定类型不计为用户筛选：空数据且无其它筛选 -> “暂无会话
-  //     评分...”/“暂无运行评分...”分支；有用户筛选 -> 提示调整筛选
-  // J8：评分明细视图（scope:'results'）不受影响：可渲染 results_target_kind
-  //     下拉且 options 含 session_feedback，target_kind 默认空（全部目标）
-  // J9：experiment-results 视图不受影响：仍请求 listExperimentResults、
-  //     不请求 listResults/listRunScores
-  // J11：B 类总闸关闭（api.status 返回 {enabled:false}）进入锁定视图：
-  //      仅显示停用提示，不发起 listResults/listRunScores
-  // J12：run-scores 带游标请求返回 cursor_invalid：显示“重新查询”，点击后
-  //      仍调 listRunScores、游标清空、筛选保留、不外发 target_kind
-  // J13：results/session-scores/experiment-results 三视图列集合不变（8 列）
-  // -------------------------------------------------------------------------
+  // Part J: 会话与运行综合分、独立筛选分页、详情和乱序保护。
+  const scoreWeights = {
+    'agent.answer_relevance': 30, 'agent.answer_faithfulness': 35,
+    'agent.task_success': 25, 'agent.tool_contract': 10,
+  };
+  const sessionRow = (sessionId, overrides) => Object.assign({
+    session_id: sessionId, target_service: 'n-agent',
+    last_created_at: '2026-11-19T00:00:00+00:00',
+    human_feedback: [],
+    composite: { status: 'value', value: 0.75, scored_runs: 2, total_runs: 3 },
+  }, overrides);
+  const sessionParamsHistory = [];
+  let sessionScoresPage = { items: [], next_cursor: null };
+  const lastSessionParams = () => JSON.parse(JSON.stringify(sessionParamsHistory.at(-1) || {}));
+  api.listSessionScores = async params => {
+    calls.push(['listSessionScores']);
+    sessionParamsHistory.push(params);
+    return { ...sessionScoresPage, score_weights: scoreWeights };
+  };
   const lockedRow = (metricName, sessionId) => ({
     result_id: 'res-lock-' + metricName, metric_name: metricName, provenance: 'human',
     session_id: sessionId || 'source-session-1', target_service: 'n-agent', run_id: 'run-1',
@@ -4643,30 +4838,48 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     target_service: 'n-agent', run_id: runId || 'run-1',
     session_id: 'source-session-1',
     metrics: [runMetric(metricName, 0.9, 'value', true)],
+    composite: { status: 'value', value: 0.9 },
     result_count: 1, last_created_at: '2026-11-19T00:00:00+00:00',
   }, overrides || {});
   const lastRunParams = () => JSON.parse(JSON.stringify(runParamsHistory.at(-1) || {}));
   const runBodyRows = () => findAll(root, node => node.tag === 'tr'
     && node.children.some(c => c.tag === 'td'));
 
-  // J1) session-scores：锁定 session_feedback + 无目标类型下拉 + 标题外壳
-  resultsPage = { items: [lockedRow('j1.session.metric')], next_cursor: null };
+  // J1) 会话综合分、覆盖率与独立的人评详情
+  sessionScoresPage = { items: [sessionRow('j1.session', {
+    human_feedback: [{ result_id: 'j1.feedback', typed_value: true, status: 'value' }],
+  }), sessionRow('j1.unknown', {
+    composite: { status: 'value', value: 0.6, scored_runs: 1, total_runs: null },
+  }), sessionRow('j1.zero', {
+    composite: { status: 'value', value: 0, scored_runs: 1, total_runs: 1 },
+  })], next_cursor: null };
   resultsParamsHistory.length = 0;
   calls.length = 0;
   await moduleApi.refresh(state('session-scores'));
   await flush();
-  assert.equal(resultsParamsHistory.length, 1, 'session-scores 发起 listResults');
-  assert.equal(lastResultsParams().target_kind, 'session_feedback',
-    '会话评分锁定 target_kind=session_feedback');
-  assert.equal(find(root, node => node.name === 'results_target_kind'), undefined,
-    '锁定视图不渲染目标类型下拉');
-  assert.ok(lockedViewTitles().includes('会话评分'), '页面标题外壳为会话评分');
-  assert.match(root.textContent, /j1\.session\.metric/);
-  assert.ok(calls.some(c => c[0] === 'listResults'));
+  assert.equal(lastSessionParams().target_kind, undefined, '会话端点不传目标类型');
+  assert.equal(resultsParamsHistory.length, 0, '会话综合分不查询原始结果列表');
+  assert.equal(find(root, node => node.name === 'results_target_kind'), undefined);
+  assert.ok(lockedViewTitles().includes('会话评分'));
+  assert.match(root.textContent, /0\.75（已评分 2\/3）/);
+  assert.match(root.textContent, /0\.60（覆盖率未知）/);
+  assert.match(root.textContent, /0\.00（已评分 1\/1）/);
+  assert.match(root.textContent, /回答相关度 30%.*回答忠实度 35%.*任务成功 25%.*工具契约 10%/);
+  const previousGetResult = api.getResult;
+  let sessionFeedbackId;
+  api.getResult = async id => {
+    sessionFeedbackId = id;
+    return { result: { typed_value: true, status: 'value' } };
+  };
+  await findButton('有帮助', root).handlers.click();
+  assert.equal(sessionFeedbackId, 'j1.feedback');
+  find(findAll(body, node => hasClassName(node, 'modal-backdrop')).at(-1),
+    node => node.textContent === '×' && node.handlers.click).handlers.click();
+  api.getResult = previousGetResult;
 
   // J2) run-scores：独立 run 粒度端点 listRunScores + 5 列渲染
   runScoresPage = { items: [runRow('j2.run.metric', 'run-j2-1')],
-    next_cursor: null, total_pages: 1 };
+    next_cursor: null, total_pages: 1, score_weights: scoreWeights };
   runParamsHistory.length = 0;
   calls.length = 0;
   await moduleApi.refresh(state('run-scores'));
@@ -4679,16 +4892,16 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     '锁定视图不渲染目标类型下拉');
   assert.ok(lockedViewTitles().includes('运行评分'), '页面标题外壳为运行评分');
   const runHeaderLabels = () => findAll(root, node => node.tag === 'th')
-    .map(node => node.textContent);
-  assert.deepEqual(runHeaderLabels(), ['来源会话', 'AgentRun', '评分', '最近时间', '操作'],
+    .map(node => (find(node, child => hasClassName(child, 'panel-title')) || node).textContent);
+  assert.deepEqual(runHeaderLabels(), ['来源会话', 'AgentRun', '综合分', '最近时间', '操作'],
     'run-scores 5 列表头');
   assert.equal(runBodyRows().length, 1, '一个 run 一行');
   assert.ok(runBodyRows().every(row => row.children.filter(c => c.tag === 'td').length === 5),
     '每行 5 单元格');
   assert.match(root.textContent, /run-j2-1/, 'AgentRun 列显示 run_id');
-  assert.match(root.textContent, /j2\.run\.metric=0\.9/, '评分列展示 指标名=值');
-  assert.ok(findAll(root, node => hasClassName(node, 'badge'))
-    .some(node => node.textContent === '通过'), '评分列附状态徽标');
+  assert.equal(runBodyRows()[0].children[2].textContent, '0.90', '评分列仅显示综合分');
+  assert.match(root.textContent, /不适用项移出分母.*回答相关度 30%/);
+  assert.doesNotMatch(root.textContent, /j2\.run\.metric/, '分项不在列表重复展示');
   assert.ok(find(root, node => node.tag === 'a'
     && node.href === '/observations/sessions/source-session-1'),
     '来源会话列保留 observations 直达链接');
@@ -4706,28 +4919,42 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.ok(root.textContent.indexOf('run-j2b-1') < root.textContent.indexOf('run-j2b-2'),
     '行序与接口返回一致');
 
-  // J2c) 同 run 多指标逐条：0/false/null/对象值原样文本 + passed 三态徽标
-  runScoresPage = { items: [Object.assign(runRow('', 'run-j2c'), {
+  // J2c) 综合分的原因和分项保留在详情
+  runScoresPage = { items: [runRow('', 'run-j2c', {
     metrics: [
       runMetric('j2c.zero', 0, 'value', true),
       runMetric('j2c.false', false, 'value', false),
       runMetric('j2c.null', null, 'value', null),
       runMetric('j2c.object', { k: 'v' }, 'value', true),
-      runMetric('j2c.skipped', 0.5, 'skipped', null),
+      runMetric('j2c.skipped', null, 'skipped', null),
+      runMetric('j2c.error', null, 'error', null),
     ],
-    result_count: 5,
+    composite: {
+      status: 'insufficient', value: null,
+      components: [
+        { metric_name: 'agent.answer_relevance', weight: 30, status: 'value', value: 1 },
+        { metric_name: 'agent.answer_faithfulness', weight: 35, status: 'insufficient',
+          value: null, reason: '缺少检索原文' },
+        { metric_name: 'agent.tool_contract', weight: 10, status: 'not_applicable',
+          value: null, reason: '未调用工具' },
+      ],
+    },
   })], next_cursor: null, total_pages: 1 };
   await moduleApi.refresh(state('run-scores'));
   await flush();
-  assert.match(root.textContent, /j2c\.zero=0/, '数值 0 原样显示');
-  assert.match(root.textContent, /j2c\.false=false/, '布尔 false 原样显示');
-  assert.match(root.textContent, /j2c\.null=-/, 'null 显示 -');
-  assert.match(root.textContent, /j2c\.object=\{"k":"v"\}/, '对象值 JSON 文本');
-  const j2cBadges = findAll(root, node => hasClassName(node, 'badge'))
-    .map(node => node.textContent);
-  for (const label of ['通过', '质量不通过', '数值', '跳过']) {
-    assert.ok(j2cBadges.includes(label), 'passed/状态三态徽标: ' + label);
+  assert.equal(runBodyRows()[0].children[2].textContent, '证据不足');
+  assert.doesNotMatch(root.textContent, /j2c\.skipped/, '评分列只显示总分状态');
+  await findButton('详情', root).handlers.click();
+  const skippedDetail = find(body, node => hasClassName(node, 'modal-backdrop')
+    && node.textContent.includes('run-j2c'));
+  assert.match(skippedDetail.textContent, /agent\.answer_relevance30%1\.00/);
+  assert.match(skippedDetail.textContent, /agent\.answer_faithfulness35%-证据不足缺少检索原文/);
+  assert.match(skippedDetail.textContent, /agent\.tool_contract10%-不适用未调用工具/);
+  for (const label of ['j2c.zero0.00', 'j2c.falsefalse', 'j2c.null-', 'j2c.object{"k":"v"}',
+    'j2c.skipped-跳过', 'j2c.error-评估失败']) {
+    assert.ok(skippedDetail.textContent.includes(label), '详情保留原始评分: ' + label);
   }
+  find(skippedDetail, node => node.textContent === '×' && node.handlers.click).handlers.click();
 
   // J2d) session 冲突/缺失回退：session_id=null 行显示 未关联会话，
   //      不生成 observations 链接
@@ -4753,8 +4980,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   await moduleApi.refresh(state('run-scores'));
   await flush();
   assert.ok(root.textContent.includes('run-xss&' + xssPayload), 'run_id 载荷文本渲染');
-  assert.ok(root.textContent.includes('xss&' + xssPayload), '指标名载荷文本渲染');
-  assert.ok(root.textContent.includes(xssPayload + '&amp;'), '指标值载荷文本渲染');
+  assert.ok(!runBodyRows()[0].children[2].textContent.includes(xssPayload), '列表仅显示综合分');
   assert.equal(findAll(root, node => node.tag === 'img' || node.tag === 'script').length, 0,
     '载荷不得注入 img/script 子节点');
   const xssLinks = findAll(root, node => node.tag === 'a').map(node => node.href);
@@ -4781,69 +5007,36 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.equal(findAll(body, node => hasClassName(node, 'modal-backdrop')).length,
     xssBackdropsBefore, '弹窗关闭还原');
 
-  // J3) 会话页筛选变更：锁定类型保留 + 游标重置
-  resultsPage = { items: [lockedRow('j3.session.metric')], next_cursor: 'tok-j3' };
+  // J3–J5) 会话的活动日期筛选、翻页和运行视图隔离
+  sessionScoresPage = { items: [sessionRow('j3.session')], next_cursor: 'tok-j3' };
   await moduleApi.refresh(state('session-scores'));
-  await flush();
   await findButton('下一页').handlers.click();
   await flush();
-  assert.equal(lastResultsParams().cursor, 'tok-j3', 'J3 前置：已带游标翻页');
-  resultsPage = { items: [lockedRow('j3.session.metric2')], next_cursor: null };
-  const j3Status = find(root, node => node.name === 'results_status' && node.handlers.change);
-  assert.ok(j3Status, '锁定视图保留状态筛选控件');
-  j3Status.value = 'value';
-  await j3Status.handlers.change();
+  assert.equal(lastSessionParams().cursor, 'tok-j3');
+  const dateFilter = () => find(root, node => node.name === 'results_created_from');
+  dateFilter().value = '2026-11-19T00:00:00Z';
+  await dateFilter().handlers.change();
   await flush();
-  const j3Params = lastResultsParams();
-  assert.equal(j3Params.target_kind, 'session_feedback', '筛选变更后锁定类型保留');
-  assert.equal(j3Params.cursor, undefined, '筛选变更重置游标');
-  assert.equal(j3Params.status, 'value', '用户筛选进入查询');
-
-  // J4) 会话页双向翻页：游标进出 + 锁定类型不变
-  resultsPage = { items: [lockedRow('j4.session.metric')], next_cursor: 'tok-j4' };
-  const j4Status = find(root, node => node.name === 'results_status' && node.handlers.change);
-  j4Status.value = '';
-  await j4Status.handlers.change();
-  await flush();
+  assert.deepEqual(lastSessionParams(), { limit: 20, created_from: '2026-11-19T00:00:00Z' });
   await findButton('下一页').handlers.click();
   await flush();
-  const j4NextParams = lastResultsParams();
-  assert.equal(j4NextParams.cursor, 'tok-j4', '下一页携带游标');
-  assert.equal(j4NextParams.target_kind, 'session_feedback', '翻页后锁定类型不变');
-  resultsPage = { items: [lockedRow('j4.session.metric2')], next_cursor: null };
+  assert.equal(lastSessionParams().cursor, 'tok-j3');
   await findButton('上一页').handlers.click();
   await flush();
-  const j4PrevParams = lastResultsParams();
-  assert.equal(j4PrevParams.cursor, undefined, '上一页回到首页不带游标');
-  assert.equal(j4PrevParams.target_kind, 'session_feedback', '回退后锁定类型不变');
-
-  // J5) 视图隔离：会话页筛选保留、游标重置、参数互不含对方类型
-  const j5Status = find(root, node => node.name === 'results_status' && node.handlers.change);
-  j5Status.value = 'error';
-  await j5Status.handlers.change();
-  await flush();
-  assert.equal(lastResultsParams().status, 'error');
+  assert.equal(lastSessionParams().cursor, undefined);
   runScoresPage = { items: [runRow('j5.run.metric', 'run-j5')],
     next_cursor: null, total_pages: 1 };
   runParamsHistory.length = 0;
   await moduleApi.refresh(state('run-scores'));
   await flush();
-  const j5RunParams = lastRunParams();
-  assert.equal(runParamsHistory.length, 1, 'run-scores 仍走 listRunScores');
-  assert.ok(!('target_kind' in j5RunParams) && !('agent_run' in j5RunParams)
-    && !('session_feedback' in j5RunParams), 'run 参数不含任何锁定类型');
-  assert.equal(j5RunParams.status, undefined, 'run-scores 不继承会话页用户筛选');
-  assert.equal(j5RunParams.cursor, undefined, 'run-scores 游标重置回第 1 页');
-  resultsPage = { items: [], next_cursor: null };
+  assert.equal(runParamsHistory.length, 1);
+  assert.deepEqual(lastRunParams(), { limit: 20 });
+  sessionScoresPage = { items: [], next_cursor: null };
   await moduleApi.refresh(state('session-scores'));
   await flush();
-  const j5BackParams = lastResultsParams();
-  assert.equal(j5BackParams.target_kind, 'session_feedback', '切回会话页锁定类型不变');
-  assert.equal(j5BackParams.status, 'error', 'session-scores 保留自己的筛选');
-  assert.equal(j5BackParams.cursor, undefined, '重进 session-scores 游标重置');
-  assert.ok(!('agent_run' in j5BackParams), '会话参数不含运行类型');
-  assert.equal(find(root, node => node.name === 'results_status').value, 'error',
-    '筛选控件回显保留值');
+  assert.equal(lastSessionParams().created_from, '2026-11-19T00:00:00Z');
+  assert.equal(lastSessionParams().cursor, undefined);
+  assert.equal(dateFilter().value, '2026-11-19T00:00:00Z');
 
   // J12) run-scores cursor_invalid：重新查询仍调 listRunScores、清空游标、
   //      保留筛选、不外发 target_kind
@@ -4875,55 +5068,55 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.equal(j12RunParams.cursor, undefined, '重新查询清空游标');
   assert.equal(j12RunParams.status, 'value', '重新查询保留用户筛选');
   assert.ok(!('target_kind' in j12RunParams), '重新查询仍不外发锁定类型');
-  assert.match(root.textContent, /j12\.run\.retry/, '重新查询渲染 run 粒度行');
+  assert.match(root.textContent, /run-j12/, '重新查询渲染 run 粒度行');
 
   // J6) 乱序防护：后发请求先渲染，迟到的成功响应不落 DOM
   const j6Resolvers = [];
-  const realListResultsJ = api.listResults;
-  api.listResults = params => {
-    calls.push(['listResults']);
-    resultsParamsHistory.push(params);
+  const realListSessionScoresJ = api.listSessionScores;
+  api.listSessionScores = params => {
+    calls.push(['listSessionScores']);
+    sessionParamsHistory.push(params);
     return new Promise(resolve => j6Resolvers.push(resolve));
   };
-  resultsPage = { items: [lockedRow('j6.late.item')], next_cursor: null };
+  sessionScoresPage = { items: [sessionRow('j6.late.item')], next_cursor: null };
   const j6First = moduleApi.refresh(state('session-scores'));
   await flush();
   assert.equal(j6Resolvers.length, 1, 'J6 首请求已发出');
   const j6OldDataBody = find(root, node => hasClassName(node, 'evaluations-data-body'));
   assert.ok(j6OldDataBody, 'J6 首渲染已构建数据区');
   // 用户变更状态筛选：同视图第二个请求（新 seq）
-  resultsPage = { items: [lockedRow('j6.fresh.item')], next_cursor: null };
-  const j6Status = find(root, node => node.name === 'results_status' && node.handlers.change);
-  j6Status.value = 'skipped';
+  sessionScoresPage = { items: [sessionRow('j6.fresh.item')], next_cursor: null };
+  const j6Status = find(root, node => node.name === 'results_created_from' && node.handlers.change);
+  j6Status.value = '2026-11-20T00:00:00Z';
   j6Status.handlers.change();
   await flush();
   assert.equal(j6Resolvers.length, 2, 'J6 第二请求已发出');
   // 后发请求先完成并渲染
-  j6Resolvers[1]({ items: [lockedRow('j6.fresh.item')], next_cursor: null });
+  j6Resolvers[1]({ items: [sessionRow('j6.fresh.item')], next_cursor: null });
   await flush();
   assert.match(root.textContent, /j6\.fresh\.item/, '新请求先渲染');
   // 老请求迟到完成：不得把旧 items 追加回任何存活 DOM
-  j6Resolvers[0]({ items: [lockedRow('j6.late.item')], next_cursor: null });
+  j6Resolvers[0]({ items: [sessionRow('j6.late.item')], next_cursor: null });
   await flush();
   assert.doesNotMatch(j6OldDataBody.textContent, /j6\.late\.item/,
     '迟到成功响应不得落入旧数据区');
   assert.equal(findAll(j6OldDataBody, node => node.tag === 'table').length, 0,
     '迟到成功响应不得向旧数据区追加表格');
   assert.match(root.textContent, /j6\.fresh\.item/, '迟到响应不得覆盖新渲染');
-  api.listResults = realListResultsJ;
+  api.listSessionScores = realListSessionScoresJ;
   await j6First;
 
   // J7) 空态：锁定类型不计为用户筛选
-  resultsPage = { items: [], next_cursor: null };
-  const j7Clear = find(root, node => node.name === 'results_status' && node.handlers.change);
+  sessionScoresPage = { items: [], next_cursor: null };
+  const j7Clear = find(root, node => node.name === 'results_created_from' && node.handlers.change);
   j7Clear.value = '';
   await j7Clear.handlers.change();
   await flush();
   assert.match(root.textContent, /暂无会话评分/, '锁定视图空数据用类型语义空态');
   assert.doesNotMatch(root.textContent, /暂无评估结果，评估作业完成后/,
     '固定类型不得被视为用户筛选以外的默认空态口径');
-  const j7Status = find(root, node => node.name === 'results_status' && node.handlers.change);
-  j7Status.value = 'error';
+  const j7Status = find(root, node => node.name === 'results_created_from' && node.handlers.change);
+  j7Status.value = '2026-11-21T00:00:00Z';
   await j7Status.handlers.change();
   await flush();
   assert.match(root.textContent, /调整或清空筛选条件/,
@@ -4987,20 +5180,17 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.ok(experimentResultParams.length > j9ExperimentCount,
     'experiment-results 仍请求 listExperimentResults');
 
-  // J13) 既有三视图列集合不变：results/session-scores/experiment-results
-  //      均为 8 列且集合一致（run-scores 改 5 列不回归旧视图）。
-  //      先播种非空 resultsPage：三视图空态不渲染表格，无表头可比；
-  //      results 视图沿用 Part E 遗留筛选，不影响列集合。
+  // J13) 会话使用综合评分列，普通和实验评分明细继续使用原表头。
   resultsPage = { items: [lockedRow('j13.legacy.metric')], next_cursor: null };
   await moduleApi.refresh(state('results'));
   await flush();
   const j13ResultsHeaders = findAll(root, node => node.tag === 'th')
     .map(node => node.textContent);
   assert.equal(j13ResultsHeaders.length, 8, '评分明细 8 列');
+  sessionScoresPage = { items: [sessionRow('j13.session')], next_cursor: null };
   await moduleApi.refresh(state('session-scores'));
   await flush();
-  assert.deepEqual(findAll(root, node => node.tag === 'th').map(node => node.textContent),
-    j13ResultsHeaders, 'session-scores 列集合不变（8 列）');
+  assert.deepEqual(runHeaderLabels(), ['来源会话', '综合分', '会话人评', '最近时间']);
   await moduleApi.refresh(state('experiment-results'));
   await flush();
   assert.deepEqual(findAll(root, node => node.tag === 'th').map(node => node.textContent),
@@ -5024,8 +5214,8 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
         api: {
           evaluations: {
             status: async () => ({ enabled: true }),
-            listResults: async () =>
-              ({ items: [lockedRow('j10.session.metric')], next_cursor: null }),
+            listSessionScores: async () =>
+              ({ items: [sessionRow('j10.session')], next_cursor: null }),
             listRunScores: async () =>
               ({ items: [runRow('j10.run.metric', 'run-j10')], next_cursor: null }),
           },
@@ -5057,7 +5247,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     await j10FirstRender;
     await j10SecondRender;
     await flush();
-    assert.match(j10Root.textContent, /j10\.run\.metric/,
+    assert.match(j10Root.textContent, /run-j10/,
       '新视图（run-scores）正常渲染 run 粒度列表');
     assert.equal(findAll(j10OldDataBody, node => node.tag === 'table').length, 0,
       '迟到的会话标题解析不得把旧 items 追加回已废弃页面');
@@ -5097,11 +5287,12 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     node => node.tag === 'button' && node.textContent === '关闭').handlers.click();
   await flush();
 
-  // J14b) 空 metrics 防御：metrics 空数组/缺失不崩溃，行仍 5 单元格，
-  //       评分列不产生指标行
+  // J14b) 缺少综合分显示未评分，数值零仍显示 0.00。
   runScoresPage = { items: [
-    runRow('', 'run-j14-empty', { metrics: [], result_count: 0 }),
-    runRow('', 'run-j14-missing', { metrics: null, result_count: 0 }),
+    runRow('', 'run-j14-empty', { metrics: [], result_count: 0, composite: null }),
+    runRow('', 'run-j14-missing', {
+      metrics: null, result_count: 0, composite: { status: 'value', value: 0 },
+    }),
   ], next_cursor: null, total_pages: 1 };
   await moduleApi.refresh(state('run-scores'));
   await flush();
@@ -5109,9 +5300,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.ok(runBodyRows().every(row => row.children.filter(c => c.tag === 'td').length === 5),
     'J14b 空 metrics 每行仍 5 单元格');
   const j14ScoreCells = runBodyRows().map(row => row.children.filter(c => c.tag === 'td')[2]);
-  assert.ok(j14ScoreCells.every(cell =>
-    findAll(cell, node => hasClassName(node, 'evaluations-run-score-line')).length === 0),
-    'J14b 空 metrics 评分列无指标行');
+  assert.deepEqual(j14ScoreCells.map(cell => cell.textContent), ['未评分', '0.00']);
 
   // J14c) 其他服务会话纯文本 + n-agent 会话链接经 encodeURIComponent
   runScoresPage = { items: [
@@ -5175,7 +5364,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   j14RetryArmed = false;
   await findButton('重试', root).handlers.click();
   await flush();
-  assert.match(root.textContent, /j14\.retry\.metric/, 'J14d 普通重试渲染 run 粒度行');
+  assert.match(root.textContent, /run-j14-retry/, 'J14d 普通重试渲染 run 粒度行');
   api.listRunScores = realRunScoresJ14;
 
   // J14e) 延迟 Promise：旧列表成功/异常在切换视图后的失效
@@ -5186,7 +5375,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     runParamsHistory.push(params);
     return new Promise((resolve, reject) => j14eResolvers.push({ resolve, reject }));
   };
-  resultsPage = { items: [lockedRow('j14.fresh.session')], next_cursor: null };
+  sessionScoresPage = { items: [sessionRow('j14.fresh.session')], next_cursor: null };
   const j14eStaleRender = moduleApi.refresh(state('run-scores'));
   await flush();
   assert.equal(j14eResolvers.length, 1, 'J14e 旧视图请求已挂起');
@@ -5198,7 +5387,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     next_cursor: null, total_pages: 1 });
   await flush();
   await j14eStaleRender;
-  assert.doesNotMatch(root.textContent, /j14\.stale\.metric/, 'J14e 迟到成功响应不落 DOM');
+  assert.doesNotMatch(root.textContent, /run-j14-stale/, 'J14e 迟到成功响应不落 DOM');
   assert.match(root.textContent, /j14\.fresh\.session/, 'J14e 成功失效后新视图保留');
   // 迟到的旧视图异常：不产生错误态
   const j14eStaleErrRender = moduleApi.refresh(state('run-scores'));
@@ -5236,16 +5425,16 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   j14fResolvers[1].resolve({ items: [runRow('j14f.fresh.metric', 'run-j14f-fresh')],
     next_cursor: null, total_pages: 1 });
   await flush();
-  assert.match(root.textContent, /j14f\.fresh\.metric/, 'J14f 新响应先渲染');
+  assert.match(root.textContent, /run-j14f-fresh/, 'J14f 新响应先渲染');
   j14fResolvers[0].resolve({ items: [runRow('j14f.stale.metric', 'run-j14f-stale')],
     next_cursor: null, total_pages: 1 });
   await flush();
   await j14fFirstRender;
-  assert.doesNotMatch(j14fOldDataBody.textContent, /j14f\.stale\.metric/,
+  assert.doesNotMatch(j14fOldDataBody.textContent, /run-j14f-stale/,
     'J14f 迟到成功响应不得落入旧数据区');
   assert.equal(findAll(j14fOldDataBody, node => node.tag === 'table').length, 0,
     'J14f 迟到成功响应不得向旧数据区追加表格');
-  assert.match(root.textContent, /j14f\.fresh\.metric/, 'J14f 迟到成功不覆盖新渲染');
+  assert.match(root.textContent, /run-j14f-fresh/, 'J14f 迟到成功不覆盖新渲染');
   // 旧异常失效：新请求成功渲染后，旧请求迟到异常不产生错误态
   j14fStatus.value = '';
   j14fStatus.handlers.change();
@@ -5257,12 +5446,12 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   j14fResolvers[3].resolve({ items: [runRow('j14f.errfresh.metric', 'run-j14f-errfresh')],
     next_cursor: null, total_pages: 1 });
   await flush();
-  assert.match(root.textContent, /j14f\.errfresh\.metric/, 'J14f 异常场景新响应先渲染');
+  assert.match(root.textContent, /run-j14f-errfresh/, 'J14f 异常场景新响应先渲染');
   j14fResolvers[2].reject(new Error('stale-boom'));
   await flush();
   assert.doesNotMatch(root.textContent, /结果加载失败：stale-boom/,
     'J14f 迟到异常不产生错误态');
-  assert.match(root.textContent, /j14f\.errfresh\.metric/, 'J14f 迟到异常不覆盖成功渲染');
+  assert.match(root.textContent, /run-j14f-errfresh/, 'J14f 迟到异常不覆盖成功渲染');
   api.listRunScores = realRunScoresOriginal;
 
   // -------------------------------------------------------------------------
@@ -5397,11 +5586,11 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     await j16FirstRender;
     await flush();
     await flush();
-    assert.match(j16Root.textContent, /j16\.fresh\.metric/, 'J16 重查渲染新 items');
+    assert.match(j16Root.textContent, /run-j16-b/, 'J16 重查渲染新 items');
     assert.match(j16Root.textContent, /J16 会话标题/, 'J16 标题解析后渲染会话标题');
     assert.equal(findAll(j16OldDataBody, node => node.tag === 'table').length, 0,
       'J16 迟到标题解析不得把旧 items 追加回旧数据区');
-    assert.doesNotMatch(j16OldDataBody.textContent, /j16\.stale\.metric/);
+    assert.doesNotMatch(j16OldDataBody.textContent, /run-j16-a/);
   }
 
   // -------------------------------------------------------------------------
@@ -5456,7 +5645,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     'evaluations-note 共享类必须显式声明辅助字号 token');
 
   // K1) 按钮只在 session-scores 视图出现（renderResults 多视图共享）
-  resultsPage = { items: [lockedRow('k1.session.metric')], next_cursor: null };
+  sessionScoresPage = { items: [sessionRow('k1.session.metric')], next_cursor: null };
   await moduleApi.refresh(state('session-scores'));
   await flush();
   const kConfigButton = findButton('评估配置');
@@ -5508,6 +5697,19 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     '每个复选框 label 挂 evaluations-checkbox-label 对齐类');
   assert.match(kCss, /\.providers-form\s+\.evaluations-checkbox-label\s*\{[^}]*flex-direction:\s*row[^}]*align-items:\s*center/,
     'evaluations-checkbox-label 必须声明 row 方向 + align-items:center，且特异性覆盖 .providers-form label');
+  // 顺序合同：名称 span 在左、checkbox input 在右；点击 label 文本仍可切换
+  assert.ok(kItemLabels.every((node) => {
+    const kids = node.children;
+    return kids.length === 2
+      && kids[0].tag === 'span' && hasClassName(kids[0], 'evaluations-filter__label')
+      && kids[1].tag === 'input' && kids[1].type === 'checkbox';
+  }), '每个复选框项必须按「名称 span -> checkbox input」顺序渲染');
+  // 垂直对齐合同：名称撑满、checkbox 固定不伸缩且覆盖全局 input width:100%，
+  // grid 等宽两列下名称左缘与 checkbox 右缘各自成垂直线
+  assert.match(kCss, /\.evaluations-checkbox-label\s*>\s*\.evaluations-filter__label\s*\{[^}]*flex:\s*1\s+1\s+auto/,
+    '复选框名称 span 必须 flex:1 1 auto 撑满剩余宽度');
+  assert.match(kCss, /\.evaluations-checkbox-label\s*>\s*input\[type="checkbox"\]\s*\{[^}]*flex:\s*0\s+0\s+auto[^}]*width:\s*auto/,
+    'checkbox 必须固定不伸缩且 width:auto 覆盖全局 input width:100%');
 
   // K3) 保存：发出 patchConfig({patch:{...allowlist}, expected_version})，
   // 成功后关弹窗 + alertMessage + onSaved 重绘当前视图
@@ -5693,7 +5895,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   // 保存回调迟到时已切页 -> 不 alert、不重绘旧视图
   const kStaleGetResolvers = [];
   api.getConfig = () => new Promise(resolve => kStaleGetResolvers.push(resolve));
-  resultsPage = { items: [lockedRow('k12.session.metric')], next_cursor: null };
+  sessionScoresPage = { items: [sessionRow('k12.session.metric')], next_cursor: null };
   await moduleApi.refresh(state('session-scores'));
   await flush();
   // click() 返回弹窗打开 Promise（内部 await GET）：GET 桩挂起时不得

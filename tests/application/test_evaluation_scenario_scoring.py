@@ -2,7 +2,8 @@
 
 覆盖 plan T3 S3：
 - deterministic 处理器注册（worker _DETERMINISTIC_HANDLERS）；
-- 预设定义（正式 agent_run + experiment_item 镜像 variant，定义 hash 稳定）；
+- 预设定义（multi_target：双目标正本单版本，无 experiment_item 镜像
+  variant，定义 hash 稳定）；
 - 能力目录（从 _PRESET_* 派生，单一权威源）；
 - Judge 适配器：每轮 rubric 保留、逐轮评分、最终分取最低档（不能平均
   抵消）、逐轮恰好覆盖、缺轮 format_error、缺证据本地 skipped 不调用。
@@ -46,7 +47,7 @@ def test_worker_registers_scenario_assertions_handler():
 
 
 # ---------------------------------------------------------------------------
-# 预设定义（正式 + experiment_item 镜像）
+# 预设定义（multi_target：双目标正本，无 experiment_item 镜像）
 # ---------------------------------------------------------------------------
 
 
@@ -59,24 +60,28 @@ def _preset_map(judge_model: str | None):
 
 def test_scenario_assertions_preset_registered():
     defs = _preset_map(None)
-    d = defs[("agent.scenario_assertions", "v1", "agent_run")]
+    # multi_target：双目标正本单版本注册
+    d = defs[("agent.scenario_assertions", "v1", ("agent_run", "experiment_item"))]
     assert d.method == "deterministic"
     assert d.output_type == "boolean"
     assert d.metric_name == "agent.scenario_assertions"
-    # experiment_item 镜像 variant 自动派生
-    variant = defs[("agent.scenario_assertions", "experiment-v1", "experiment_item")]
-    assert variant.metric_name == "agent.scenario_assertions"
+    # 无 experiment-v* 镜像 variant（T3 删除镜像后正本直接覆盖实验评分）
+    assert not any(
+        version.startswith("experiment-") for _, version, _ in defs
+    )
 
 
 def test_scenario_quality_preset_registered_with_judge_model():
     defs = _preset_map("judge-model-x")
-    d = defs[("agent.scenario_quality", "v2", "agent_run")]
+    d = defs[("agent.scenario_quality", "v2", ("agent_run", "experiment_item"))]
     assert d.method == "llm_judge"
     assert d.judge_model == "judge-model-x"
     assert d.output_type == "number"
     assert "turns" in d.required_fields
-    variant = defs[("agent.scenario_quality", "experiment-v2", "experiment_item")]
-    assert variant.target_kind == "experiment_item"
+    assert d.target_kind == ("agent_run", "experiment_item")
+    assert not any(
+        version.startswith("experiment-") for _, version, _ in defs
+    )
 
 
 def test_new_definitions_default_offline():
@@ -118,7 +123,7 @@ def _definition(metric_name: str = "agent.scenario_quality") -> EvaluatorDefinit
         definition_id="def-scenario-quality",
         version="v1",
         metric_name=metric_name,
-        target_kind="agent_run",
+        target_kind=("agent_run",),
         method="llm_judge",
         required_fields=("turns",),
         evidence_policy="snapshot",

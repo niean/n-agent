@@ -48,7 +48,7 @@ def _chunk(name: str) -> ChunkIdentity:
 
 def _definition(
     metric_name: str,
-    target_kind: str,
+    target_kind: tuple[str, ...],
     output_type: str,
     range_or_categories,
 ) -> EvaluatorDefinition:
@@ -487,7 +487,7 @@ class TestEvaluationValueWiring:
 
     def test_kb_metric_values_pass_number_definition_validation(self):
         definition = _definition(
-            METRIC_KB_RECALL_AT_5, "retrieval", "number", (0.0, 1.0)
+            METRIC_KB_RECALL_AT_5, ("retrieval",), "number", (0.0, 1.0)
         )
         for func in (kb_recall_at_5, kb_ndcg_at_5, kb_mrr_at_5):
             value = func((_chunk("a"),), {_chunk("a"): 1})
@@ -495,7 +495,7 @@ class TestEvaluationValueWiring:
 
     def test_agent_metric_values_pass_boolean_definition_validation(self):
         for metric_name in (METRIC_AGENT_TASK_SUCCESS, METRIC_AGENT_TOOL_CONTRACT):
-            definition = _definition(metric_name, "agent_run", "boolean", None)
+            definition = _definition(metric_name, ("agent_run",), "boolean", None)
             if metric_name == METRIC_AGENT_TASK_SUCCESS:
                 value = agent_task_success(
                     TaskSuccessInput(

@@ -64,7 +64,7 @@ HEX16 = "b" * 16
 
 def _definition(
     metric_name: str,
-    target_kind: str,
+    target_kind: tuple[str, ...],
     *,
     method: str = "deterministic",
     judge_model: str | None = None,
@@ -288,7 +288,7 @@ async def _definitions(
 
 async def test_execute_invokes_frozen_config_per_case_replicate(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner()
     runner = _runner(store, target)
     dataset = _manifest(_agent_case("case-1"), _agent_case("case-2"))
@@ -316,7 +316,7 @@ async def test_execute_honors_case_ids_subset(tmp_path):
     """执行单显式 case_ids 子集只执行子集（plan T8：R2 三题子集入口）；
     未知 case_id 按契约违规 fail-fast，不静默跑全量。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner()
     runner = _runner(store, target)
     dataset = _manifest(_agent_case("case-1"), _agent_case("case-2"))
@@ -394,7 +394,7 @@ async def test_scenario_profile_reaches_target_runner_request(tmp_path):
     """场景 case 的执行 profile 随请求进入 target runner：基础设施按
     profile 选择正式适配器（spec 101：两个 runner 按 profile 选择并存）。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner()
     runner = _runner(store, target)
     dataset = _manifest(_scenario_case("sc-1"))
@@ -416,7 +416,7 @@ async def test_task_action_snapshot_preserves_real_request_without_fake_chat(tmp
     import json
 
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     evidence = FakeEvidence()
     task = {"title": "生成文件", "body": "创建两个文件", "priority": 2, "goal_mode": True}
     case = replace(_scenario_case(), input={"turns": [{"step_id": "turn-1", "action": "task_create", "task": task}]})
@@ -435,7 +435,7 @@ async def test_legacy_scenario_document_deletion_revokes_real_registered_sample(
     from app.application.evaluation_deletion import EvaluationDeletionService
 
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     observed = {"status": "complete", "steps": [], "retrievals": [
         {"backend": "n_kb", "results": [{"document_id": "legacy-doc", "document_revision": None}]}]}
     target = FakeTargetRunner(results=[{"status": "succeeded", "output": {"scenario_evidence": observed},
@@ -451,7 +451,7 @@ async def test_legacy_scenario_document_deletion_revokes_real_registered_sample(
 async def test_scenario_source_session_deletion_revokes_experiment_sample(tmp_path):
     from app.application.evaluation_deletion import EvaluationDeletionService
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     observed = {"status": "complete", "steps": [{"step_id": "t1", "run_id": "earlier-run"},
                 {"step_id": "t2", "run_id": "last-run"}],
                 "tasks": [{"task_id": "task-1", "runs": [{"run_id": 7, "agent_runs": [
@@ -473,7 +473,7 @@ async def test_scenario_source_session_deletion_revokes_experiment_sample(tmp_pa
 async def test_non_scenario_request_carries_no_profile(tmp_path):
     """非场景 case 请求不携带 profile：旧 runner 行为不变。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner()
     runner = _runner(store, target)
     dataset = _manifest(_agent_case("case-1"))
@@ -492,7 +492,7 @@ async def test_non_scenario_request_carries_no_profile(tmp_path):
 
 async def test_execute_isolates_session_per_case_and_replicate_shares_multi_turn(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner()
     runner = _runner(store, target)
     dataset = _manifest(_agent_case("case-1"), _agent_case("case-2", multi_turn=True))
@@ -534,7 +534,7 @@ async def test_execute_isolates_session_per_case_and_replicate_shares_multi_turn
 
 async def test_execute_default_single_replicate_explicit_three(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     dataset = _manifest(_agent_case("case-1"))
     default_target = FakeTargetRunner()
     await _runner(store, default_target).execute(
@@ -562,7 +562,7 @@ async def test_execute_default_single_replicate_explicit_three(tmp_path):
 
 async def test_item_id_composes_case_id_and_replicate(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     scope = FakeRootScopeFactory()
     runner = _runner(store, FakeTargetRunner(), scope=scope)
     await runner.execute(
@@ -587,7 +587,7 @@ async def test_item_id_composes_case_id_and_replicate(tmp_path):
 
 async def test_all_attempts_retained_and_transport_retry_succeeds(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -628,7 +628,7 @@ async def test_transport_retry_blocked_when_side_effects_unobserved(tmp_path):
     """#16：side_effects_unobserved（HTTP 传输失败、副作用未采集）不满足
     无副作用证据前提——不自动重跑整个 case。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -665,7 +665,7 @@ async def test_transport_retry_blocked_when_side_effects_unobserved(tmp_path):
 
 async def test_transport_retry_blocked_after_side_effects(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -695,7 +695,7 @@ async def test_transport_retry_blocked_after_side_effects(tmp_path):
 
 async def test_business_error_not_retried(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -731,7 +731,7 @@ async def test_business_error_not_retried(tmp_path):
 
 async def test_unknown_target_status_fails_fast(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -758,7 +758,7 @@ async def test_unknown_target_status_fails_fast(tmp_path):
 
 async def test_snapshot_oversized_skips_with_evidence_oversized(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -790,7 +790,7 @@ async def test_snapshot_oversized_skips_with_evidence_oversized(tmp_path):
 
 async def test_snapshot_unserializable_output_skips_with_evidence_missing(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -827,7 +827,7 @@ async def test_snapshot_unserializable_output_skips_with_evidence_missing(tmp_pa
 
 async def test_business_error_counts_into_task_success_denominator(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -870,10 +870,10 @@ async def test_judge_errors_listed_separately(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
     await _definitions(
         store,
-        _definition("agent.task_success", "experiment_item"),
+        _definition("agent.task_success", ("experiment_item",)),
         _definition(
             "agent.answer_correctness",
-            "experiment_item",
+            ("experiment_item",),
             method="llm_judge",
             judge_model="judge-x",
         ),
@@ -914,8 +914,8 @@ async def test_no_answer_case_metric_accounting(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
     await _definitions(
         store,
-        _definition("kb.recall_at_5", "retrieval"),
-        _definition("kb.no_answer_hit", "retrieval"),
+        _definition("kb.recall_at_5", ("retrieval",)),
+        _definition("kb.no_answer_hit", ("retrieval",)),
     )
     runner = _runner(store, FakeTargetRunner())
     dataset = _manifest(
@@ -953,7 +953,7 @@ async def _seed_source_sample(tmp_path):
     返回 evidence 实例：replay 必须复用同一证据存储（生产环境为同一
     locals/evaluations/ 证据库）。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     evidence = FakeEvidence()
     runner = _runner(store, FakeTargetRunner(), evidence=evidence)
     dataset = _manifest(_agent_case("case-1"))
@@ -1077,7 +1077,7 @@ async def test_frozen_snapshot_completeness_with_external_unpinned(tmp_path):
         store,
         _definition(
             "agent.answer_correctness",
-            "experiment_item",
+            ("experiment_item",),
             method="llm_judge",
             judge_model="judge-x",
         ),
@@ -1129,7 +1129,7 @@ async def test_frozen_snapshot_completeness_with_external_unpinned(tmp_path):
 
 async def test_cleanup_failure_reported_independently(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     cleanup = FakeCleanup(error=RuntimeError("cleanup crashed"))
     evidence = FakeEvidence()
     runner = _runner(store, FakeTargetRunner(), evidence=evidence, cleanup=cleanup)
@@ -1165,7 +1165,7 @@ async def test_cleanup_failure_reported_independently(tmp_path):
 
 async def test_root_scope_identity_and_analysis_unavailable_when_otel_disabled(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     scope = FakeRootScopeFactory(valid=False)  # 模拟 OTel 禁用（无有效根身份）
     runner = _runner(store, FakeTargetRunner(), scope=scope)
     report = await runner.execute(
@@ -1189,7 +1189,7 @@ async def test_root_scope_identity_and_analysis_unavailable_when_otel_disabled(t
 
 async def test_root_scope_valid_handle_yields_root_identity(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     scope = FakeRootScopeFactory(valid=True)
     runner = _runner(store, FakeTargetRunner(), scope=scope)
     report = await runner.execute(
@@ -1213,7 +1213,7 @@ async def test_root_scope_valid_handle_yields_root_identity(tmp_path):
 
 async def test_sub_retrieval_sample_attaches_real_retrieval_target(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("kb.recall_at_5", "retrieval"))
+    await _definitions(store, _definition("kb.recall_at_5", ("retrieval",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -1244,13 +1244,194 @@ async def test_sub_retrieval_sample_attaches_real_retrieval_target(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# multi_target：按实际评分路径展开（spec 5 / plan T5）
+# ---------------------------------------------------------------------------
+
+
+async def test_multi_target_dual_path_definition_expands_root_and_retrieval_scoring(tmp_path):
+    """双评分路径正本（experiment_item + retrieval）在同一次 agent 实验
+    中同时展开根样本与检索样本的评分作业（镜像副本删除后，同一正本
+    服务两条评分路径；评分作业实际展开，spec 5）。"""
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+    await _definitions(
+        store, _definition("agent.kb_groundedness", ("experiment_item", "retrieval"))
+    )
+    target = FakeTargetRunner(
+        results=[
+            {
+                "status": "succeeded",
+                "output": dict(_agent_output()),
+                "side_effects": [],
+                "retrievals": [_retrieval_entry()],
+                "run_id": "run-dual",
+            }
+        ]
+    )
+    runner = _runner(store, target)
+    report = await runner.execute(
+        ExecuteExperimentRequest(
+            dataset=_manifest(_agent_case("case-1")),
+            name="exp-dual",
+            target_config={"model": "m"},
+            evaluator_set=(("agent.kb_groundedness", "v1"),),
+        )
+    )
+    item = report.items[0]
+    assert item.outcome == "scored"
+    # 根样本（实验项根 experiment_item）与检索样本（真实 retrieval）各一份
+    assert len(item.sample_ids) == 2
+    root = await store.load_sample(item.sample_ids[0])
+    retrieval = await store.load_sample(item.sample_ids[1])
+    assert root["target"]["kind"] == "experiment_item"
+    assert retrieval["target"]["kind"] == "retrieval"
+    # 评分作业实际展开：两条路径各一个排队作业
+    counts = await store.experiment_job_status_counts(report.experiment_id)
+    assert counts.get("queued") == 2
+    # job 级 definition_id 归属（直读证据，T5 Minor 1）：两条路径的评分
+    # 作业都只附同一双路径正本定义（无镜像副本），且绑定本轮两个样本
+    first_job = await store.claim_next_job("t8-verify")
+    second_job = await store.claim_next_job("t8-verify")
+    assert first_job is not None and second_job is not None
+    assert {
+        (first_job["definition_id"], first_job["definition_version"]),
+        (second_job["definition_id"], second_job["definition_version"]),
+    } == {("agent.kb_groundedness", "v1")}
+    assert {first_job["sample_id"], second_job["sample_id"]} == set(item.sample_ids)
+
+
+async def test_multi_target_kb_experiment_dual_path_scoring(tmp_path):
+    """CLI retrieval 实验同源：KB 数据集实验中双路径正本同时展开实验项
+    根样本与真实检索样本（kb case 业务目标仍为 retrieval，spec non-goals）。"""
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+    await _definitions(
+        store, _definition("kb.groundedness", ("experiment_item", "retrieval"))
+    )
+    target = FakeTargetRunner(
+        results=[
+            {
+                "status": "succeeded",
+                "output": {"results": _kb_results(), "corpus_revision": "corp-1"},
+                "side_effects": [],
+                "retrievals": [_retrieval_entry()],
+                "run_id": None,
+            }
+        ]
+    )
+    runner = _runner(store, target)
+    report = await runner.execute(
+        ExecuteExperimentRequest(
+            dataset=_manifest(_kb_case("kb-1"), target_kind="retrieval"),
+            name="exp-kb-dual",
+            target_config={"top_k": 5},
+            evaluator_set=(("kb.groundedness", "v1"),),
+        )
+    )
+    item = report.items[0]
+    assert item.outcome == "scored"
+    assert len(item.sample_ids) == 2
+    kinds = [
+        (await store.load_sample(sample_id))["target"]["kind"]
+        for sample_id in item.sample_ids
+    ]
+    assert kinds == ["experiment_item", "retrieval"]
+    counts = await store.experiment_job_status_counts(report.experiment_id)
+    assert counts.get("queued") == 2
+    # job 级 definition_id 归属（直读证据，T5 Minor 1）：两条路径的评分
+    # 作业都只附同一双路径正本定义（无镜像副本），且绑定本轮两个样本
+    first_job = await store.claim_next_job("t8-verify")
+    second_job = await store.claim_next_job("t8-verify")
+    assert first_job is not None and second_job is not None
+    assert {
+        (first_job["definition_id"], first_job["definition_version"]),
+        (second_job["definition_id"], second_job["definition_version"]),
+    } == {("kb.groundedness", "v1")}
+    assert {first_job["sample_id"], second_job["sample_id"]} == set(item.sample_ids)
+
+
+async def test_multi_target_root_and_retrieval_paths_match_own_targets(tmp_path):
+    """根/检索评分各路径只附声明了对应实际评分目标的定义：根路径正本
+    不混入检索样本，检索路径正本不混入根样本（场景根/检索评分目标匹配）。"""
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+    await _definitions(
+        store,
+        _definition("agent.task_success", ("experiment_item",)),
+        _definition("kb.recall_at_5", ("retrieval",)),
+    )
+    target = FakeTargetRunner(
+        results=[
+            {
+                "status": "succeeded",
+                "output": dict(_agent_output()),
+                "side_effects": [],
+                "retrievals": [_retrieval_entry()],
+                "run_id": "run-split",
+            }
+        ]
+    )
+    runner = _runner(store, target)
+    report = await runner.execute(
+        ExecuteExperimentRequest(
+            dataset=_manifest(_agent_case("case-1")),
+            name="exp-split",
+            target_config={"model": "m"},
+            evaluator_set=(("agent.task_success", "v1"), ("kb.recall_at_5", "v1")),
+        )
+    )
+    item = report.items[0]
+    assert item.outcome == "scored"
+    assert len(item.sample_ids) == 2
+    root = await store.load_sample(item.sample_ids[0])
+    retrieval = await store.load_sample(item.sample_ids[1])
+    assert root["target"]["kind"] == "experiment_item"
+    assert retrieval["target"]["kind"] == "retrieval"
+    counts = await store.experiment_job_status_counts(report.experiment_id)
+    assert counts.get("queued") == 2
+
+
+async def test_multi_target_replay_expands_matching_scoring_kind_only(tmp_path):
+    """replay 源 sample 为 agent_run 时按实际评分路径（experiment_item）
+    展开成员定义；仅声明 retrieval 的定义不进入本次重评作业。"""
+    store, dataset, _, sample_rows, evidence = await _seed_source_sample(tmp_path)
+    # 追加注册仅 retrieval 的定义与双路径正本
+    from app.application.evaluation_service import EvaluationService as _Svc
+
+    service = _Svc(store, enabled=True)
+    for definition in (
+        _definition("kb.recall_at_5", ("retrieval",)),
+        _definition("agent.dual_metric", ("experiment_item", "retrieval")),
+    ):
+        await service.register_definition(definition)
+    target = FakeTargetRunner()
+    runner = _runner(store, target, evidence=evidence)
+    report = await runner.replay(
+        ReplayExperimentRequest(
+            name="exp-replay-dual",
+            source_sample_ids=tuple(row["sample_id"] for row in sample_rows),
+            evaluator_set=(
+                ("agent.task_success", "v1"),
+                ("kb.recall_at_5", "v1"),
+                ("agent.dual_metric", "v1"),
+            ),
+            dataset_id=dataset.dataset_id,
+            dataset_version=dataset.dataset_version,
+            dataset_hash=dataset.dataset_hash,
+        )
+    )
+    assert target.call_count == 0
+    # agent_run 源 -> scoring_kind=experiment_item：双路径正本与根路径
+    # 正本各展开一个作业，仅 retrieval 的定义不展开
+    counts = await store.experiment_job_status_counts(report.experiment_id)
+    assert counts.get("queued") == 2
+
+
+# ---------------------------------------------------------------------------
 # 校验与 Application 层纯净
 # ---------------------------------------------------------------------------
 
 
 async def test_execute_rejects_non_experiment_definition_kinds(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("feedback.helpful", "agent_run"))
+    await _definitions(store, _definition("feedback.helpful", ("agent_run",)))
     runner = _runner(store, FakeTargetRunner())
     with pytest.raises(EvaluationValidationError):
         await runner.execute(
@@ -1265,7 +1446,7 @@ async def test_execute_rejects_non_experiment_definition_kinds(tmp_path):
 
 async def test_execute_rejects_non_positive_replicates(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     runner = _runner(store, FakeTargetRunner())
     with pytest.raises(EvaluationValidationError):
         await runner.execute(
@@ -1317,7 +1498,7 @@ def test_attempt_record_and_root_handle_shapes():
 
 async def test_transport_retry_uses_fresh_session_per_attempt(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -1372,7 +1553,7 @@ async def test_transport_retry_uses_fresh_session_per_attempt(tmp_path):
 
 async def test_cleanup_covers_side_effects_from_failed_attempts(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     cleanup = FakeCleanup()
     target = FakeTargetRunner(
         results=[
@@ -1550,7 +1731,7 @@ class FlakySaveStore(SQLiteEvaluationStore):
 
 async def test_execute_store_failure_isolated_per_item(tmp_path):
     flaky = FlakySaveStore(str(tmp_path / "evaluations.db"), fail_after=1)
-    await _definitions(flaky, _definition("agent.task_success", "experiment_item"))
+    await _definitions(flaky, _definition("agent.task_success", ("experiment_item",)))
     runner = _runner(flaky, FakeTargetRunner())
     report = await runner.execute(
         ExecuteExperimentRequest(
@@ -1569,7 +1750,7 @@ async def test_execute_store_failure_isolated_per_item(tmp_path):
 
 async def test_error_item_after_business_execution_still_cleans_up(tmp_path):
     flaky = FlakySaveStore(str(tmp_path / "evaluations.db"), fail_after=0)
-    await _definitions(flaky, _definition("agent.task_success", "experiment_item"))
+    await _definitions(flaky, _definition("agent.task_success", ("experiment_item",)))
     cleanup = FakeCleanup()
     target = FakeTargetRunner(
         results=[
@@ -1638,7 +1819,7 @@ async def test_replay_missing_source_isolated_as_error_item(tmp_path):
 
 async def test_snapshot_filters_retrieval_entries_without_id(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("kb.recall_at_5", "retrieval"))
+    await _definitions(store, _definition("kb.recall_at_5", ("retrieval",)))
     target = FakeTargetRunner(
         results=[
             {
@@ -1678,7 +1859,7 @@ async def test_snapshot_filters_retrieval_entries_without_id(tmp_path):
 
 async def test_fingerprint_non_string_value_rejected(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     fingerprint = lambda: {"code_commit": 12345}  # noqa: E731 - 契约违规形态
     runner = _runner(store, FakeTargetRunner(), fingerprint=fingerprint)
     with pytest.raises(EvaluationValidationError):
@@ -1710,7 +1891,7 @@ async def test_business_attempt_crash_still_runs_cleanup(tmp_path):
     记录仍按 case cleanup_rule 执行清理，attempt 记录保留崩溃 attempt
     （business_error、无副作用观测），cleanup_status 如实上报。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     cleanup = FakeCleanup()
     runner = _runner(store, CrashingTargetRunner(), cleanup=cleanup)
     case = DatasetCase(
@@ -1751,7 +1932,7 @@ async def test_snapshot_carries_judge_slot_fields(tmp_path):
     chunks/contexts/query）——此前只有实验别名键，Judge 全部
     skipped(evidence_missing)。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     evidence = FakeEvidence()
     target = FakeTargetRunner()
     runner = _runner(store, target, evidence=evidence)
@@ -1798,7 +1979,7 @@ async def test_snapshot_judge_slots_from_retrievals(tmp_path):
             }
         ]
     )
-    await _definitions(store, _definition("kb.recall_at_5", "experiment_item"))
+    await _definitions(store, _definition("kb.recall_at_5", ("experiment_item",)))
     runner = _runner(store, target, evidence=evidence)
     dataset = _manifest(_kb_case(), target_kind="retrieval")
     await runner.execute(
@@ -1824,7 +2005,7 @@ async def test_snapshot_preserves_qrels_none_vs_empty(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
     evidence = FakeEvidence()
     target = FakeTargetRunner()
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     runner = _runner(store, target, evidence=evidence)
     # 无 qrels 的 agent case：快照 qrels 为 None
     dataset = _manifest(_agent_case("case-nq"))
@@ -1879,8 +2060,8 @@ async def test_retrieval_sample_registers_document_targets(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
     await _definitions(
         store,
-        _definition("kb.recall_at_5", "retrieval"),
-        _definition("kb.ndcg_at_5", "retrieval"),
+        _definition("kb.recall_at_5", ("retrieval",)),
+        _definition("kb.ndcg_at_5", ("retrieval",)),
     )
     entry = dict(_retrieval_entry())
     entry["results"] = [
@@ -1924,7 +2105,7 @@ async def test_snapshot_redacts_builtin_credential_shapes(tmp_path):
     """#6：实验快照经双层脱敏——运行时输出中的裸凭据形态不得未脱敏
     落盘（内建 _default_redact 兜底不依赖组合根注入）。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     evidence = FakeEvidence()
     output = dict(_agent_output())
     output["final_answer"] = "token ghp_" + "a" * 36 + " end"
@@ -1956,7 +2137,7 @@ async def test_snapshot_redacts_builtin_credential_shapes(tmp_path):
 async def test_snapshot_injected_redactor_applied(tmp_path):
     """#6：组合根注入的 redactor（LogSanitizer）在快照期生效。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     evidence = FakeEvidence()
     output = dict(_agent_output())
     output["final_answer"] = "answer with SECRET-VALUE inside"
@@ -1991,7 +2172,7 @@ async def test_multi_turn_request_uses_last_user_turn(tmp_path):
     """#22：多轮 case 的 request 取最后一个 user 轮——评价对象是最后一
     轮问答，不是首轮陈述。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     evidence = FakeEvidence()
     target = FakeTargetRunner()
     runner = _runner(store, target, evidence=evidence)
@@ -2011,7 +2192,7 @@ async def test_mapping_expected_output_derives_reference(tmp_path):
     """#22：expected_output 为 Mapping（内置数据集形态）时派生字符串
     reference，correctness 不再因缺参考整体 skipped。"""
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
     evidence = FakeEvidence()
     case = DatasetCase(
         case_id="case-dict",
@@ -2071,8 +2252,8 @@ def test_session_namespace_uses_domain_prefix():
 @pytest.mark.parametrize("session_id", ["actual-execute-session", None])
 async def test_execute_scoring_identity_uses_observed_session(tmp_path, session_id):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
-    await _definitions(store, _definition("agent.task_success", "experiment_item"),
-                       _definition("kb.recall_at_5", "retrieval"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)),
+                       _definition("kb.recall_at_5", ("retrieval",)))
     output = {**_agent_output(), "session_id": session_id}
     target = FakeTargetRunner([{"status": "succeeded", "output": output,
                                "run_id": "observed-run", "side_effects": [],

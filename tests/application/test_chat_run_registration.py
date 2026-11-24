@@ -162,7 +162,9 @@ async def test_terminal_write_failure_is_not_replaced_by_second_finish(tmp_path,
 async def test_execution_error_is_preserved_when_failure_recording_also_fails(tmp_path, monkeypatch):
     _, runs, _, chat = build_service(tmp_path)
 
-    async def execution_error(*args):
+    # d5acb98 起 run() 以 provider_override 关键字调用 _run：stub 须
+    # 接受 **kwargs，否则 TypeError 先于目标 RuntimeError 发生
+    async def execution_error(*args, **kwargs):
         raise RuntimeError("execution failed")
 
     def unavailable(*args):

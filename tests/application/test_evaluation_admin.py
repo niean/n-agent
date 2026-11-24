@@ -115,19 +115,31 @@ class TestCapabilities:
             e for e in catalog["entries"] if e["method"] == "deterministic"
         ]
         got = {
-            (e["metric_name"], e["target_kind"], e["output_type"])
+            (e["metric_name"], tuple(e["target_kind"]), e["output_type"])
             for e in deterministic
         }
         # metrics_deterministic 六指标的目标适配（kb.* -> retrieval /
-        # agent.* -> agent_run），与 worker _DETERMINISTIC_HANDLERS 一致
-        # （plan T3 新增 agent.scenario_assertions）
+        # agent.* -> agent_run + experiment_item 多值正本，T4 目录投影
+        # 为数组），与 worker _DETERMINISTIC_HANDLERS 一致
         assert got == {
-            ("kb.recall_at_5", "retrieval", "number"),
-            ("kb.ndcg_at_5", "retrieval", "number"),
-            ("kb.mrr_at_5", "retrieval", "number"),
-            ("agent.task_success", "agent_run", "boolean"),
-            ("agent.tool_contract", "agent_run", "boolean"),
-            ("agent.scenario_assertions", "agent_run", "boolean"),
+            ("kb.recall_at_5", ("retrieval",), "number"),
+            ("kb.ndcg_at_5", ("retrieval",), "number"),
+            ("kb.mrr_at_5", ("retrieval",), "number"),
+            (
+                "agent.task_success",
+                ("agent_run", "experiment_item"),
+                "boolean",
+            ),
+            (
+                "agent.tool_contract",
+                ("agent_run", "experiment_item"),
+                "boolean",
+            ),
+            (
+                "agent.scenario_assertions",
+                ("agent_run", "experiment_item"),
+                "boolean",
+            ),
         }
         assert all(
             e["executable"] is True and e["judge_required"] is False
@@ -164,31 +176,67 @@ class TestCapabilities:
     async def test_human_entries_forbidden_online(self, admin):
         catalog = await admin.capabilities()
         human = [e for e in catalog["entries"] if e["method"] == "human"]
-        assert human
-        assert all(e["online_forbidden"] is True for e in human)
-        assert all(e["executable"] is False for e in human)
-        # human 支持三种 output_type
+        # T4：human 按三种 output_type 各一条记录，每条声明完整目标数组
+        assert len(human) == 3
         assert {e["output_type"] for e in human} == {
             "number",
             "boolean",
             "categorical",
         }
+        assert all(
+            e["target_kind"] == ["agent_run", "retrieval"] for e in human
+        )
+        assert all(e["online_forbidden"] is True for e in human)
+        assert all(e["executable"] is False for e in human)
+
+    async def test_capability_catalog_ordering_multi_target(self, admin):
+        """目录排序（T4）：方法 LLM Judge > 确定性公式 > 人工评分；维度
+        正确 > 完整 > 相关 > 忠实 > 其它，kb.context_relevance 固定在
+        LLM Judge 组末尾；目标数组不破坏确定性排序。"""
+        catalog = await admin.capabilities()
+        entries = catalog["entries"]
+        methods = [e["method"] for e in entries]
+        # 方法分组顺序：llm_judge 全部在前，human 全部在后
+        assert methods == sorted(
+            methods,
+            key=lambda m: {"llm_judge": 0, "deterministic": 1, "human": 2}[m],
+        )
+        judge_metrics = [
+            e["metric_name"] for e in entries if e["method"] == "llm_judge"
+        ]
+        # kb.context_relevance 固定在 LLM Judge 组末尾（产品排序要求）
+        assert judge_metrics[-1] == "kb.context_relevance"
+        # 目标均为数组投影
+        assert all(isinstance(e["target_kind"], list) for e in entries)
 
     async def test_no_unregistered_combo_claimed_executable(self, admin):
         catalog = await admin.capabilities()
         executable = {
-            (e["metric_name"], e["method"], e["target_kind"])
+            (e["metric_name"], e["method"], tuple(e["target_kind"]))
             for e in catalog["entries"]
             if e["executable"]
         }
-        # judge_ready=False：可执行组合只有 deterministic 六指标
+        # judge_ready=False：可执行组合只有 deterministic 六指标（目标为
+        # 数组正本：agent.* 双目标、kb.* retrieval）
         assert executable == {
-            ("kb.recall_at_5", "deterministic", "retrieval"),
-            ("kb.ndcg_at_5", "deterministic", "retrieval"),
-            ("kb.mrr_at_5", "deterministic", "retrieval"),
-            ("agent.task_success", "deterministic", "agent_run"),
-            ("agent.tool_contract", "deterministic", "agent_run"),
-            ("agent.scenario_assertions", "deterministic", "agent_run"),
+            ("kb.recall_at_5", "deterministic", ("retrieval",)),
+            ("kb.ndcg_at_5", "deterministic", ("retrieval",)),
+            ("kb.mrr_at_5", "deterministic", ("retrieval",)),
+            (
+                "agent.task_success",
+                "deterministic",
+                ("agent_run", "experiment_item"),
+            ),
+            (
+                "agent.tool_contract",
+                "deterministic",
+                ("agent_run", "experiment_item"),
+            ),
+            (
+                "agent.scenario_assertions",
+                "deterministic",
+                ("agent_run", "experiment_item"),
+            ),
         }
 
 
@@ -205,7 +253,7 @@ class TestCreateDefinition:
         assert definition["definition_id"] == "kb.recall_at_5"
         assert definition["version"] == "v1"
         assert definition["method"] == "deterministic"
-        assert definition["target_kind"] == "retrieval"
+        assert definition["target_kind"] == ["retrieval"]
         assert definition["output_type"] == "number"
         # 服务端生成 material_hash（deterministic 无外部材料 -> 空）
         assert definition["material_hash"] == {}
@@ -411,6 +459,115 @@ class TestCreateDefinition:
         assert outcome["definition"]["evidence_policy"] == "snapshot"
         assert outcome["definition"]["range_or_categories"] is None
 
+    async def test_multi_target_string_equals_single_element_array(
+        self, admin, store
+    ):
+        """T4 创建归一：单字符串与单元素数组等价（同内容幂等，不冲突）。"""
+        first = await admin.create_definition(deterministic_payload())
+        assert first["definition"]["target_kind"] == ["retrieval"]
+        await _enable_usage(store, "kb.recall_at_5", "v1")
+        replay = await admin.create_definition(
+            deterministic_payload(target_kind=["retrieval"])
+        )
+        # 数组载荷命中同一不可变版本：usage 不被复活（仍是启用态）
+        assert replay["usage"]["online_enabled"] is True
+        assert replay["usage"]["revision"] == 2
+
+    async def test_multi_target_reorder_idempotent_and_hetero_conflict(
+        self, admin
+    ):
+        """T4 创建归一：数组重排得到相同身份（幂等不冲突）；同版本异内容
+        保持 409 冲突方向。"""
+        first = await admin.create_definition(
+            deterministic_payload(
+                definition_id="agent.task_success",
+                metric_name="agent.task_success",
+                output_type="boolean",
+                range_or_categories=None,
+                target_kind=["agent_run", "experiment_item"],
+            )
+        )
+        assert first["definition"]["target_kind"] == [
+            "agent_run",
+            "experiment_item",
+        ]
+        replay = await admin.create_definition(
+            deterministic_payload(
+                definition_id="agent.task_success",
+                metric_name="agent.task_success",
+                output_type="boolean",
+                range_or_categories=None,
+                target_kind=["experiment_item", "agent_run"],
+            )
+        )
+        assert replay["usage"]["revision"] == 1
+        # 同版本异内容（多一个目标成员）冲突
+        with pytest.raises(EvaluationConflictError):
+            await admin.create_definition(
+                deterministic_payload(
+                    definition_id="agent.task_success",
+                    metric_name="agent.task_success",
+                    output_type="boolean",
+                    range_or_categories=None,
+                    target_kind=["agent_run"],
+                )
+            )
+
+    async def test_multi_target_invalid_payload_shapes_rejected(self, admin):
+        """T4 创建归一：空数组、重复成员、非字符串成员、未知成员、非法
+        形状均协议错误（422 protocol_invalid 方向），不落账。"""
+        bad_shapes = (
+            deterministic_payload(target_kind=[]),
+            deterministic_payload(target_kind=["retrieval", "retrieval"]),
+            deterministic_payload(target_kind=[123]),
+            deterministic_payload(target_kind=[None]),
+            deterministic_payload(target_kind=123),
+            deterministic_payload(target_kind=("retrieval",)),
+            deterministic_payload(target_kind="   "),
+        )
+        for payload in bad_shapes:
+            # 严格类型断言：7 组形状错误全部走 EvaluationValidationError
+            # （HTTP 层映射 422 protocol_invalid），无默认值兜底
+            with pytest.raises(EvaluationValidationError):
+                await admin.create_definition(payload)
+        # 未知成员保留 UnsupportedCapabilityError 类型化错误码
+        with pytest.raises(EvaluationValidationError) as exc:
+            await admin.create_definition(
+                deterministic_payload(target_kind="bogus_kind")
+            )
+        assert getattr(exc.value, "code", None) == "unsupported_capability"
+        page = await admin.list_definitions()
+        assert page["items"] == []
+
+    async def test_multi_target_whole_order_rejection_no_partial_write(
+        self, admin, store
+    ):
+        """T4 整单拒绝：数组中任一成员超出所选方法能力即拒绝整个请求
+        （部分匹配不算命中），定义与 usage 均不落账。"""
+        # deterministic：retrieval 合法 + agent_run 超出 kb.recall_at_5 能力
+        with pytest.raises(EvaluationValidationError) as exc:
+            await admin.create_definition(
+                deterministic_payload(target_kind=["retrieval", "agent_run"])
+            )
+        assert getattr(exc.value, "code", None) == "unsupported_capability"
+        # llm_judge：agent.answer_relevance 仅支持 agent_run/experiment_item
+        # （T3 双目标正本），retrieval 成员整单拒绝
+        with pytest.raises(EvaluationValidationError) as exc:
+            await admin.create_definition(
+                judge_payload(target_kind=["agent_run", "retrieval"])
+            )
+        assert getattr(exc.value, "code", None) == "unsupported_capability"
+        # human：白名单仅 agent_run/retrieval，session_feedback 整单拒绝
+        with pytest.raises(EvaluationValidationError) as exc:
+            await admin.create_definition(
+                human_payload(target_kind=["agent_run", "session_feedback"])
+            )
+        assert getattr(exc.value, "code", None) == "unsupported_capability"
+        # 定义与 usage 均未新增（部分匹配不落账）
+        page = await admin.list_definitions()
+        assert page["items"] == []
+        assert await store.get_definition_usage("kb.recall_at_5", "v1") is None
+
 
 # ---------------------------------------------------------------------------
 # list_definitions
@@ -422,8 +579,8 @@ class TestListDefinitions:
         await admin.create_definition(deterministic_payload())
         await admin.create_definition(
             judge_payload(
-                definition_id="rag.faithfulness",
-                metric_name="rag.faithfulness",
+                definition_id="agent.answer_faithfulness",
+                metric_name="agent.answer_faithfulness",
             )
         )
         await admin.create_definition(human_payload())
@@ -442,7 +599,7 @@ class TestListDefinitions:
         }
         judged = await admin.list_definitions(method="llm_judge")
         assert {i["definition_id"] for i in judged["items"]} == {
-            "rag.faithfulness"
+            "agent.answer_faithfulness"
         }
         assert (page["total_count"], page["total_pages"]) == (3, 1)
         assert (retrieval["total_count"], retrieval["total_pages"]) == (1, 1)
@@ -453,6 +610,39 @@ class TestListDefinitions:
     async def test_invalid_cursor_rejected(self, admin):
         with pytest.raises(EvaluationValidationError):
             await admin.list_definitions(cursor="@@@")
+        # 边界形态逐项拒绝：未来格式版本、JSON 数组载荷、缺 o 键、
+        # 非 int / 负数偏移（bool 是 int 子类，须显式排除）
+        import base64 as _base64
+        import json as _json
+
+        def _cursor(payload) -> str:
+            return _base64.urlsafe_b64encode(
+                _json.dumps(payload).encode("utf-8")
+            ).decode("ascii")
+
+        for payload in (
+            {"v": 2, "o": 0},
+            {"v": 0, "o": 0},
+            [1, 2],
+            {"v": 1},
+            {"v": 1, "o": "1"},
+            {"v": 1, "o": True},
+            {"v": 1, "o": -1},
+            {"v": 1, "o": 1.5},
+        ):
+            with pytest.raises(EvaluationValidationError):
+                await admin.list_definitions(cursor=_cursor(payload))
+
+    async def test_cursor_offset_beyond_total_returns_empty_page(self, admin):
+        """超大偏移不报错：返回空页与真实总数（锁定现有行为）。"""
+        await admin.create_definition(deterministic_payload())
+        page = await admin.list_definitions(
+            limit=2,
+            cursor=EvaluationAdminService._encode_list_cursor(99),
+        )
+        assert page["items"] == []
+        assert page["total_count"] == 1
+        assert page["next_cursor"] is None
 
     async def test_cursor_pagination(self, admin):
         for idx, metric in enumerate(
@@ -489,6 +679,8 @@ class TestListDefinitions:
             "target_kind",
             "method",
             "usage",
+            "version_count",
+            "history_version_count",
         }
         assert set(item.keys()) <= allowed_keys
         assert set(item["usage"].keys()) == {
@@ -497,6 +689,251 @@ class TestListDefinitions:
             "updated_at",
             "updated_by",
         }
+
+    async def test_versions_grouped_to_latest_only(self, admin):
+        # 同 definition_id 多版本：列表默认仅展示自然序最新版本，
+        # 附 version_count（匹配计数）与 history_version_count（完整版本数）
+        await admin.create_definition(deterministic_payload(version="v2"))
+        await admin.create_definition(deterministic_payload(version="v10"))
+        await admin.create_definition(deterministic_payload(version="v1"))
+        page = await admin.list_definitions()
+        assert len(page["items"]) == 1
+        item = page["items"][0]
+        assert item["version"] == "v10"
+        assert item["version_count"] == 3
+        assert item["history_version_count"] == 3
+        assert item["target_kind"] == ["retrieval"]
+        assert (page["total_count"], page["total_pages"]) == (1, 1)
+
+        # definition_id 参数：返回全部版本，自然序新到旧，不分页
+        history = await admin.list_definitions(
+            definition_id="kb.recall_at_5")
+        assert [i["version"] for i in history["items"]] == [
+            "v10", "v2", "v1",
+        ]
+        assert history["next_cursor"] is None
+        assert history["total_count"] == 3
+
+    async def test_multi_target_same_id_aggregates_across_target_kinds(
+        self, admin
+    ):
+        """T4 聚合键改为 definition_id：同 ID 多版本不同目标归同一聚合行，
+        无筛选返回自然序最新匹配版本；目标筛选返回该成员命中的版本，
+        version_count 只计匹配版本，history_version_count 始终为完整数。"""
+        await admin.create_definition(
+            deterministic_payload(
+                definition_id="agent.task_success",
+                metric_name="agent.task_success",
+                output_type="boolean",
+                range_or_categories=None,
+                version="v1",
+                target_kind="agent_run",
+            )
+        )
+        await admin.create_definition(
+            deterministic_payload(
+                definition_id="agent.task_success",
+                metric_name="agent.task_success",
+                output_type="boolean",
+                range_or_categories=None,
+                version="v2",
+                target_kind=["experiment_item"],
+            )
+        )
+        # 无筛选：聚合为一行，取自然序最新匹配版本 v2
+        page = await admin.list_definitions()
+        assert len(page["items"]) == 1
+        item = page["items"][0]
+        assert (item["definition_id"], item["version"]) == (
+            "agent.task_success",
+            "v2",
+        )
+        assert item["target_kind"] == ["experiment_item"]
+        assert item["version_count"] == 2
+        assert item["history_version_count"] == 2
+        assert (page["total_count"], page["total_pages"]) == (1, 1)
+        # agent_run 筛选：返回 v1，version_count 只计匹配版本，
+        # history_version_count 保持完整数 2
+        filtered = await admin.list_definitions(target_kind="agent_run")
+        assert len(filtered["items"]) == 1
+        item = filtered["items"][0]
+        assert item["version"] == "v1"
+        assert item["target_kind"] == ["agent_run"]
+        assert item["version_count"] == 1
+        assert item["history_version_count"] == 2
+
+    async def test_multi_target_pagination_natural_order_and_legacy_cursor(
+        self, admin
+    ):
+        """T4 聚合后分页：v10 自然序压过 v2/v1，聚合行按 definition_id
+        自然序分页；旧格式游标（无格式版本）按协议错误拒绝。"""
+        import base64
+        import json
+
+        await admin.create_definition(
+            deterministic_payload(
+                definition_id="agent.task_success",
+                metric_name="agent.task_success",
+                output_type="boolean",
+                range_or_categories=None,
+                version="v1",
+                target_kind="agent_run",
+            )
+        )
+        await admin.create_definition(
+            deterministic_payload(
+                definition_id="agent.task_success",
+                metric_name="agent.task_success",
+                output_type="boolean",
+                range_or_categories=None,
+                version="v2",
+                target_kind=["experiment_item"],
+            )
+        )
+        await admin.create_definition(deterministic_payload(version="v1"))
+        await admin.create_definition(deterministic_payload(version="v10"))
+        # 聚合后 2 行：agent.task_success（v2 最新）+ kb.recall_at_5（v10）
+        page = await admin.list_definitions()
+        assert [i["definition_id"] for i in page["items"]] == [
+            "agent.task_success",
+            "kb.recall_at_5",
+        ]
+        assert page["items"][0]["version"] == "v2"
+        assert page["items"][1]["version"] == "v10"
+        assert page["items"][1]["version_count"] == 2
+        assert (page["total_count"], page["total_pages"]) == (2, 1)
+        # 聚合后翻页：limit=1 逐页取聚合行
+        first = await admin.list_definitions(limit=1)
+        assert [i["definition_id"] for i in first["items"]] == [
+            "agent.task_success",
+        ]
+        assert first["next_cursor"] is not None
+        assert (first["total_count"], first["total_pages"]) == (2, 2)
+        second = await admin.list_definitions(
+            limit=1, cursor=first["next_cursor"]
+        )
+        assert [i["definition_id"] for i in second["items"]] == [
+            "kb.recall_at_5",
+        ]
+        assert second["next_cursor"] is None
+        # 目标筛选：agent.task_success（无 retrieval 成员）被过滤出聚合
+        retrieval = await admin.list_definitions(target_kind="retrieval")
+        assert [i["definition_id"] for i in retrieval["items"]] == [
+            "kb.recall_at_5",
+        ]
+        assert (retrieval["total_count"], retrieval["total_pages"]) == (1, 1)
+        # 旧格式游标（无格式版本字段）：协议错误拒绝
+        legacy_cursor = base64.urlsafe_b64encode(
+            json.dumps({"o": 1}).encode("utf-8")
+        ).decode("ascii")
+        with pytest.raises(EvaluationValidationError):
+            await admin.list_definitions(limit=1, cursor=legacy_cursor)
+
+    async def test_multi_target_definition_id_path_full_timeline_and_join(
+        self, admin
+    ):
+        """T4 历史 modal：definition_id 参数返回完整时间线（新到旧自然序
+        不变）；显式目标/方法继续与 ID 取交集。"""
+        await admin.create_definition(
+            deterministic_payload(
+                definition_id="agent.task_success",
+                metric_name="agent.task_success",
+                output_type="boolean",
+                range_or_categories=None,
+                version="v1",
+                target_kind="agent_run",
+            )
+        )
+        await admin.create_definition(
+            deterministic_payload(
+                definition_id="agent.task_success",
+                metric_name="agent.task_success",
+                output_type="boolean",
+                range_or_categories=None,
+                version="v2",
+                target_kind=["experiment_item"],
+            )
+        )
+        await admin.create_definition(
+            deterministic_payload(
+                definition_id="agent.task_success",
+                metric_name="agent.task_success",
+                output_type="boolean",
+                range_or_categories=None,
+                version="v3",
+                target_kind=["agent_run", "experiment_item"],
+            )
+        )
+        # 完整时间线：自然序新到旧，不分页
+        history = await admin.list_definitions(
+            definition_id="agent.task_success"
+        )
+        assert [i["version"] for i in history["items"]] == ["v3", "v2", "v1"]
+        assert history["next_cursor"] is None
+        assert history["total_count"] == 3
+        # 显式目标交集：agent_run 命中 v1/v3
+        joined = await admin.list_definitions(
+            definition_id="agent.task_success", target_kind="agent_run"
+        )
+        assert [i["version"] for i in joined["items"]] == ["v3", "v1"]
+        joined_item = await admin.list_definitions(
+            definition_id="agent.task_success",
+            target_kind="experiment_item",
+        )
+        assert [i["version"] for i in joined_item["items"]] == ["v3", "v2"]
+
+    async def test_multi_target_variant_joined_into_same_aggregate(
+        self, admin
+    ):
+        """T4 语义翻转：实验目标版本不再自成聚合行——同 definition_id
+        不同目标的版本归入同一聚合行与同一历史时间线。"""
+        from app.application.evaluation_service import EvaluationService
+        from app.domain.evaluation.models import EvaluatorDefinition
+
+        await admin.create_definition(deterministic_payload())
+        variant = EvaluatorDefinition(
+            definition_id="kb.recall_at_5",
+            version="experiment-v1",
+            metric_name="kb.recall_at_5",
+            target_kind=("experiment_item",),
+            method="deterministic",
+            required_fields=(),
+            evidence_policy="snapshot",
+            output_type="number",
+            range_or_categories=(0.0, 1.0),
+            direction="higher_is_better",
+            material_hash={},
+            judge_model=None,
+            judge_params={},
+            timeout_seconds=30,
+            budget=None,
+            ci_admissible=True,
+        )
+        await EvaluationService(
+            admin._store
+        ).register_definition(variant)
+        # 单聚合行：experiment-v1 自然序在 v1 之前，最新为 v1
+        page = await admin.list_definitions()
+        assert len(page["items"]) == 1
+        item = page["items"][0]
+        assert item["version"] == "v1"
+        assert item["target_kind"] == ["retrieval"]
+        assert item["version_count"] == 2
+        assert item["history_version_count"] == 2
+        # 同一历史时间线包含两版本
+        history = await admin.list_definitions(
+            definition_id="kb.recall_at_5")
+        assert [i["version"] for i in history["items"]] == [
+            "v1", "experiment-v1",
+        ]
+        # 显式目标交集仍生效
+        joined = await admin.list_definitions(
+            definition_id="kb.recall_at_5", target_kind="retrieval")
+        assert [i["version"] for i in joined["items"]] == ["v1"]
+
+    async def test_invalid_definition_id_rejected(self, admin):
+        with pytest.raises(EvaluationValidationError):
+            await admin.list_definitions(definition_id="   ")
 
 
 # ---------------------------------------------------------------------------
@@ -754,7 +1191,7 @@ class TestLlmJudgeModelNameValidation:
             definition_id="legacy.judge",
             version="v1",
             metric_name="agent.answer_relevance",
-            target_kind="agent_run",
+            target_kind=("agent_run",),
             method="llm_judge",
             required_fields=("request", "answer"),
             evidence_policy="snapshot",

@@ -149,12 +149,13 @@ async def _build(tmp_path, raw, *, preflight=None, resource_ledger=None,
 
 
 def _preflight_evaluators():
+    # multi_target：双目标正本版本（scenario_quality v2 / scenario_assertions v1）
     return [
         {"definition_id": "agent.scenario_quality",
-         "definition_version": "experiment-v1",
+         "definition_version": "v2",
          "metric_name": "agent.scenario_quality", "method": "llm_judge"},
         {"definition_id": "agent.scenario_assertions",
-         "definition_version": "experiment-v1",
+         "definition_version": "v1",
          "metric_name": "agent.scenario_assertions", "method": "deterministic"},
     ]
 
@@ -167,9 +168,9 @@ def _payload(raw, **overrides):
         "request_key": "submission-scenario", "replicates": 1,
         "evaluator_set": [
             {"definition_id": "agent.scenario_quality",
-             "definition_version": "experiment-v1"},
+             "definition_version": "v2"},
             {"definition_id": "agent.scenario_assertions",
-             "definition_version": "experiment-v1"},
+             "definition_version": "v1"},
         ],
     }
     body.update(overrides)
@@ -249,7 +250,7 @@ async def test_preflight_missing_required_metric_blocks_case(tmp_path):
         dataset_hash=raw["dataset_hash"],
         evaluator_set=[
             {"definition_id": "agent.scenario_assertions",
-             "definition_version": "experiment-v1",
+             "definition_version": "v1",
              "metric_name": "agent.scenario_assertions",
              "method": "deterministic"},
         ],
@@ -363,7 +364,7 @@ async def test_submit_missing_required_metric_rejected(tmp_path):
     with pytest.raises(EvaluationValidationError) as exc_info:
         await service.submit(_payload(raw, evaluator_set=[
             {"definition_id": "agent.scenario_assertions",
-             "definition_version": "experiment-v1"},
+             "definition_version": "v1"},
         ]))
     assert "必需指标未覆盖" in str(exc_info.value)
 

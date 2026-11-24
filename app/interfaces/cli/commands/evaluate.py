@@ -8,13 +8,15 @@
             gate_policy 输出门禁结论（--policy 缺省时仅打印实验报告）；
 - replay    仅对既有 sample 证据重新评分（不调用业务目标）；
 - show      分页查看实验结果（复用 EvaluationService.list_results）；
+            只读诊断：账本只读打开，不重置旧库、不创建缺失库；
 - compare   候选 vs 预指定 baseline 的配对非劣比较（复用 EvaluationGate）；
+            只读诊断，账本打开方式同 show；
 - retry-delivery 投递补发（复用 EvaluationService.retry_delivery）。
 
 退出码契约：gate_pass/gate_fail/inconclusive/infrastructure_error ->
 0/1/3/2（GATE_STATE_EXIT_CODES）；--policy 缺省的 run/replay 恒 0；
 操作型失败（runner 未接线、数据集/策略加载失败、配置不一致、账本不可用
-等"本轮评估根本未完成"的情形）在 run/replay/compare 中统一退出 2 并输出
+等"本轮评估根本未完成"的情形）在 run/replay/compare/show 中统一退出 2 并输出
 明确错误——与 gate_fail（1，评估结论）严格区分；retry-delivery 维持
 _invoke_handler 通用约定（结果不存在等异常退 1）。
 """
@@ -38,14 +40,19 @@ from app.domain.evaluation.models import EvaluationValidationError
 from app.interfaces.cli.render import make_console, render_data, resolve_format
 
 
-def _load_evaluation_runtime() -> Any:
+def _load_evaluation_runtime(read_only: bool = False) -> Any:
     """评估子域 CLI 运行时（app/main.py 服务装配；测试 monkeypatch 点）。
 
     返回 build_evaluation_services() 产物：store/service/gate/
-    experiment_runner（runner 未接线为 None，见 app/main.py 装配说明）。"""
+    experiment_runner（runner 未接线为 None，见 app/main.py 装配说明）。
+
+    read_only=True 用于只读诊断子命令（show/compare，spec 部署约束
+    "只读诊断入口不得触发重置"）：与 HTTP 组合根同一 store 判版入口
+    只读打开账本——不重置旧库、不创建缺失库；不兼容 schema 报告错误。
+    run/replay/retry-delivery 等写路径保持默认 False。"""
     from app.main import build_evaluation_services
 
-    return build_evaluation_services()
+    return build_evaluation_services(read_only=read_only)
 
 
 def _load_dataset_manifest(path: str):
@@ -352,7 +359,17 @@ def _parse_target_config(args) -> dict[str, Any]:
 
 
 def _cmd_show(args) -> int:
-    runtime = _load_evaluation_runtime()
+    try:
+        return _show_results(args)
+    except Exception as exc:  # noqa: BLE001 - 操作失败统一 2（见 docstring）
+        return _operational_failure(exc)
+
+
+def _show_results(args) -> int:
+    # 只读诊断（spec 部署约束）：只读装配打开账本，不重置旧库、
+    # 不创建缺失库；不兼容 schema 经 store 判版报告错误，与 compare
+    # 同走 _operational_failure 退 2
+    runtime = _load_evaluation_runtime(read_only=True)
     service = runtime.service
     page = asyncio.run(
         service.list_results(
@@ -381,7 +398,8 @@ def _cmd_compare(args) -> int:
 
 
 def _compare_experiments(args) -> int:
-    runtime = _load_evaluation_runtime()
+    # 只读诊断：与 show 同一只读装配（不重置旧库、不创建缺失库）
+    runtime = _load_evaluation_runtime(read_only=True)
     policy = _load_policy(getattr(args, "policy", None))
     if policy is None:
         raise EvaluationValidationError("evaluate compare 需要 --policy")

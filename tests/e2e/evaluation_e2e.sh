@@ -15,6 +15,8 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DOCKER_DIR="$REPO_ROOT/docker"
+# 宿主侧安装根（locals bind-mount 源）：用于退出时清理本轮隔离账本文件
+INSTALL_ROOT="$(awk -F= '/^N_AGENT_INSTALL_ROOT=/{print $2; exit}' "$DOCKER_DIR/.env" | tr -d '\r')"
 
 BASE_URL="${N_AGENT_EVAL_E2E_BASE_URL:-http://127.0.0.1:8201}"
 HEALTH_ATTEMPTS=90
@@ -36,7 +38,11 @@ ORIG_PROVIDER_ID=""
 CHAT_FINISH=""
 
 PRODUCER_TOKEN="e2e-eval-producer-$RUN_TAG"
-EVALUATION_DB="/app/locals/evaluations.db"
+# 隔离账本（T8）：每轮 RUN_TAG 唯一路径，经 compose override 注入容器
+# （N_AGENT_EVALUATION_LEDGER_PATH），应用/容器内 CLI/账本探针共用同一
+# 配置；运行结束按 RUN_TAG 清理本轮账本文件。契约锁定见
+# tests/e2e/test_evaluation_e2e_contract.py。
+EVALUATION_DB="/app/locals/evaluations-$RUN_TAG.db"
 METRIC_JUDGE="agent.answer_relevance"
 METRIC_DETERMINISTIC="kb.recall_at_5"
 SCORE_NAME_JUDGE="agent.answer_relevance.judge-v1"
@@ -96,6 +102,15 @@ utc_iso() { # UTC ISO-8601 with offset（与账本 _iso 同格式，可字典序
 json_len() { # json_len <env-var-name-holding-json-array> -> count
   eval "local payload=\"\$$1\""
   PAYLOAD_JSON="$payload" python3 -c 'import json, os; print(len(json.loads(os.environ["PAYLOAD_JSON"])))'
+}
+
+# 对账行按 DISTINCT result_id 计数：账本查询是 result×delivery LEFT JOIN，
+# 每条 result 对应 langfuse/otel 两条 delivery 行，直接数行会在部分投递
+# 行就绪时凑够目标数提前放行（reasoning 模型评分串行约 45s/条，竞态
+# 已实测暴露为 matched=2/3），必须以结果身份去重计数
+recon_result_count() { # recon_result_count <env-var-name-holding-rows-json> -> count
+  eval "local payload=\"\$$1\""
+  PAYLOAD_JSON="$payload" python3 -c 'import json, os; rows = json.loads(os.environ["PAYLOAD_JSON"]); print(len({r.get("result_id") for r in rows if r.get("result_id")}))'
 }
 
 # 账本只读核验（容器内 python sqlite3，只读不写；SQL 由脚本固定，无注入面）
@@ -336,7 +351,9 @@ import asyncio, sys
 
 definition_id, method = sys.argv[1], sys.argv[2]
 metric_name = sys.argv[3] or definition_id
-target_kind = sys.argv[4] or ("agent_run" if method == "llm_judge" else "retrieval")
+target_kind_arg = sys.argv[4] or ("agent_run" if method == "llm_judge" else "retrieval")
+# v9 多值 target_kind（T1）：Domain 收非空元组，脚本载荷按逗号分隔成员归一
+target_kind = tuple(m for m in target_kind_arg.split(",") if m)
 # llm_judge 定义的 judge_model 必须是 Judge provider 的真实模型名（#8 冻结
 # 定义权威：judge 调用以 definition.judge_model 为准，占位名会 400）
 judge_model = sys.argv[5] or None
@@ -385,6 +402,22 @@ cleanup() {
       docker compose up -d --force-recreate --no-deps --wait n-agent >/dev/null 2>&1) \
       || { echo "FAIL: evaluation env restore failed" >&2; result=1; }
   fi
+  # 清理本轮隔离账本文件（套件自有测试数据，按 RUN_TAG 精确匹配）。
+  # ORIGINAL_FILES 非空时上一步 force-recreate 已停持有该文件的容器；
+  # 若 ORIGINAL_FILES 为空（跳过恢复），rm 带 || true 尽力而为——账本
+  # 按 RUN_TAG 唯一不复用，残留仅占磁盘无正确性影响
+  if [ -n "$INSTALL_ROOT" ]; then
+    rm -f "$INSTALL_ROOT/locals/evaluations-$RUN_TAG.db" 2>/dev/null || true
+  fi
+  # 清理本轮 E2E 目标会话（recon/fault/unlinked 经真实 chat API 创建，
+  # 会话不在环境恢复范围、原 cleanup 从未删除而逐轮残留）；按 RUN_TAG
+  # 精确匹配套件自有会话，best-effort 删除不改变退出码
+  local sid
+  for sid in \
+    "eval-e2e-recon-1-$RUN_TAG" "eval-e2e-recon-2-$RUN_TAG" "eval-e2e-recon-3-$RUN_TAG" \
+    "eval-e2e-fault-$RUN_TAG" "eval-e2e-unlinked-$RUN_TAG"; do
+    http DELETE "$BASE_URL/chat/sessions/$sid" >/dev/null 2>&1 || true
+  done
   # Langfuse 栈恢复（best-effort）：fault 用例中途失败退出时栈处于停机态，
   # 不恢复会污染后续任何依赖 Score 投递的运行（幂等，已运行时无害）
   sh "$DOCKER_DIR/langfuse/restart.sh" start >/dev/null 2>&1 \
@@ -432,22 +465,18 @@ LANGFUSE_AUTH="$(printf '%s:%s' "$LF_PUBLIC_KEY" "$LF_SECRET_KEY" | base64)"
 ORIGINAL_FILES="${COMPOSE_FILE:-}"
 OVERRIDE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/eval-e2e-env.XXXXXX")"
 EVALUATION_OVERRIDE="$OVERRIDE_DIR/override.json"
-printf '{"services":{"n-agent":{"environment":{"N_AGENT_EVALUATION_ENABLED":"true","N_AGENT_EVALUATION_PRODUCER_TOKEN":"%s","N_AGENT_EVALUATION_LANGFUSE_BASE_URL":"http://n-langfuse-web:3000","N_AGENT_EVALUATION_LANGFUSE_PUBLIC_KEY":"%s","N_AGENT_EVALUATION_LANGFUSE_SECRET_KEY":"%s","N_AGENT_EVALUATION_LANGFUSE_PROJECT":"n-agent-local-project","N_AGENT_EVALUATION_JUDGE_PROVIDER_BASE_URL":"%s","N_AGENT_EVALUATION_JUDGE_PROVIDER_API_KEY":"%s","N_AGENT_EVALUATION_JUDGE_PROVIDER_MODEL":"%s","N_AGENT_EVALUATION_DAILY_CALL_CEILING":"100000"}}}}\n' \
-  "$PRODUCER_TOKEN" "$LF_PUBLIC_KEY" "$LF_SECRET_KEY" \
+printf '{"services":{"n-agent":{"environment":{"N_AGENT_EVALUATION_ENABLED":"true","N_AGENT_EVALUATION_LEDGER_PATH":"%s","N_AGENT_EVALUATION_PRODUCER_TOKEN":"%s","N_AGENT_EVALUATION_LANGFUSE_BASE_URL":"http://n-langfuse-web:3000","N_AGENT_EVALUATION_LANGFUSE_PUBLIC_KEY":"%s","N_AGENT_EVALUATION_LANGFUSE_SECRET_KEY":"%s","N_AGENT_EVALUATION_LANGFUSE_PROJECT":"n-agent-local-project","N_AGENT_EVALUATION_JUDGE_PROVIDER_BASE_URL":"%s","N_AGENT_EVALUATION_JUDGE_PROVIDER_API_KEY":"%s","N_AGENT_EVALUATION_JUDGE_PROVIDER_MODEL":"%s","N_AGENT_EVALUATION_DAILY_CALL_CEILING":"100000"}}}}\n' \
+  "$EVALUATION_DB" "$PRODUCER_TOKEN" "$LF_PUBLIC_KEY" "$LF_SECRET_KEY" \
   "$JUDGE_BASE_URL" "$JUDGE_API_KEY" "$JUDGE_MODEL" > "$EVALUATION_OVERRIDE"
 export COMPOSE_FILE="${ORIGINAL_FILES:+$ORIGINAL_FILES:}$EVALUATION_OVERRIDE"
 
 if [ "${N_AGENT_E2E_REBUILT:-0}" != "1" ]; then
   (cd "$DOCKER_DIR" && bash ./restart.sh)
 fi
-# 账本基线重置（host 侧 bind-mount locals）：定义不可变（同版本内容冲突
-# 拒绝注册），历史运行残留的旧版定义（如占位 judge_model）会与当前脚本
-# 注册内容冲突且持续产生失败作业；E2E 账本是套件自有测试数据，每轮从
-# 干净基线开始保证确定性。先删文件再 force-recreate（旧容器随重建停止）。
-INSTALL_ROOT="$(awk -F= '/^N_AGENT_INSTALL_ROOT=/{print $2; exit}' "$DOCKER_DIR/.env" | tr -d '\r')"
-if [ -n "$INSTALL_ROOT" ] && [ -f "$INSTALL_ROOT/locals/evaluations.db" ]; then
-  rm -f "$INSTALL_ROOT/locals/evaluations.db"
-fi
+# 账本基线：本轮使用 RUN_TAG 唯一账本路径（见 EVALUATION_DB），不存在
+# 历史运行残留的旧版定义/作业冲突，无需删除历史账本文件；定义不可变
+# （同版本内容冲突拒绝注册）由每轮全新账本天然保证。仍 force-recreate
+# 确保容器以本轮 override 配置启动（含隔离账本路径）。
 compose up -d --force-recreate --no-deps --wait n-agent || fail "evaluation env recreate failed"
 wait_health "$HEALTH_ATTEMPTS"
 
@@ -503,7 +532,7 @@ COUNT=0
 RECON_ROWS="[]"
 for i in $(seq 1 "$RESULT_WAIT_ATTEMPTS"); do
   RECON_ROWS="$(ledger_query "SELECT r.result_id, r.typed_value_json, r.provenance, d.sink AS sink, d.status AS delivery_status, d.payload_json FROM evaluation_results r LEFT JOIN evaluation_deliveries d ON d.result_id = r.result_id WHERE r.metric_name = '$METRIC_JUDGE' AND r.status = 'value' AND r.created_at >= '$RECON_SEED'")"
-  COUNT="$(json_len RECON_ROWS)"
+  COUNT="$(recon_result_count RECON_ROWS)"
   if [ "$COUNT" -ge 3 ]; then
     RECON_READY=1
     break
@@ -522,7 +551,9 @@ NONTERMINAL="-1"
 for i in $(seq 1 "$SCORE_WAIT_ATTEMPTS"); do
   RECON_ROWS="$(ledger_query "SELECT r.result_id, r.typed_value_json, r.provenance, d.sink AS sink, d.status AS delivery_status, d.payload_json FROM evaluation_results r LEFT JOIN evaluation_deliveries d ON d.result_id = r.result_id WHERE r.metric_name = '$METRIC_JUDGE' AND r.status = 'value' AND r.created_at >= '$RECON_SEED'")"
   NONTERMINAL="$(ROWS_JSON="$RECON_ROWS" python3 -c 'import json, os; rows = json.loads(os.environ["ROWS_JSON"]); print(len([r for r in rows if not r.get("payload_json") or (r.get("delivery_status") not in ("verified", "unlinked") and not (r.get("delivery_status") == "accepted" and r.get("sink") == "otel"))]))' 2>/dev/null || echo 99)"
-  if [ "$NONTERMINAL" = "0" ]; then
+  # 就绪必须同时满足：3 条 result 齐备（去重计数）且全部投递终态——
+  # 防止结果串行产出期间以部分行集合提前放行（EXPECTED 缺 ID 必败）
+  if [ "$NONTERMINAL" = "0" ] && [ "$(recon_result_count RECON_ROWS)" -ge 3 ]; then
     DELIVERY_READY=1
     break
   fi
@@ -781,27 +812,36 @@ http POST "$BASE_URL/evaluation/producer/messages" -H "Content-Type: application
 assert_status 202 "producer resubmit"
 [ "$(json_field '.sample_id')" = "$FIRST_SAMPLE_ID" ] || fail "同 producer_event_id 重提交未幂等复用"
 
-# (3) 未采样/无 Trace：人评（无 trace/session 身份）-> delivery unlinked（AC08）
+# (3) 真实 Run 人评 -> Langfuse 投影 unlinked（AC08 现形态）。run 核验
+# 强制化 + #21 身份派生（aea5c56）后，伪造 run id 已被 422 拒绝，改用
+# 会话真实 Run 提交；Langfuse 投影要求 target 同时携带 trace_id+span_id
+# （人评目标不携带，sink 不默认可关联，spec 11.1），langfuse 行落
+# unlinked 隔离上报，otel 行 accepted
 create_session "eval-e2e-unlinked-$RUN_TAG"
 chat_turn "eval-e2e-unlinked-$RUN_TAG" "use the calculator tool for 1+1 then answer"
 [ "$CHAT_FINISH" = "stop" ] || fail "unlinked-case chat turn failed"
+http GET "$BASE_URL/chat/sessions/eval-e2e-unlinked-$RUN_TAG/runs"
+assert_status 200 "list session runs"
+UNLINKED_RUN_ID="$(json_field '.[-1].id')"
+[ -n "$UNLINKED_RUN_ID" ] && [ "$UNLINKED_RUN_ID" != "null" ] || fail "unlinked-case real run id missing"
 http POST "$BASE_URL/chat/evaluations/feedback" -H "Content-Type: application/json" \
-  -d '{"target":{"service":"n-agent","kind":"agent_run","subject_id":"eval-e2e-unlinked-run","subject_revision":"stop"},"definition_id":"feedback.helpful","definition_version":"v1","value":true}'
+  -d "{\"target\":{\"service\":\"n-agent\",\"kind\":\"agent_run\",\"subject_id\":\"$UNLINKED_RUN_ID\",\"subject_revision\":\"stop\"},\"definition_id\":\"feedback.helpful\",\"definition_version\":\"v1\",\"value\":true}"
 assert_status 200 "feedback submit"
 UNLINKED_RESULT_ID="$(json_field '.result_id')"
 [ -n "$UNLINKED_RESULT_ID" ] && [ "$UNLINKED_RESULT_ID" != "null" ] || fail "feedback submit missing result_id"
 UNLINKED_DELIVERY=0
 UNLINKED_ROWS="[]"
 for i in $(seq 1 60); do
-  UNLINKED_ROWS="$(ledger_query "SELECT status FROM evaluation_deliveries WHERE result_id = '$UNLINKED_RESULT_ID'")"
+  UNLINKED_ROWS="$(ledger_query "SELECT sink, status FROM evaluation_deliveries WHERE result_id = '$UNLINKED_RESULT_ID'")"
   UNLINKED_DELIVERY="$(UNLINKED_ROWS_JSON="$UNLINKED_ROWS" python3 -c '
 import json, os
 rows = json.loads(os.environ["UNLINKED_ROWS_JSON"])
-print(1 if any(r["status"] == "unlinked" for r in rows) else 0)' 2>/dev/null || echo 0)"
+status = {r["sink"]: r["status"] for r in rows}
+print(1 if status.get("langfuse") == "unlinked" and status.get("otel") == "accepted" else 0)' 2>/dev/null || echo 0)"
   [ "$UNLINKED_DELIVERY" = "1" ] && break
   sleep 2
 done
-[ "$UNLINKED_DELIVERY" = "1" ] || fail "无 Trace 人评结果未产生 unlinked delivery（rows=${UNLINKED_ROWS}）"
+[ "$UNLINKED_DELIVERY" = "1" ] || fail "真实 Run 人评投递未达预期终态（langfuse=unlinked + otel=accepted，rows=${UNLINKED_ROWS}）"
 
 # (4) 迟到样本携带已删文档版本 -> 409 deletion_conflict（AC19 竞态面）
 DELETE_PAYLOAD="$(cat <<JSON

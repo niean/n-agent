@@ -181,7 +181,7 @@ def make_llm_definition(**overrides) -> EvaluatorDefinition:
         definition_id="agent.answer_correctness",
         version="v1",
         metric_name="agent.answer_correctness",
-        target_kind="agent_run",
+        target_kind=("agent_run",),
         method="llm_judge",
         required_fields=(),
         evidence_policy="snapshot",
@@ -204,7 +204,7 @@ def make_deterministic_definition(metric_name: str, **overrides) -> EvaluatorDef
         definition_id=metric_name,
         version="v1",
         metric_name=metric_name,
-        target_kind="retrieval",
+        target_kind=("retrieval",),
         method="deterministic",
         required_fields=(),
         evidence_policy="snapshot",
@@ -874,7 +874,7 @@ class TestSkippedSemantics:
         self, store, service, evidence
     ):
         definition = make_deterministic_definition(
-            "agent.task_success", target_kind="agent_run"
+            "agent.task_success", target_kind=("agent_run",)
         )
         job_id = await create_job(
             store,

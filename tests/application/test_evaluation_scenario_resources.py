@@ -396,11 +396,14 @@ def test_deletion_propagation_revokes_scenario_retention(tmp_path):
     from app.infrastructure.evaluation.store import SQLiteEvaluationStore
 
     db = str(tmp_path / "evaluations.db")
+    # 组合根顺序：主 store 先完成 schema 初始化（v9 起主 store 重置含
+    # 场景账本表，先于子适配器写入），再建场景资源 store
+    evaluation_store = SQLiteEvaluationStore(db)
     ledger_store = SQLiteScenarioResourceStore(db)
     evidence_deleter = _EvidenceDeleter()
     ledger = _ledger(ledger_store, evidence_deleter=evidence_deleter)
     deletion = EvaluationDeletionService(
-        store=SQLiteEvaluationStore(db),
+        store=evaluation_store,
         scenario_resource_ledger=ledger,
     )
 

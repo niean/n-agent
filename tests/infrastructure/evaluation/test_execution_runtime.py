@@ -58,7 +58,7 @@ async def test_real_import_runner_and_scoring_worker_are_connected(tmp_path):
     execution = EvaluationExecutionService(store=SQLiteExecutionStore(str(ledger.path)), ledger=ledger,
         review=review, runner=runner, readiness=readiness, evidence=evidence, poll_interval=0.01, scoring_timeout=2)
     accepted = await execution.submit({"request_key":"one-request", "name":"real path", "dataset_id":"real-import", "dataset_version":"1",
-        "dataset_hash":imported["dataset_hash"], "replicates":1, "evaluator_set":[{"definition_id":"agent.answer_correctness", "definition_version":"experiment-v1"}]})
+        "dataset_hash":imported["dataset_hash"], "replicates":1, "evaluator_set":[{"definition_id":"agent.answer_correctness", "definition_version":"v1"}]})
     work = asyncio.create_task(execution.run_once())
     worker = EvaluationWorker(ledger, evaluator=Judge(), evidence_store=evidence)
     try:

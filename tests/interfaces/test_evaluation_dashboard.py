@@ -713,10 +713,10 @@ class TestSessionEvalConfigModal:
         assert "actionButton('评估配置'" in content, "缺少「评估配置」入口按钮"
 
     def test_button_only_rendered_on_session_scores_view(self) -> None:
-        """renderResults 是多视图共享 renderer，按钮必须只在
-        session-scores 视图出现在头部操作区。"""
+        """运行和会话共用评分 renderer，评估配置只在会话视图出现。"""
         js = _code_lines("evaluation.js")
-        assert "viewAtStart === 'session-scores' && body.evaluationsHeaderActions" in js
+        assert "const isSession = view === 'session-scores';" in js
+        assert "if (isSession && body.evaluationsHeaderActions)" in js
 
     def test_options_ordered_values_match_enum_and_chat(self) -> None:
         """选项合同比较有序值序列与 Python SessionSource（不能只比集合

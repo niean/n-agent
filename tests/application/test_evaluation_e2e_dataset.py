@@ -169,8 +169,7 @@ async def test_scenario_snapshot_turns_carry_judge_slots_and_evidence(tmp_path):
     try:
         report = await runner.execute(ExecuteExperimentRequest(
             dataset=dataset, name="scenario-slot-contract", target_config={},
-            evaluator_set=(("agent.scenario_quality",
-                            EvaluationService.EXPERIMENT_PRESET_VERSION),),
+            evaluator_set=(("agent.scenario_quality", "v2"),),
         ))
     finally:
         await target.aclose()
@@ -225,7 +224,7 @@ async def test_image_reaches_target_and_reference_reaches_correctness_judge(tmp_
     try:
         report = await runner.execute(ExecuteExperimentRequest(
             dataset=dataset, name="e2e-dataset-contract", target_config={},
-            evaluator_set=(("agent.answer_correctness", EvaluationService.EXPERIMENT_PRESET_VERSION),),
+            evaluator_set=(("agent.answer_correctness", "v1"),),
         ))
     finally:
         await target.aclose()
@@ -260,7 +259,7 @@ async def test_image_reaches_target_and_reference_reaches_correctness_judge(tmp_
         model="test-judge-model", transport=httpx.MockTransport(judge_handler),
     )
     definition_row = await store.get_definition(
-        "agent.answer_correctness", EvaluationService.EXPERIMENT_PRESET_VERSION,
+        "agent.answer_correctness", "v1",
     )
     definition = definition_from_mapping(definition_row["definition"])
     try:

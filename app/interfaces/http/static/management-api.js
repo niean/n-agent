@@ -398,6 +398,7 @@
       listExecutions: (params) => fetchJson('/chat/evaluations/executions' + buildEvaluationQuery(params)),
       getExecution: (id) => fetchJson('/chat/evaluations/executions/' + encodeURIComponent(id)),
       listResults: (params) => fetchJson('/chat/evaluations/results' + buildEvaluationQuery(params)),
+      listSessionScores: (params) => fetchJson('/chat/evaluations/session-scores' + buildEvaluationQuery(params)),
       listRunScores: (params) => fetchJson('/chat/evaluations/run-scores' + buildEvaluationQuery(params)),
       listExperimentResults: (params) => fetchJson('/chat/evaluations/experiment-results' + buildEvaluationQuery(params)),
       getResult: (id) => fetchJson('/chat/evaluations/results/' + encodeURIComponent(id)),

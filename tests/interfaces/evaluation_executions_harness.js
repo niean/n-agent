@@ -18,6 +18,7 @@ class Element {
   querySelectorAll() { return []; }
 }
 function find(node, predicate) { if (predicate(node)) return node; for (const child of node.children) { const found = find(child, predicate); if (found) return found; } }
+function findAll(node, predicate, out) { out = out || []; if (predicate(node)) out.push(node); for (const child of node.children) findAll(child, predicate, out); return out; }
 const document = { body: new Element('body'), createElement: tag => new Element(tag) };
 const el = (tag, cls, text) => { const n = new Element(tag); n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const actionButton = (text, fn) => { const b = el('button', 'btn', text); b.type = 'button'; b.disabled = false; b.addEventListener('click', fn); return b; };
@@ -136,6 +137,46 @@ const controller = context.NAGENT.evaluationExecutions.createController({ api, e
   find(mvForm, n => n.tag === 'button' && n.textContent === '取消'
     && n.parentElement.className === 'providers-form__actions').handlers.click();
   api.listDatasets = realListDatasets;
+
+  // plan-261125 T7：multi_target 正本推荐兜底链——当前 Judge 模型匹配优先，
+  // 其次正本 v1（替换已删除的 experiment-v1 镜像回退死代码），再按指标兜底；
+  // 提交真实版本
+  const realExecCaps = api.getExecutionCapabilities;
+  api.getExecutionCapabilities = async () => ({ ready: capabilitiesReady, judge_ready: capabilitiesReady,
+    self_judge: true, judge_model: 'current-model',
+    definitions: [
+      { definition_id: 'agent.answer_correctness', definition_version: 'v3', metric_name: 'agent.answer_correctness', judge_model: 'other-model', executable: true },
+      { definition_id: 'agent.answer_correctness', definition_version: 'v2', metric_name: 'agent.answer_correctness', judge_model: 'legacy-model', executable: true },
+      { definition_id: 'agent.answer_correctness', definition_version: 'v1', metric_name: 'agent.answer_correctness', judge_model: 'legacy-model', executable: true },
+    ] });
+  await controller.openCreate(null, 1);
+  const fallbackForm = find(document.body, n => n.tag === 'form');
+  const fallbackChecks = findAll(fallbackForm, n => n.tag === 'input' && n.type === 'checkbox');
+  const checkedFallback = fallbackChecks.filter(c => c.checked);
+  assert.equal(checkedFallback.length, 1, '无当前 Judge 匹配时仍默认推荐一个评分器');
+  assert.match(checkedFallback[0].parentElement.textContent, /v1/,
+    '无当前 Judge 匹配时正本 v1 兜底优先于其他旧版本');
+  await fallbackForm.handlers.submit({preventDefault(){}});
+  assert.equal(submissions.length,3);
+  assert.equal(submissions[2].evaluator_set[0].definition_version,'v1','提交真实正本版本');
+  find(fallbackForm, n => n.tag === 'button' && n.textContent === '取消'
+    && n.parentElement.className === 'providers-form__actions').handlers.click();
+  // 按指标兜底：目录内无 v1 时取首个同指标候选
+  api.getExecutionCapabilities = async () => ({ ready: capabilitiesReady, judge_ready: capabilitiesReady,
+    self_judge: true, judge_model: 'current-model',
+    definitions: [
+      { definition_id: 'agent.answer_correctness', definition_version: 'v5', metric_name: 'agent.answer_correctness', judge_model: 'other-model', executable: true },
+      { definition_id: 'agent.answer_correctness', definition_version: 'v4', metric_name: 'agent.answer_correctness', judge_model: 'legacy-model', executable: true },
+    ] });
+  await controller.openCreate(null, 1);
+  const metricForm = find(document.body, n => n.tag === 'form');
+  const metricPicked = findAll(metricForm, n => n.tag === 'input' && n.type === 'checkbox')
+    .filter(c => c.checked);
+  assert.equal(metricPicked.length, 1, '按指标兜底仍默认推荐一个评分器');
+  assert.match(metricPicked[0].parentElement.textContent, /v5/, '无 v1 时按指标取首个候选');
+  find(metricForm, n => n.tag === 'button' && n.textContent === '取消'
+    && n.parentElement.className === 'providers-form__actions').handlers.click();
+  api.getExecutionCapabilities = realExecCaps;
 
   phase='completed'; await controller.openDetail('execution-one',1);
   assert.ok(document.body.textContent.includes('执行完成'));
