@@ -142,6 +142,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -168,7 +169,7 @@ from app.domain.evaluation.state import (
     transition_delivery_status,
     transition_job_status,
 )
-from app.infrastructure.sqlite_support import apply_journal_mode
+from app.infrastructure.sqlite_support import apply_journal_mode, open_sqlite
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -194,36 +195,43 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION: int = 8
+SCHEMA_VERSION: int = 9
 
-# v8 schema 版本行名称（迁移日志）。v8 = definition usage 表（Task 2，
-# 经 SCHEMA_SQL 幂等提前建好，不占独立版本行）+ feedback 完整线程唯一
-# 索引迁移（本 task）。
-_SCHEMA_VERSION_NAME: str = "v8-definition-usage"
+# v9 schema 版本行名称（迁移日志）。v9 = target_kind 多值化：定义专用列
+# 改存规范 JSON 数组文本；旧账本（user_version < 9）不做增量迁移，而是
+# 在单个写事务内整体原子重置（历史账本清空重建，evaluation_config 与
+# 同库非账本数据保留；spec spec-261125-evaluator-multi-target-kind）。
+# 预设版本名规则（hash 后缀 -> 顺序整数 v{n}）为纯数据迁移、无 DDL 变化，
+# 不占 schema 版本：走独立迁移段 1004（_PRESET_VERSION_RENAME_VERSION）。
+_SCHEMA_VERSION_NAME: str = "v9-multi-target-kind"
 
 # T8 数据回填迁移（spec 4.3 usage 回填时序）：与 schema 版本共用
 # evaluation_schema_migrations 账本，但使用独立版本号段（1001 起），
 # 避免与后续 schema 版本（v9+）冲突。检查标记、回填与记录标记同事务
 # 提交：回填中任一步失败整体回滚，账本无标记，下次启动重试（日志不能
-# 充当持久标记）。
+# 充当持久标记）。v9 重置清除本标记以允许回填重跑。
 _USAGE_BACKFILL_VERSION: int = 1001
 _USAGE_BACKFILL_NAME: str = "data-backfill-definition-usage"
 
-# v8 迁移（schema v7 -> v8）：feedback 线程唯一索引升级。
-# 旧 uq_feedback_revision_key 是六元组（actor_ref/target_service/
-# target_kind/target_subject_id/definition_id/revision），线程身份缺失
-# target_subject_revision 与 definition_version 两个维度，导致"同 subject
-# 不同 revision / 同 definition 不同 version"的评分互相占用 revision
-# 槽位并互相覆盖。v8 将唯一键补全为完整线程七元组 + revision 八列；
-# 查询（get_latest_feedback / list_current_feedback / revision 缺省自增）
-# 同步按完整线程过滤。
-#
-# 索引迁移只在本迁移块执行、不放入 SCHEMA_SQL：executescript 先于迁移块
-# 运行，旧库遗留的同线程同 revision 冲突行会让 CREATE UNIQUE INDEX 在
-# 降级判定之前直接失败。旧库存在冲突行时唯一索引无法建立，降级为同列集
-# 非唯一索引并输出结构化 warning（只含冲突计数，不含行内容）；新库无旧
-# 索引、无冲突行，恒落唯一索引。
-_FEEDBACK_LEGACY_INDEX: str = "uq_feedback_revision_key"
+# 预设版本名规则迁移（hash 后缀 -> 顺序整数 v{n}）：纯数据迁移、无 DDL
+# 变化，复用迁移账本独立版本段（1004）。单事务（BEGIN IMMEDIATE）内
+# 完成检查标记、重命名与记录标记，失败整体回滚下次启动重试。必须在
+# 预设注册之前执行：顺序版本分配只认整数后缀，若 hash 行残留，新预设
+# 注册的 v{n} 会与重命名目标碰撞。重命名级联覆盖引用 definition_version
+# 的四处表：evaluation_definition_usage、evaluation_jobs（含经 job 定位的
+# evaluation_results.metric_version）、evaluation_feedback。不改动
+# evaluation_experiments（冻结 evaluator_set_hash 为内容哈希历史身份，
+# 不含版本引用）与 evaluation_deliveries（冻结 projection payload，
+# projection_version 为 sink 规格版本，与定义版本无关）——历史身份与
+# 已发出外部记录不可伪造。重命名后 definition_hash 按新映射重算
+# （hash 覆盖 version 字段），既有 calibrations 按旧 definition_hash
+# 记录保留不重写——其校准摘要按既有语义降级为"未校准或材料已变更"。
+_PRESET_VERSION_RENAME_VERSION: int = 1004
+_PRESET_VERSION_RENAME_NAME: str = "preset-version-integer-rename"
+
+# feedback 线程唯一索引（完整线程七元组 + revision 八列）。v9 起不再有
+# 独立迁移块：本索引随 schema 语句清单统一建立（见 _SCHEMA_STATEMENTS），
+# 旧库经 v9 重置重建 feedback 表时一并恢复。
 _FEEDBACK_THREAD_UNIQUE_INDEX: str = "uq_feedback_thread_revision_key"
 _FEEDBACK_THREAD_NONUNIQUE_INDEX: str = "ix_feedback_thread_revision_key"
 _FEEDBACK_THREAD_INDEX_DDL: str = (
@@ -232,59 +240,53 @@ _FEEDBACK_THREAD_INDEX_DDL: str = (
     "actor_ref, target_service, target_kind, target_subject_id, "
     "target_subject_revision, definition_id, definition_version, revision)"
 )
-
-# v6 迁移（schema v6 -> v7，幂等）：增列 ——
-# - evaluation_results.evaluation_trace_id / evaluation_span_id：worker
-#   提交 result 时冻结的 evaluation.run Trace 身份（hex，OTel 禁用/
-#   作用域外为 NULL）。OTel ScoreSink 投影的 evaluation_trace 字段从本
-#   列读取（24 项三方审阅 #12：此前投影用目标业务 trace 身份冒充评估
-#   Trace，业务身份与评估身份混淆；evaluation.run 与业务 Trace 经 Link
-#   关联，是两条 Trace）。旧行为 NULL（投影为空评估身份，语义诚实）。
-# - evaluation_samples.cohort：抽样 cohort（random/failure，非捕获路径
-#   为空串）。窗口快照按 cohort 分组（24 项三方审阅 #24：故障定向
-#   cohort 的偏置分布不得混入总体质量统计，spec 7.1/AC17 cohort 分离）。
-#   旧行为空串（Gauge 投影 other 系列）。
-_V7_MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
-    (
-        "evaluation_results",
-        "evaluation_trace_id",
-        "ALTER TABLE evaluation_results "
-        "ADD COLUMN evaluation_trace_id TEXT",
-    ),
-    (
-        "evaluation_results",
-        "evaluation_span_id",
-        "ALTER TABLE evaluation_results "
-        "ADD COLUMN evaluation_span_id TEXT",
-    ),
-    (
-        "evaluation_samples",
-        "cohort",
-        "ALTER TABLE evaluation_samples "
-        "ADD COLUMN cohort TEXT NOT NULL DEFAULT ''",
-    ),
+_FEEDBACK_THREAD_UNIQUE_INDEX_DDL: str = _FEEDBACK_THREAD_INDEX_DDL.format(
+    unique="UNIQUE", name=_FEEDBACK_THREAD_UNIQUE_INDEX
 )
 
-# T18 迁移（schema v4 -> v5，幂等）：evaluation_deletion_tasks 增列 + 级联
-# 查询覆盖索引 ——
-# - result_id：外部删除任务回链被删 result 行（删除任务从 delivery 冻结
-#   的 external_id 登记时写入）；审计与任务溯源所需，旧行为 NULL
-# - idx_jobs_sample_id（Mi2）：删除级联三查询与窗口快照 error 分支按
-#   jobs.sample_id 关联样本的覆盖索引
-_V5_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
-    (
-        "result_id",
-        "ALTER TABLE evaluation_deletion_tasks ADD COLUMN result_id TEXT",
-    ),
+# v9 重置的表清单（顺序仅约定，本库 foreign_keys 关闭无强制）：主 store
+# 的定义/usage、样本与身份、实验、作业/尝试、结果、反馈、投递、生产/
+# 捕获、证据引用、删除记录、预算及其他评估本地历史；末三项为同库子
+# 适配器表（execution/scenario store 所有）——主 store 负责清空并清除
+# 其迁移标记，表与标记由子适配器自身 DDL 重开时恢复。evaluation_config
+# 与同库非账本数据不在清单内，重置保留。
+_RESET_LEDGER_TABLES: tuple[str, ...] = (
+    "evaluation_definition_usage",
+    "evaluation_definitions",
+    "evaluation_attempts",
+    "evaluation_jobs",
+    "evaluation_experiments",
+    "evaluation_results",
+    "evaluation_feedback",
+    "evaluation_deliveries",
+    "evaluation_sink_configs",
+    "evaluation_producer_state",
+    "evaluation_capture_counters",
+    "evaluation_evidence_targets",
+    "evaluation_deletion_tombstones",
+    "evaluation_deletion_tasks",
+    "evaluation_budget_ledger",
+    "evaluation_calibrations",
+    "evaluation_export_audit",
+    "evaluation_samples",
+    "evaluation_sample_identities",
+    "evaluation_executions",
+    "evaluation_scenario_resources",
+    "evaluation_scenario_source_refs",
 )
 
-_V5_MIGRATION_INDEXES: tuple[tuple[str, str], ...] = (
-    (
-        "idx_jobs_sample_id",
-        "CREATE INDEX IF NOT EXISTS idx_jobs_sample_id "
-        "ON evaluation_jobs(sample_id)",
-    ),
+# 重置时从共享迁移表清除的旧标记（按明确版本枚举删除，不整体清空共享
+# 表）：v1..v8 为已重建表的历史 schema 版本行；1001 为 usage 回填标记
+# （清除后回填可重跑）；1002/1003 为子适配器标记（重开时由其自身 DDL
+# 重新登记）。其他组件的标记与未来新增标记不受影响。
+_RESET_MIGRATION_VERSIONS: tuple[int, ...] = (
+    1, 2, 3, 4, 5, 6, 7, 8, 1001, 1002, 1003,
 )
+
+# v9 升级前置探测 SQL：json_each 是 target_kind 成员筛选（EXISTS 查询）
+# 的依赖，实际链接的 SQLite 须支持 JSON1。探测在任何可能写入的初始化
+# （含 journal mode 变更与建表脚本）之前执行，失败直接拒绝打开账本。
+_JSON_EACH_PROBE_SQL: str = "SELECT value FROM json_each(?) LIMIT 1"
 
 # T8 迁移（schema v3 -> v4，幂等）：evaluation_results 重建 ——
 # - provenance CHECK 扩展 ('calibration', 'self_judge')（T8 provenance
@@ -292,9 +294,8 @@ _V5_MIGRATION_INDEXES: tuple[tuple[str, str], ...] = (
 #   app/application/evaluation_calibration.py 模块 docstring）；
 # - 增列 explanation（Judge 解释正文，worker 提交时按 spec 13 限长
 #   2000 UTF-8 字节；Langfuse 投影经 T9 comment 路径自动消费）。
-# SQLite 不支持 ALTER CHECK：CHECK 变更必须重建表（新表 -> 拷贝 -> 换名
-# -> 重建索引/触发器），在 BEGIN IMMEDIATE 内串行执行；新库由 SCHEMA_SQL
-# 直接建全（经 sqlite_master SQL 探测跳过重建）。
+# results 表 DDL 与索引/触发器由 SCHEMA_SQL 装配共用（v9 重置整表重建
+# 后由同一清单重立索引与触发器）。
 _EVALUATION_RESULTS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS evaluation_results (
     result_id TEXT PRIMARY KEY,
@@ -349,46 +350,6 @@ END""",
 # 与 EvaluationTarget 的 hex 校验同一判定，用于 unlinked 计数。
 _TRACE_ID_GLOB: str = "[0-9a-f]" * 32
 _SPAN_ID_GLOB: str = "[0-9a-f]" * 16
-
-# T10 迁移（schema v2 -> v3，幂等）：Gauge 窗口快照查询的覆盖索引。
-# results 账本无界增长且 query_window_snapshot 是周期性 Gauge 刷新的
-# 数据源——缺索引时每次刷新都是全表扫描；anti-join 的 tombstones 同理。
-# CREATE INDEX IF NOT EXISTS 本身幂等，仍纳入迁移日志与版本推进，保持
-# 与 T9 v1->v2 同一迁移模式（并发首启在 BEGIN IMMEDIATE 内串行化）。
-_V3_MIGRATION_INDEXES: tuple[tuple[str, str], ...] = (
-    (
-        "idx_results_evaluated_at",
-        "CREATE INDEX IF NOT EXISTS idx_results_evaluated_at "
-        "ON evaluation_results(evaluated_at)",
-    ),
-    (
-        "idx_jobs_updated_at",
-        "CREATE INDEX IF NOT EXISTS idx_jobs_updated_at "
-        "ON evaluation_jobs(updated_at)",
-    ),
-    (
-        "idx_tombstones_kind_id",
-        "CREATE INDEX IF NOT EXISTS idx_tombstones_kind_id "
-        "ON evaluation_deletion_tombstones(subject_kind, subject_id)",
-    ),
-)
-
-# T9 迁移：evaluation_deliveries 增列（v1 库经 ALTER 幂等升级；新库直接
-# 由 SCHEMA_SQL 建全）。
-# - payload_json：投递调度器在首次发送前冻结的 sink wire payload（canonical
-#   JSON 文本）。commit 时登记的 worker payload 仅留 payload_hash 作承诺
-#   锚点；冻结后的 payload_json/payload_hash 是重试与重启恢复的权威依据
-#   （同 ID 同 payload，绝不重新评分）。
-# - retry_count：真实网络重试计数（退避指数与 24h 窗口的依据）。
-#   attempt_count 是状态迁移次数，不用于退避计算。
-_V2_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
-    ("payload_json", "ALTER TABLE evaluation_deliveries ADD COLUMN payload_json TEXT"),
-    (
-        "retry_count",
-        "ALTER TABLE evaluation_deliveries ADD COLUMN retry_count "
-        "INTEGER NOT NULL DEFAULT 0",
-    ),
-)
 
 SCHEMA_SQL_HEAD = """
 CREATE TABLE IF NOT EXISTS evaluation_schema_migrations (
@@ -535,10 +496,10 @@ SCHEMA_SQL_TAIL = """CREATE TABLE IF NOT EXISTS evaluation_feedback (
     supersedes_id TEXT,
     created_at TEXT NOT NULL
 );
--- feedback 线程唯一索引（v8：uq_feedback_thread_revision_key，完整线程
--- 七元组 + revision）不在 SCHEMA_SQL 内定义：索引建立统一由 v8 迁移块
--- 执行（旧库遗留冲突行需要降级判定，executescript 先于迁移块运行会让
--- CREATE UNIQUE INDEX 提前失败）。新库经迁移块恒落唯一索引。
+-- feedback 线程唯一索引（uq_feedback_thread_revision_key，完整线程
+-- 七元组 + revision）不在 SCHEMA_SQL 正文内定义：DDL 单列在
+-- _FEEDBACK_THREAD_UNIQUE_INDEX_DDL，随 _SCHEMA_STATEMENTS 统一执行，
+-- 与表重建共用同一权威来源。
 
 CREATE TABLE IF NOT EXISTS evaluation_deliveries (
     delivery_id TEXT PRIMARY KEY,
@@ -708,9 +669,7 @@ CREATE TABLE IF NOT EXISTS evaluation_capture_counters (
 -- （save_definition_with_usage 落 online_enabled=0；显式 upsert 才能启用，
 -- 幂等重注册不复活停用状态）。FK 声明与 evaluation_definitions 主键
 -- 对齐；本库 foreign_keys 关闭（账本语义），存在性校验由写路径
--- SELECT definitions 先查兜底。Additive table: old DBs gain it via
--- SCHEMA_SQL (CREATE TABLE IF NOT EXISTS), no data migration needed;
--- schema 版本行记 v8（与 feedback 完整线程索引迁移同事务提交）。
+-- SELECT definitions 先查兜底。schema 版本行记 v10。
 CREATE TABLE IF NOT EXISTS evaluation_definition_usage (
     definition_id TEXT NOT NULL,
     definition_version TEXT NOT NULL,
@@ -734,6 +693,40 @@ _SCHEMA_SQL_RESULTS_SECTION = (
 )
 
 SCHEMA_SQL = SCHEMA_SQL_HEAD + _SCHEMA_SQL_RESULTS_SECTION + SCHEMA_SQL_TAIL
+
+
+def _split_sql_statements(sql: str) -> tuple[str, ...]:
+    """把多语句 SQL 文本拆成逐条 DDL 语句（trigger 体感知）。
+
+    初始化与重置全部在写事务内逐条 execute DDL，禁止 executescript
+    （其隐式提交会破坏重置事务原子性）。拆分基于 sqlite3.complete_statement
+    （对 CREATE TRIGGER ... BEGIN ... END 有专门判定），语句允许携带前导
+    注释；注释行与语句一起执行，SQLite 单语句 execute 接受前导注释。
+
+    约束：完整语句必须按换行边界结束——同一行出现两条完整语句会被合并为
+    一次 execute 并被 SQLite 以 "only one statement at a time" 拒绝
+    （fail-fast 回滚）。SCHEMA_SQL 维护时每行至多一条语句。"""
+    statements: list[str] = []
+    buffer = ""
+    for line in sql.splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            text = buffer.strip()
+            if text:
+                statements.append(text)
+            buffer = ""
+    tail = buffer.strip()
+    if tail:
+        statements.append(tail)
+    return tuple(statements)
+
+
+# 当前版本全量 schema 语句清单：SCHEMA_SQL 正文 + feedback 线程唯一索引。
+# 空库初始化、当前库重启的幂等补建、旧账本重置后的重建共用同一清单
+# （全部 IF NOT EXISTS，幂等），全部在写事务内逐条执行。
+_SCHEMA_STATEMENTS: tuple[str, ...] = _split_sql_statements(SCHEMA_SQL) + (
+    _FEEDBACK_THREAD_UNIQUE_INDEX_DDL,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -765,6 +758,52 @@ def _json_loads(text: str | None, default: Any) -> Any:
     if text is None or text == "":
         return default
     return json.loads(text)
+
+
+def _definition_target_kind_members(definition: Mapping[str, Any]) -> list[str]:
+    """definition 映射的 target_kind -> 规范字符串数组（v9）。
+
+    v9 起定义专用列与 definition_json 正文都由同一规范数组生成（读取侧
+    按列与正文一致性校验）。应用层 definition_to_mapping 输出数组；兼容
+    单字符串输入（包一层单元素数组，语义同 Domain 单值定义）。空数组、
+    非字符串成员拒绝写入。"""
+    value = definition.get("target_kind")
+    if isinstance(value, str):
+        members = [value]
+    elif isinstance(value, (list, tuple)):
+        members = list(value)
+    else:
+        raise ValueError(
+            f"definition target_kind 必须是字符串或字符串数组: {value!r}"
+        )
+    if not members or not all(
+        isinstance(member, str) and member for member in members
+    ):
+        raise ValueError(
+            f"definition target_kind 必须是非空字符串数组: {value!r}"
+        )
+    return members
+
+
+def _definition_row_payload(
+    definition: Mapping[str, Any],
+) -> tuple[list[str], str, str]:
+    """定义行的规范写入载荷：(规范数组, 列文本, 正文 JSON)。
+
+    列与正文 target_kind 由同一规范数组生成——正文在映射副本上把
+    target_kind 归一为数组，保证读取侧列/正文一致性校验恒成立；
+    definition_hash 仍按调用方原映射计算（同载荷幂等语义不变）。"""
+    members = _definition_target_kind_members(definition)
+    canonical_body = dict(definition)
+    canonical_body["target_kind"] = list(members)
+    return members, _json_dumps(members), _json_dumps(canonical_body)
+
+
+def _open_json_each_probe_connection(path: Path) -> sqlite3.Connection:
+    """json_each 前置探测用的裸连接（不经过 journal mode 变更）。
+
+    独立函数便于测试模拟"SQLite 未启用 JSON1"环境。"""
+    return sqlite3.connect(path)
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -1013,19 +1052,74 @@ class SQLiteEvaluationStore:
     BUSY_TIMEOUT_MS = 5000
     SCHEMA_VERSION = SCHEMA_VERSION
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, *, read_only: bool = False):
         self.path = Path(db_path)
+        self.read_only = read_only
         # 降级索引诊断 once 标记：首次 list_current_feedback 探测后不再
         # 重复执行 sqlite_master 探测与全表 GROUP BY 计数
         self._feedback_degraded_diag_checked = False
+        if read_only:
+            # 只读诊断入口（CLI evaluate show/compare 等，spec 部署约束
+            # "只读诊断入口不得触发重置"）：不建目录、不初始化 schema、
+            # 不触发旧账本重置、不创建缺失库；以非写入判版拒绝不兼容
+            # schema，无法读取时报告错误。
+            self._assert_readable_existing_schema()
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_schema()
+
+    def _assert_readable_existing_schema(self) -> None:
+        """只读打开前的非写入判版（spec Data Model 部署约束）。
+
+        只读模式以 ``PRAGMA user_version`` 判定库版本，不做任何探测写
+        或 schema 补建：库文件缺失、未来版本（user_version > 当前版本）
+        与旧账本（user_version < 当前版本，含未打标库）均拒绝打开并报告
+        错误——旧账本须先由写入口（服务启动/CLI 写运行时）完成升级，只读
+        入口绝不代劳重置。"""
+        if not self.path.exists():
+            raise EvaluationStoreError(
+                f"评估账本不存在（只读打开不创建库文件）: {self.path}"
+            )
+        try:
+            conn = open_sqlite(self.path, read_only=True)
+            try:
+                # 与 _connect 同等 busy_timeout：并发写提交期间判版短暂
+                # SQLITE_BUSY 应等待重试，而非立即误报"只读打开失败"
+                conn.execute("PRAGMA busy_timeout = 5000")
+                row = conn.execute("PRAGMA user_version").fetchone()
+                version = int(row[0])
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            raise EvaluationStoreError(
+                f"评估账本只读打开失败: {exc}"
+            ) from exc
+        if version > SCHEMA_VERSION:
+            raise EvaluationStoreError(
+                "评估账本 schema 版本超前：user_version="
+                f"{version} 高于当前支持的 v{SCHEMA_VERSION}，"
+                "只读入口拒绝打开（请使用更新版本的应用）"
+            )
+        if version < SCHEMA_VERSION:
+            raise EvaluationStoreError(
+                "评估账本 schema 落后：user_version="
+                f"{version} 低于当前支持的 v{SCHEMA_VERSION}，"
+                "只读入口不触发重置（请先启动服务完成 v9 升级再执行"
+                "只读诊断）"
+            )
 
     # ------------------------------------------------------------------
     # Connection / schema
     # ------------------------------------------------------------------
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            # 只读连接（mode=ro URI）：缺库不创建、任何写语句被 SQLite
+            # 拒绝；不动 journal mode（写路径专属的 DELETE 模式约束）
+            conn = open_sqlite(self.path, read_only=True)
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout = {self.BUSY_TIMEOUT_MS}")
+            return conn
         conn = sqlite3.connect(
             self.path, timeout=self.BUSY_TIMEOUT_MS / 1000.0
         )
@@ -1035,190 +1129,156 @@ class SQLiteEvaluationStore:
         return conn
 
     def _ensure_schema(self) -> None:
-        """Idempotent schema creation + migration log.
+        """Schema 初始化与版本判定（v9）。
 
-        Safe for empty DBs, repeated startup, and concurrent startups:
-        the v1->v2 column check + ALTERs and the version check + insert all
-        run inside one ``BEGIN IMMEDIATE`` so concurrent starters serialize
-        before the column check (an ALTER outside the transaction would let
-        two starters both see a missing column and race on "duplicate
-        column name"), and a PK IntegrityError on the version row (a
-        concurrently won race that slipped through) is mapped to idempotent
-        success. ``PRAGMA user_version`` is owned by this store because this
-        database file has exactly one schema owner.
-        """
+        库状态以 ``PRAGMA user_version`` + 实际旧账本表存在性区分，不以
+        数据行或共享迁移表最大版本号判版（子适配器 1002/1003 等标记不
+        参与 schema 版本比较）：
+        - 空库（user_version=0 且无账本表）：直接初始化；
+        - 旧账本（user_version < 当前版本，含无版本标记但有历史表的
+          未打标库）：在单个写事务内整体原子重置（历史清空重建，
+          evaluation_config 与同库非账本数据保留），全部成功才提交
+          当前 schema 版本；
+        - 当前库（user_version == SCHEMA_VERSION）：幂等补建缺失表/索引，
+          保留数据；
+        - 未来版本（user_version > SCHEMA_VERSION）：拒绝打开，内容原样。
+
+        json_each 探测先于任何可能写入的初始化（含 journal mode 变更与
+        建表脚本）；版本判定在 ``BEGIN IMMEDIATE`` 写锁后进行，并发首启
+        串行化后重判（旧账本只重置一次）。重置全程逐条 execute DDL，
+        禁止 executescript（隐式提交会破坏重置事务原子性）；异常整体
+        回滚并向上报告，禁止删库文件切换版本。"""
+        self._probe_json_each_support()
         with self._connect() as conn:
-            conn.executescript(SCHEMA_SQL)
             conn.execute("BEGIN IMMEDIATE")
             try:
-                # v1 -> v2 幂等迁移：旧库缺列时 ALTER（新库由 SCHEMA_SQL
-                # 建全）；列检查与 ALTER 必须在事务内，并发首启串行化
-                existing_columns = {
-                    row["name"]
-                    for row in conn.execute(
-                        "PRAGMA table_info(evaluation_deliveries)"
-                    ).fetchall()
-                }
-                for column, ddl in _V2_MIGRATION_COLUMNS:
-                    if column not in existing_columns:
-                        conn.execute(ddl)
-                # v2 -> v3 幂等迁移：T10 Gauge 窗口快照覆盖索引
-                #（CREATE INDEX IF NOT EXISTS 幂等；新库由 SCHEMA_SQL 建全）
-                for _name, ddl in _V3_MIGRATION_INDEXES:
-                    conn.execute(ddl)
-                # v3 -> v4 幂等迁移（T8）：results 表重建（provenance
-                # CHECK 扩展 + explanation 列）；新库由 SCHEMA_SQL 建全，
-                # 经 sqlite_master SQL 探测跳过
-                self._migrate_results_table_v4(conn)
-                # v4 -> v5 幂等迁移（T18）：deletion_tasks 增 result_id
-                # 关联列 + 级联查询覆盖索引（列检查与 DDL 必须在事务内，
-                # 并发首启串行化）
-                v5_columns = {
-                    row["name"]
-                    for row in conn.execute(
-                        "PRAGMA table_info(evaluation_deletion_tasks)"
-                    ).fetchall()
-                }
-                for column, ddl in _V5_MIGRATION_COLUMNS:
-                    if column not in v5_columns:
-                        conn.execute(ddl)
-                for _name, ddl in _V5_MIGRATION_INDEXES:
-                    conn.execute(ddl)
-                # v6 -> v7 幂等迁移：results 增 evaluation_trace_id/
-                # evaluation_span_id、samples 增 cohort（列检查与 DDL
-                # 必须在事务内，并发首启串行化；v3 旧库经 v4 重建后亦落
-                # 在本检查内）
-                v7_tables: dict[str, set[str]] = {}
-                for table, column, ddl in _V7_MIGRATION_COLUMNS:
-                    if table not in v7_tables:
-                        v7_tables[table] = {
-                            row["name"]
-                            for row in conn.execute(
-                                f"PRAGMA table_info({table})"
-                            ).fetchall()
-                        }
-                    if column not in v7_tables[table]:
-                        conn.execute(ddl)
-                # v7 -> v8 幂等迁移：feedback 线程唯一索引升级（完整线程
-                # 七元组 + revision）。DROP 旧索引与建立新索引必须在事务
-                # 内，并发首启串行化；旧库遗留冲突行降级为非唯一索引
-                # （详见 _migrate_feedback_thread_index）。
-                self._migrate_feedback_thread_index(conn)
-                applied = conn.execute(
-                    "SELECT version FROM evaluation_schema_migrations "
-                    "WHERE version = ?",
-                    (SCHEMA_VERSION,),
-                ).fetchone()
-                if applied is None:
-                    try:
-                        conn.execute(
-                            "INSERT INTO evaluation_schema_migrations "
-                            "(version, name, applied_at) VALUES (?, ?, ?)",
-                            (SCHEMA_VERSION, _SCHEMA_VERSION_NAME, _iso()),
-                        )
-                    except sqlite3.IntegrityError:
-                        # Lost a concurrent-startup race: the other starter
-                        # recorded the same version row. Idempotent success.
-                        pass
+                state, old_version = self._classify_schema_state(conn)
+                if state == "future":
+                    raise EvaluationStoreError(
+                        "评估账本 schema 版本超前：user_version="
+                        f"{old_version} 高于当前支持的 v{SCHEMA_VERSION}，"
+                        "拒绝打开（请使用更新版本的应用）"
+                    )
+                if state == "current":
+                    self._apply_schema_statements(conn)
+                    self._record_version_row(conn)
+                else:
+                    self._reset_ledger_schema(conn)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
+        if state == "legacy":
+            # 提交成功后才记录一次重置（单条，不含任何行内容）
+            logger.info(
+                "评估账本 schema 重置完成：旧账本（user_version=%s）历史数据 "
+                "已清空并重建为 %s；evaluation_config 与同库非账本数据保留",
+                old_version,
+                _SCHEMA_VERSION_NAME,
+            )
+        elif state == "empty":
+            logger.debug(
+                "评估账本初始化为 schema %s（空库，无历史数据）",
+                _SCHEMA_VERSION_NAME,
+            )
 
-    @staticmethod
-    def _migrate_results_table_v4(conn: sqlite3.Connection) -> None:
-        """v3 -> v4（T8，幂等）：evaluation_results 重建。
+    def _probe_json_each_support(self) -> None:
+        """json_each 可用性前置探测（先于任何可能写入的初始化）。
 
-        provenance CHECK 扩展与新增列无法 ALTER（SQLite 不支持修改
-        CHECK），按"新表 -> 拷贝 -> 换名 -> 重立索引/触发器"重建，全程
-        在调用方的 BEGIN IMMEDIATE 事务内。新库（SCHEMA_SQL 已建全）经
-        sqlite_master SQL 探测跳过；探测条件为建表 SQL 未含新 provenance
-        值 'calibration'。
-
-        运维约束（部署顺序，显式文档化）：表重建持整个评估账本的写事务
-        （DELETE journal，无 WAL 读写并发），重建期间阻塞其他连接的全部
-        读写——迁移必须先于 worker 启动执行，或在旧进程全部排空后执行；
-        若并发 worker commit 撞上 busy_timeout（5000ms）失败，恢复语义
-        = job 重试 + lease 过期重领（账本无半提交状态，重建原子）。"""
-        row = conn.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' "
-            "AND name = 'evaluation_results'"
-        ).fetchone()
-        if row is None or "'calibration'" in (row["sql"] or ""):
-            return
-        create_v4 = _EVALUATION_RESULTS_TABLE_SQL.replace(
-            "CREATE TABLE IF NOT EXISTS evaluation_results",
-            "CREATE TABLE evaluation_results_v4",
-        )
-        columns = (
-            "result_id, job_id, feedback_id, provenance, metric_name, "
-            "metric_version, status, skip_reason, typed_value_json, passed, "
-            "explanation_ref, evidence_hash, evaluated_at, "
-            "supersedes_result_id, created_at"
-        )
-        conn.execute(create_v4)
-        conn.execute(
-            f"INSERT INTO evaluation_results_v4 ({columns}) "
-            f"SELECT {columns} FROM evaluation_results"
-        )
-        conn.execute("DROP TABLE evaluation_results")
-        conn.execute(
-            "ALTER TABLE evaluation_results_v4 RENAME TO evaluation_results"
-        )
-        # DROP TABLE 连带删除索引与触发器：逐条重立（分条执行，不用
-        # executescript——其隐式提交会破坏迁移事务原子性）
-        for ddl in _EVALUATION_RESULTS_INDEX_DDL:
-            conn.execute(ddl)
-
-    @staticmethod
-    def _migrate_feedback_thread_index(conn: sqlite3.Connection) -> None:
-        """v7 -> v8（幂等）：feedback 线程唯一索引升级。
-
-        任一目标索引（唯一或降级非唯一）已存在时跳过（迁移已完成，且
-        DROP 旧索引属于一次性升级步骤）。否则：DROP 旧六元组索引 -> 尝试
-        建立完整线程八列唯一索引；旧库遗留同线程同 revision 冲突行时
-        IntegrityError 降级为同列集非唯一索引，并输出一条只含冲突计数的
-        结构化 warning（不含 feedback 行内容）。全程在调用方的
-        BEGIN IMMEDIATE 事务内。"""
-        index_names = {
-            row["name"]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'index' "
-                "AND tbl_name = 'evaluation_feedback'"
-            ).fetchall()
-        }
-        if (
-            _FEEDBACK_THREAD_UNIQUE_INDEX in index_names
-            or _FEEDBACK_THREAD_NONUNIQUE_INDEX in index_names
-        ):
-            return
-        conn.execute(f"DROP INDEX IF EXISTS {_FEEDBACK_LEGACY_INDEX}")
+        用独立裸连接探测（不经过 _connect 的 journal mode 变更），失败
+        说明实际链接的 SQLite 未启用 JSON1：保留数据并报告启动错误，
+        禁止在未完成重置的账本上启用评估。"""
+        conn = _open_json_each_probe_connection(self.path)
         try:
-            conn.execute(
-                _FEEDBACK_THREAD_INDEX_DDL.format(
-                    unique="UNIQUE", name=_FEEDBACK_THREAD_UNIQUE_INDEX
+            conn.execute(_JSON_EACH_PROBE_SQL, ('["probe"]',)).fetchone()
+        except sqlite3.Error as exc:
+            if "json_each" in str(exc):
+                raise EvaluationStoreError(
+                    "评估账本 SQLite 不支持 json_each（JSON1 未启用），"
+                    "无法初始化 v9 target_kind 数组列：账本保持原样未写入"
+                ) from exc
+            # 非功能缺失类失败（瞬时锁、库文件损坏等）不能归因为
+            # JSON1 未启用，携带底层错误文本以便运维定位。
+            raise EvaluationStoreError(
+                f"评估账本 json_each 可用性探测失败，拒绝初始化: {exc}"
+            ) from exc
+        finally:
+            conn.close()
+
+    def _classify_schema_state(
+        self, conn: sqlite3.Connection
+    ) -> tuple[str, int]:
+        """在写锁内判定库状态，返回 (state, user_version)。
+
+        state ∈ empty / legacy / current / future：空库与"仅配置库"（有
+        evaluation_config 但无账本表）都归 empty；user_version < 9 且存在
+        任一账本表（含未打标的 user_version=0 旧库）归 legacy。"""
+        row = conn.execute("PRAGMA user_version").fetchone()
+        user_version = int(row[0])
+        if user_version > SCHEMA_VERSION:
+            return "future", user_version
+        if user_version == SCHEMA_VERSION:
+            return "current", user_version
+        has_ledger_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ("
+            + ",".join("?" * len(_RESET_LEDGER_TABLES))
+            + ") LIMIT 1",
+            _RESET_LEDGER_TABLES,
+        ).fetchone()
+        if has_ledger_table is not None:
+            return "legacy", user_version
+        return "empty", user_version
+
+    @staticmethod
+    def _apply_schema_statements(conn: sqlite3.Connection) -> None:
+        """逐条执行全量 schema 语句（全部 IF NOT EXISTS，幂等）。"""
+        for statement in _SCHEMA_STATEMENTS:
+            conn.execute(statement)
+
+    @staticmethod
+    def _record_version_row(conn: sqlite3.Connection) -> None:
+        applied = conn.execute(
+            "SELECT version FROM evaluation_schema_migrations "
+            "WHERE version = ?",
+            (SCHEMA_VERSION,),
+        ).fetchone()
+        if applied is None:
+            try:
+                conn.execute(
+                    "INSERT INTO evaluation_schema_migrations "
+                    "(version, name, applied_at) VALUES (?, ?, ?)",
+                    (SCHEMA_VERSION, _SCHEMA_VERSION_NAME, _iso()),
                 )
-            )
-            return
-        except sqlite3.IntegrityError:
-            # 旧库遗留冲突行：唯一索引无法建立，降级为非唯一索引。
-            conflict_rows = SQLiteEvaluationStore._feedback_thread_duplicate_rows(
-                conn
-            )
+            except sqlite3.IntegrityError:
+                # Lost a concurrent-startup race: the other starter
+                # recorded the same version row. Idempotent success.
+                pass
+
+    @staticmethod
+    def _reset_ledger_schema(conn: sqlite3.Connection) -> None:
+        """按明确表清单在当前写事务内原子重置账本。
+
+        DROP 全部重置表（连带索引/触发器）-> 按枚举清除相关旧迁移标记
+        （不整体清空共享迁移表）-> 逐条重建全部表/索引/触发器 -> 登记
+        schema 9 版本行。任一步失败由调用方整体回滚，旧账本原样保留；
+        禁止删库文件、证据目录和外部记录。"""
+        for table in _RESET_LEDGER_TABLES:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
+        # 空库/仅配置库还没有共享迁移表：先探测再清标记
+        has_migration_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'evaluation_schema_migrations'"
+        ).fetchone()
+        if has_migration_table is not None:
             conn.execute(
-                _FEEDBACK_THREAD_INDEX_DDL.format(
-                    unique="", name=_FEEDBACK_THREAD_NONUNIQUE_INDEX
-                )
+                "DELETE FROM evaluation_schema_migrations WHERE version IN ("
+                + ",".join("?" * len(_RESET_MIGRATION_VERSIONS))
+                + ")",
+                _RESET_MIGRATION_VERSIONS,
             )
-            logger.warning(
-                "feedback 线程唯一索引迁移降级：%s 因历史同线程同 revision "
-                "冲突（duplicate_rows=%d）无法建立，改建同列集非唯一索引 "
-                "%s；current 视图按 created_at/feedback_id 决定性择一",
-                _FEEDBACK_THREAD_UNIQUE_INDEX,
-                conflict_rows,
-                _FEEDBACK_THREAD_NONUNIQUE_INDEX,
-            )
+        SQLiteEvaluationStore._apply_schema_statements(conn)
+        SQLiteEvaluationStore._record_version_row(conn)
 
     @staticmethod
     def _feedback_thread_duplicate_rows(conn: sqlite3.Connection) -> int:
@@ -1493,6 +1553,9 @@ class SQLiteEvaluationStore:
         if not definition_id or not version:
             raise ValueError("definition 需要 definition_id 与 version")
         definition_hash = _hash_mapping(definition)
+        _, target_kind_column, definition_json = _definition_row_payload(
+            definition
+        )
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -1516,10 +1579,10 @@ class SQLiteEvaluationStore:
                 (
                     definition_id,
                     version,
-                    _json_dumps(dict(definition)),
+                    definition_json,
                     definition_hash,
                     definition.get("metric_name") or "",
-                    definition.get("target_kind") or "",
+                    target_kind_column,
                     definition.get("method") or "",
                     _iso(),
                 ),
@@ -1537,31 +1600,123 @@ class SQLiteEvaluationStore:
     async def list_definitions(
         self, target_kind: str | None = None
     ) -> list[Mapping[str, Any]]:
-        """按目标种类列出已注册定义（T22 线上样本作业展开的解析源）。
+        """按目标种类成员列出已注册定义（v9 数组列，成员精确匹配）。
 
-        返回 definition_id/version/metric_name/target_kind/method 最小
-        投影（调用方按 DefinitionKey 引用定义本体，无需 definition_json
-        全文）；``target_kind`` 为 None 时返回全部定义。"""
+        返回 definition_id/version/metric_name/target_kind（数组）/
+        method 最小投影（调用方按 DefinitionKey 引用定义本体，无需
+        definition_json 全文）；``target_kind`` 为 None 时返回全部定义。
+        损坏行（非法 JSON / 合法标量 / 非法数组 / 列与正文不一致）统一
+        转 EvaluationStoreError，筛选排除该行时同样报错，避免把损坏行
+        伪装成无匹配结果。"""
         return await asyncio.to_thread(self._list_definitions_sync, target_kind)
+
+    # target_kind 成员筛选（v9）：关联当前定义行 d 的 JSON 数组列做
+    # 精确成员匹配；json_each 可用性由初始化探测保证
+    _TARGET_KIND_MEMBER_FILTER_SQL = (
+        "EXISTS (SELECT 1 FROM json_each(d.target_kind) WHERE value = ?)"
+    )
+
+    @staticmethod
+    def _decode_target_kind_column(column_text: Any, ref: str) -> list[str]:
+        """target_kind 列文本 -> 字符串数组；损坏（非法 JSON、合法标量、
+        非法数组）转 EvaluationStoreError。日志只含定义身份，不含正文。"""
+        try:
+            value = json.loads(column_text)
+        except (TypeError, ValueError) as exc:
+            raise EvaluationStoreError(
+                f"definition target_kind 列损坏（非法 JSON）: {ref}"
+            ) from exc
+        if (
+            not isinstance(value, list)
+            or not value
+            or not all(isinstance(member, str) for member in value)
+        ):
+            raise EvaluationStoreError(
+                f"definition target_kind 列损坏（须为非空字符串数组）: {ref}"
+            )
+        return value
+
+    @staticmethod
+    def _validated_definition_body(
+        definition_json_text: Any, ref: str
+    ) -> dict[str, Any]:
+        """definition_json 正文校验：必须是 JSON 对象且 target_kind 为
+        非空字符串数组；损坏转 EvaluationStoreError（不含正文内容）。"""
+        try:
+            body = json.loads(definition_json_text)
+        except (TypeError, ValueError) as exc:
+            raise EvaluationStoreError(
+                f"definition 正文损坏（非法 JSON）: {ref}"
+            ) from exc
+        if not isinstance(body, dict):
+            raise EvaluationStoreError(
+                f"definition 正文损坏（非 JSON 对象）: {ref}"
+            )
+        kinds = body.get("target_kind")
+        if (
+            not isinstance(kinds, list)
+            or not kinds
+            or not all(isinstance(member, str) for member in kinds)
+        ):
+            raise EvaluationStoreError(
+                f"definition 正文 target_kind 损坏（须为非空字符串数组）: {ref}"
+            )
+        return body
+
+    def _validate_all_definition_rows(
+        self, conn: sqlite3.Connection
+    ) -> None:
+        """同一读快照内全量校验定义行的列/正文一致性（列表入口共用）。
+
+        全表扫描校验保证损坏行即使被筛选条件排除也会报存储错误；异常
+        消息只含 definition_id@version，不含定义内容。"""
+        rows = conn.execute(
+            "SELECT definition_id, version, definition_json, target_kind "
+            "FROM evaluation_definitions"
+        ).fetchall()
+        for row in rows:
+            ref = f"{row['definition_id']}@{row['version']}"
+            body = self._validated_definition_body(row["definition_json"], ref)
+            column = self._decode_target_kind_column(row["target_kind"], ref)
+            if column != body["target_kind"]:
+                raise EvaluationStoreError(
+                    f"definition target_kind 列与正文不一致: {ref}"
+                )
 
     def _list_definitions_sync(
         self, target_kind: str | None
     ) -> list[Mapping[str, Any]]:
         with self._connect() as conn:
-            if target_kind is None:
-                rows = conn.execute(
-                    "SELECT definition_id, version, metric_name, "
-                    "target_kind, method FROM evaluation_definitions "
-                    "ORDER BY definition_id, version"
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT definition_id, version, metric_name, "
-                    "target_kind, method FROM evaluation_definitions "
-                    "WHERE target_kind = ? ORDER BY definition_id, version",
-                    (target_kind,),
-                ).fetchall()
-        return [dict(row) for row in rows]
+            # 单一读快照：先全量校验损坏，再按成员筛选取行
+            conn.execute("BEGIN")
+            try:
+                self._validate_all_definition_rows(conn)
+                if target_kind is None:
+                    rows = conn.execute(
+                        "SELECT definition_id, version, metric_name, "
+                        "target_kind, method FROM evaluation_definitions d "
+                        "ORDER BY d.definition_id, d.version"
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT definition_id, version, metric_name, "
+                        "target_kind, method FROM evaluation_definitions d "
+                        "WHERE "
+                        + self._TARGET_KIND_MEMBER_FILTER_SQL
+                        + " ORDER BY d.definition_id, d.version",
+                        (target_kind,),
+                    ).fetchall()
+            finally:
+                conn.rollback()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["target_kind"] = self._decode_target_kind_column(
+                item["target_kind"],
+                f"{item['definition_id']}@{item['version']}",
+            )
+            out.append(item)
+        return out
 
     def _get_definition_sync(
         self, definition_id: str, version: str
@@ -1576,10 +1731,16 @@ class SQLiteEvaluationStore:
             raise EvaluationNotFoundError(
                 f"definition not found: {definition_id}@{version}"
             )
+        ref = f"{definition_id}@{version}"
+        body = self._validated_definition_body(row["definition_json"], ref)
+        target_kinds = self._decode_target_kind_column(row["target_kind"], ref)
+        if target_kinds != body["target_kind"]:
+            raise EvaluationStoreError(
+                f"definition target_kind 列与正文不一致: {ref}"
+            )
         definition = _row_to_dict(row)
-        definition["definition"] = _json_loads(
-            definition.pop("definition_json"), {}
-        )
+        definition["definition"] = body
+        definition["target_kind"] = target_kinds
         return definition
 
     # ------------------------------------------------------------------
@@ -1731,6 +1892,9 @@ class SQLiteEvaluationStore:
         if not definition_id or not version:
             raise ValueError("definition 需要 definition_id 与 version")
         definition_hash = _hash_mapping(definition)
+        _, target_kind_column, definition_json = _definition_row_payload(
+            definition
+        )
         updated_by = str(usage.get("updated_by") or "")
         now = _iso()
         with self._connect() as conn:
@@ -1758,10 +1922,10 @@ class SQLiteEvaluationStore:
                     (
                         definition_id,
                         version,
-                        _json_dumps(dict(definition)),
+                        definition_json,
                         definition_hash,
                         definition.get("metric_name") or "",
-                        definition.get("target_kind") or "",
+                        target_kind_column,
                         definition.get("method") or "",
                         now,
                     ),
@@ -1880,15 +2044,176 @@ class SQLiteEvaluationStore:
                 raise
         return inserted + enabled
 
+    async def rename_hash_preset_versions_once(self) -> int:
+        """一次性预设版本名迁移（hash 后缀 -> 顺序整数 v{n}；段 1004 幂等）。
+
+        单事务（BEGIN IMMEDIATE）内完成检查标记、重命名与记录标记：
+        - 账本已有迁移标记时直接跳过（重启不重复迁移）；
+        - 版本名匹配 ``v{整数}-{16位hex}`` 的定义行就地重命名为
+          ``v{整数}``（同 id 既有最大整数后缀 + 1，无整数前驱时从 v2
+          起；同 id 多个 hash 行按遍历顺序依次分配，已分配新名计入
+          既有集合防碰撞）；
+        - 级联更新引用旧版本名的 evaluation_definition_usage /
+          evaluation_jobs / evaluation_feedback.definition_version 与
+          经 job 定位的 evaluation_results.metric_version；
+        - definition_json 正文的 version 字段与 definition_hash 按新
+          映射重算（hash 覆盖 version 字段）；experiments / deliveries
+          不含定义版本引用，不改动（历史身份不可伪造）；
+        - 定义与结果表的不可变触发器（trg_*_no_update）在事务内临时
+          摘除并按原 DDL 恢复；calibrations 按旧 definition_hash 键
+          保留，校准摘要按既有语义降级。
+        任一步失败整体回滚，账本无标记，下次启动重试。调用方必须在
+        register_preset_definitions 之前调用：顺序版本分配只认整数
+        后缀，hash 行残留会使新注册版本与重命名目标碰撞。返回本次
+        重命名定义行数（标记已存在时为 0）。"""
+        return await asyncio.to_thread(self._rename_hash_preset_versions_once_sync)
+
+    def _rename_hash_preset_versions_once_sync(self) -> int:
+        now = _iso()
+        renamed = 0
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                applied = conn.execute(
+                    "SELECT 1 FROM evaluation_schema_migrations "
+                    "WHERE version = ?",
+                    (_PRESET_VERSION_RENAME_VERSION,),
+                ).fetchone()
+                if applied is not None:
+                    conn.commit()
+                    return 0
+                # 定义与结果表带不可变触发器（trg_*_no_update 禁止
+                # UPDATE）：本迁移是受控的一次性版本名重命名，事务内
+                # 临时摘除两个触发器、更新后按原 DDL 原样恢复——DDL
+                # 变更与数据同事务提交，失败回滚一并还原
+                immutable_trigger_ddl: dict[str, str] = {
+                    row[0]: row[1]
+                    for row in conn.execute(
+                        "SELECT name, sql FROM sqlite_master "
+                        "WHERE type = 'trigger' AND name IN "
+                        "('trg_evaluation_definitions_no_update', "
+                        "'trg_evaluation_results_no_update')"
+                    ).fetchall()
+                    if row[1]
+                }
+                for trigger_name in immutable_trigger_ddl:
+                    conn.execute(f"DROP TRIGGER {trigger_name}")
+                rows = conn.execute(
+                    "SELECT definition_id, version, definition_json "
+                    "FROM evaluation_definitions"
+                ).fetchall()
+                versions_by_id: dict[str, list[str]] = {}
+                for row in rows:
+                    versions_by_id.setdefault(
+                        row["definition_id"], []
+                    ).append(row["version"])
+                renames: list[tuple[str, str, str, dict[str, Any]]] = []
+                for row in rows:
+                    old_version = row["version"]
+                    # hash 后缀版本名（v{n}-{16位hex}）；整数版本名与其他
+                    # 自定义版本名一律不动
+                    if re.fullmatch(r"v\d+-[0-9a-f]{16}", old_version) is None:
+                        continue
+                    definition_id = row["definition_id"]
+                    body = dict(json.loads(row["definition_json"]))
+                    body.pop("version", None)
+                    # 新版本名 = 同 id 既有最大整数后缀 + 1（不含本行旧
+                    # 名；本次已分配的新名计入集合，防同 id 多 hash 行
+                    # 依次重命名时碰撞）
+                    max_suffix = 1
+                    for existing in versions_by_id[definition_id]:
+                        if existing == old_version:
+                            continue
+                        matched = re.fullmatch(r"v(\d+)", existing)
+                        if matched is not None:
+                            max_suffix = max(
+                                max_suffix, int(matched.group(1))
+                            )
+                    new_version = f"v{max_suffix + 1}"
+                    versions_by_id[definition_id].append(new_version)
+                    body["version"] = new_version
+                    renames.append(
+                        (definition_id, old_version, new_version, body)
+                    )
+                for (
+                    definition_id,
+                    old_version,
+                    new_version,
+                    body,
+                ) in renames:
+                    (
+                        _members,
+                        kind_text,
+                        body_json,
+                    ) = _definition_row_payload(body)
+                    new_hash = _hash_mapping(body)
+                    # 级联顺序：先改引用方（按旧版本名定位），最后改定义
+                    # 行；全程同一事务，中间态对外不可见
+                    conn.execute(
+                        "UPDATE evaluation_results SET metric_version = ? "
+                        "WHERE metric_version = ? AND job_id IN ("
+                        "SELECT job_id FROM evaluation_jobs "
+                        "WHERE definition_id = ? AND definition_version = ?)",
+                        (new_version, old_version, definition_id, old_version),
+                    )
+                    for table in ("evaluation_jobs", "evaluation_feedback"):
+                        conn.execute(
+                            f"UPDATE {table} SET definition_version = ? "
+                            "WHERE definition_id = ? AND definition_version "
+                            "= ?",
+                            (new_version, definition_id, old_version),
+                        )
+                    conn.execute(
+                        "UPDATE evaluation_definition_usage SET "
+                        "definition_version = ? WHERE definition_id = ? "
+                        "AND definition_version = ?",
+                        (new_version, definition_id, old_version),
+                    )
+                    conn.execute(
+                        "UPDATE evaluation_definitions SET version = ?, "
+                        "target_kind = ?, definition_json = ?, "
+                        "definition_hash = ? "
+                        "WHERE definition_id = ? AND version = ?",
+                        (
+                            new_version,
+                            kind_text,
+                            body_json,
+                            new_hash,
+                            definition_id,
+                            old_version,
+                        ),
+                    )
+                    renamed += 1
+                for trigger_name, trigger_sql in immutable_trigger_ddl.items():
+                    conn.execute(trigger_sql)
+                conn.execute(
+                    "INSERT INTO evaluation_schema_migrations "
+                    "(version, name, applied_at) VALUES (?, ?, ?)",
+                    # 复用同一 now：账本 applied_at 与本次重命名时间一致
+                    # （同一事务同一时间戳）
+                    (
+                        _PRESET_VERSION_RENAME_VERSION,
+                        _PRESET_VERSION_RENAME_NAME,
+                        now,
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return renamed
+
     async def list_definitions_with_usage(
         self, *, target_kind: str | None = None
     ) -> list[Mapping[str, Any]]:
-        """列出定义（最小投影）并附加 usage 状态。
+        """列出定义（最小投影）并附加 usage 状态（v9 数组列成员筛选）。
 
         契约：每行为定义投影 + 嵌套 ``usage`` 键——定义无 usage 行时
         ``usage`` 为 None；有行时为
         ``{online_enabled, revision, updated_at, updated_by}``
-        （online_enabled 为 bool）。"""
+        （online_enabled 为 bool）。``target_kind`` 投影为解码后的数组，
+        筛选按成员精确匹配；损坏行统一转 EvaluationStoreError（筛选
+        排除该行时同样报错）。"""
         return await asyncio.to_thread(
             self._list_definitions_with_usage_sync, target_kind
         )
@@ -1906,19 +2231,31 @@ class SQLiteEvaluationStore:
             "AND u.definition_version = d.version"
         )
         with self._connect() as conn:
-            if target_kind is None:
-                rows = conn.execute(
-                    sql + " ORDER BY d.definition_id, d.version"
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    sql + " WHERE d.target_kind = ? "
-                    "ORDER BY d.definition_id, d.version",
-                    (target_kind,),
-                ).fetchall()
+            # 单一读快照：先全量校验损坏，再按成员筛选取行
+            conn.execute("BEGIN")
+            try:
+                self._validate_all_definition_rows(conn)
+                if target_kind is None:
+                    rows = conn.execute(
+                        sql + " ORDER BY d.definition_id, d.version"
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        sql
+                        + " WHERE "
+                        + self._TARGET_KIND_MEMBER_FILTER_SQL
+                        + " ORDER BY d.definition_id, d.version",
+                        (target_kind,),
+                    ).fetchall()
+            finally:
+                conn.rollback()
         out: list[dict[str, Any]] = []
         for row in rows:
             item = _row_to_dict(row)
+            item["target_kind"] = self._decode_target_kind_column(
+                item["target_kind"],
+                f"{item['definition_id']}@{item['version']}",
+            )
             online_enabled = item.pop("online_enabled")
             revision = item.pop("revision")
             usage = None

@@ -47,9 +47,11 @@ async def configured(tmp_path):
 
 
 def payload():
+    # multi_target：使用双目标正本 v1（["agent_run", "experiment_item"]），
+    # experiment-v* 镜像版本已随 v9 重置删除
     return {"name": "demo run", "dataset_id": "demo", "dataset_version": "1", "dataset_hash": "a" * 64,
             "request_key": "submission-one", "replicates": 1,
-            "evaluator_set": [{"definition_id": "agent.answer_correctness", "definition_version": "experiment-v1"}]}
+            "evaluator_set": [{"definition_id": "agent.answer_correctness", "definition_version": "v1"}]}
 
 
 async def test_submit_is_idempotent_and_projects_private_state(configured):
@@ -165,13 +167,13 @@ async def test_unsupported_metric_is_rejected_before_target(configured):
     from app.application.evaluation_service import definition_from_mapping
     from app.domain.evaluation.models import EvaluationValidationError
     service, runner, _, _ = configured
-    row = await service.ledger.get_definition("agent.answer_correctness", "experiment-v1")
+    row = await service.ledger.get_definition("agent.answer_correctness", "v1")
     definition = replace(definition_from_mapping(row["definition"]), definition_id="unknown", metric_name="unknown",
                          method="deterministic", judge_model=None, judge_params={}, output_type="boolean", range_or_categories=None)
     await EvaluationService(service.ledger, enabled=True).register_definition(definition)
     assert not any(d["definition_id"] == "unknown" for d in (await service.capabilities())["definitions"])
     with pytest.raises(EvaluationValidationError):
-        await service.submit({**payload(), "evaluator_set": [{"definition_id": "unknown", "definition_version": "experiment-v1"}]})
+        await service.submit({**payload(), "evaluator_set": [{"definition_id": "unknown", "definition_version": "v1"}]})
     assert runner.calls == 0
 
 
@@ -233,3 +235,65 @@ async def test_cancellation_during_claim_settles_committed_claim(configured):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert (await store.get(one["execution_id"]))["phase"] == "interrupted"
+
+
+# ---------------------------------------------------------------------------
+# multi_target：双目标正本准入（spec 5 / plan T5）
+# ---------------------------------------------------------------------------
+
+
+async def test_multi_target_dual_target_canonical_accepted_with_online_disabled(configured):
+    """双目标正本可选：同一定义关闭线上 usage 后实验仍接受，并冻结真实
+    正本 ID/版本/哈希（线上启停不回收实验准入，spec 5）。"""
+    from app.application.evaluation_admin import EvaluationAdminService
+
+    service, runner, store, _ = configured
+
+    async def _judge_ready():
+        return True
+
+    admin = EvaluationAdminService(service.ledger, judge_ready=_judge_ready)
+    current = await service.ledger.get_definition_usage("agent.answer_correctness", "v1")
+    usage = await admin.set_definition_usage(
+        "agent.answer_correctness", "v1", online_enabled=True,
+        expected_revision=current["revision"] if current else 0)
+    await admin.set_definition_usage(
+        "agent.answer_correctness", "v1", online_enabled=False,
+        expected_revision=usage["revision"])
+    result = await service.submit(payload())
+    row = await store.get(result["execution_id"])
+    canonical = await service.ledger.get_definition("agent.answer_correctness", "v1")
+    assert "experiment_item" in canonical["target_kind"]
+    # 冻结真实正本身份：真实 definition_id@version 与真实内容哈希
+    assert row["payload"]["definition_hashes"] == {
+        "agent.answer_correctness@v1": canonical["definition_hash"]}
+    assert row["payload"]["request"]["evaluator_set"] == [
+        {"definition_id": "agent.answer_correctness", "definition_version": "v1"}]
+
+
+async def test_multi_target_definition_without_experiment_item_rejected(configured):
+    """无 experiment_item 成员的定义不得进入实验评分（线上单目标定义
+    仅声明 agent_run，spec 5：评分定义须适用于实际评分目标 experiment_item）。"""
+    from dataclasses import replace
+
+    from app.application.evaluation_service import (
+        EvaluationService,
+        definition_from_mapping,
+    )
+    from app.domain.evaluation.models import EvaluationValidationError
+
+    service, runner, _, _ = configured
+    row = await service.ledger.get_definition("agent.answer_correctness", "v1")
+    definition = replace(
+        definition_from_mapping(row["definition"]),
+        definition_id="agent.only_online",
+        metric_name="agent.only_online",
+        target_kind=("agent_run",),
+    )
+    await EvaluationService(service.ledger, enabled=True).register_definition(definition)
+    stored = await service.ledger.get_definition("agent.only_online", "v1")
+    assert "experiment_item" not in stored["target_kind"]
+    with pytest.raises(EvaluationValidationError):
+        await service.submit({**payload(), "evaluator_set": [
+            {"definition_id": "agent.only_online", "definition_version": "v1"}]})
+    assert runner.calls == 0

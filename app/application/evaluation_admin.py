@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Mapping
 
@@ -53,24 +54,29 @@ from app.domain.evaluation.models import (
 )
 
 # 服务端能力目录：从 EvaluationService 正式指标预设派生（单一权威源，禁止
-# 手工拷贝两份）。preset 的 definition_id 即正式 metric 目录名；deterministic
-# 目标适配以 app/domain/evaluation/metrics_deterministic.py 实际函数为准
-# （kb.* 为检索目标、agent.* 为 agent_run 目标）
-_DETERMINISTIC_CAPABILITIES: tuple[dict[str, str], ...] = tuple(
+# 手工拷贝两份）。preset 的 definition_id 即正式 metric 目录名；目标经
+# _preset_target_kinds 取多值正本（agent_run 类双目标、experiment_item
+# 类仅实验（correctness/completeness 依赖参考答案）、kb.* retrieval，
+# T4 目录
+# 投影为数组）；deterministic 目标适配以 app/domain/evaluation/
+# metrics_deterministic.py 实际函数为准
+_DETERMINISTIC_CAPABILITIES: tuple[dict[str, Any], ...] = tuple(
     {
         "metric_name": item["definition_id"],
-        "target_kind": item["target_kind"],
+        "target_kind": list(EvaluationService._preset_target_kinds(item)),
         "output_type": item["output_type"],
+        "description": item["description"],
     }
     for item in EvaluationService._PRESET_DETERMINISTIC
 )
 
 # 服务端能力目录：llm_judge 正式指标（派生自 EvaluationService._PRESET_JUDGE；
-# judge 适配器按 metric_name 决定 rubric/schema/证据槽）
-_LLM_JUDGE_CAPABILITIES: tuple[dict[str, str], ...] = tuple(
+# judge 适配器按 metric_name 决定 rubric/schema/证据槽；目标同多值正本）
+_LLM_JUDGE_CAPABILITIES: tuple[dict[str, Any], ...] = tuple(
     {
         "metric_name": item["definition_id"],
-        "target_kind": item["target_kind"],
+        "target_kind": list(EvaluationService._preset_target_kinds(item)),
+        "description": item["description"],
     }
     for item in EvaluationService._PRESET_JUDGE
 )
@@ -106,6 +112,49 @@ _PAYLOAD_KEYS: tuple[str, ...] = (
 
 # list_definitions 分页上限（与 results 分页封顶共用同一常量，单一权威源）
 _LIST_LIMIT_CAP = RESULTS_PAGE_LIMIT_CAP
+
+# 列表游标格式版本（T4）：载荷携带 v 字段，解码严格校验；无版本字段或
+# 版本不符的旧游标按协议错误拒绝，工作台清栈后从首页重新请求
+_LIST_CURSOR_VERSION = 1
+
+# 能力目录展示排序权重：①方法（LLM Judge > 确定性公式 > 人工评分）
+# ②指标语义维度（正确 > 完整 > 相关 > 忠实），未收录 metric 归"其它"
+_CAPABILITY_METHOD_ORDER: dict[str, int] = {
+    "llm_judge": 0,
+    "deterministic": 1,
+    "human": 2,
+}
+_CAPABILITY_METRIC_ORDER: dict[str, int] = {
+    # 正确：任务是否做成、回答是否正确
+    "agent.task_success": 0,
+    "agent.answer_correctness": 0,
+    # 完整：回答要点齐全、契约/断言全部满足、相关项是否找全
+    "agent.answer_completeness": 1,
+    "agent.tool_contract": 1,
+    "agent.scenario_assertions": 1,
+    "kb.recall_at_5": 1,
+    # 相关：内容与请求的相关程度、相关项排序质量
+    "agent.answer_relevance": 2,
+    "kb.ndcg_at_5": 2,
+    "kb.mrr_at_5": 2,
+    # 忠实：回答是否忠于证据
+    "agent.answer_faithfulness": 3,
+    # kb.context_relevance 固定置于 LLM Judge 组末尾（产品排序要求，
+    # 权重排在"其它"之后）
+    "kb.context_relevance": 5,
+}
+
+
+def _version_natural_key(version: str) -> tuple[tuple[int, int, str], ...]:
+    """版本号自然序排序键：数字段按数值比较（v10 > v2），文本段按字典
+    序；与前端数据集版本比较同规则。"""
+    key: list[tuple[int, int, str]] = []
+    for token in re.findall(r"\d+|\D+", version):
+        if token.isdigit():
+            key.append((1, int(token), ""))
+        else:
+            key.append((0, 0, token))
+    return tuple(key)
 
 
 class EvaluationAdminService:
@@ -149,6 +198,7 @@ class EvaluationAdminService:
                     "method": "deterministic",
                     "target_kind": item["target_kind"],
                     "output_type": item["output_type"],
+                    "description": item["description"],
                     "executable": True,
                     "judge_required": False,
                     "online_forbidden": False,
@@ -161,25 +211,38 @@ class EvaluationAdminService:
                     "method": "llm_judge",
                     "target_kind": item["target_kind"],
                     "output_type": "number",
+                    "description": item["description"],
                     "executable": judge_ready,
                     "judge_required": True,
                     "online_forbidden": False,
                 }
             )
-        for target_kind in _HUMAN_TARGET_KINDS:
-            for output_type in _HUMAN_OUTPUT_TYPES:
-                entries.append(
-                    {
-                        # human metric_name 由创建者提供，目录按形状声明
-                        "metric_name": "*",
-                        "method": "human",
-                        "target_kind": target_kind,
-                        "output_type": output_type,
-                        "executable": False,
-                        "judge_required": False,
-                        "online_forbidden": True,
-                    }
-                )
+        for output_type in _HUMAN_OUTPUT_TYPES:
+            entries.append(
+                {
+                    # human metric_name 由创建者提供，目录按形状声明；
+                    # T4：三种输出各一条记录，每条声明完整目标数组
+                    "metric_name": "*",
+                    "method": "human",
+                    "target_kind": list(_HUMAN_TARGET_KINDS),
+                    "output_type": output_type,
+                    "description": "自行定义指标，由人工打分",
+                    "executable": False,
+                    "judge_required": False,
+                    "online_forbidden": True,
+                }
+            )
+        # 目录列表展示排序（①方法 ②指标语义维度，未收录指标归入"其它"）：
+        # 方法 LLM Judge > 确定性公式 > 人工评分；
+        # 指标维度 正确 > 完整 > 相关 > 忠实 > 其它。维度按指标实际判定
+        # 语义划分：recall@5 是"找全了没"归完整，ndcg/mrr 衡量相关项的
+        # 排序质量归相关。同维度内按指标名 asc、目标数组 asc 保持确定性
+        entries.sort(key=lambda e: (
+            _CAPABILITY_METHOD_ORDER.get(str(e.get("method") or ""), 99),
+            _CAPABILITY_METRIC_ORDER.get(str(e.get("metric_name") or ""), 4),
+            str(e.get("metric_name") or ""),
+            tuple(e.get("target_kind") or ()),
+        ))
         return {"entries": entries, "judge_configured": judge_ready}
 
     # ------------------------------------------------------------------
@@ -213,7 +276,6 @@ class EvaluationAdminService:
             "definition_id",
             "version",
             "metric_name",
-            "target_kind",
             "method",
             "output_type",
         ):
@@ -225,11 +287,11 @@ class EvaluationAdminService:
             raise UnsupportedCapabilityError(
                 f"非法 method: {method!r}，仅允许 {EVALUATOR_METHODS}"
             )
-        if payload["target_kind"] not in TARGET_KINDS:
-            raise UnsupportedCapabilityError(
-                f"非法 target_kind: {payload['target_kind']!r}，"
-                f"仅允许 {TARGET_KINDS}"
-            )
+        # T4：target_kind 归一为元组（单字符串或数组），逐成员词表校验；
+        # 后续能力匹配对数组整单拒绝（部分匹配不算命中）
+        target_kinds = self._normalize_payload_target_kinds(
+            payload.get("target_kind")
+        )
         if payload["output_type"] not in OUTPUT_TYPES:
             raise EvaluationValidationError(
                 f"非法 output_type: {payload['output_type']!r}，"
@@ -241,7 +303,9 @@ class EvaluationAdminService:
             "llm_judge": self._build_llm_judge,
             "human": self._build_human,
         }
-        definition = builders[method](payload)
+        normalized_payload = dict(payload)
+        normalized_payload["target_kind"] = target_kinds
+        definition = builders[method](normalized_payload)
         row = await self._evaluation_service.register_definition(
             definition, updated_by=self._service
         )
@@ -257,27 +321,80 @@ class EvaluationAdminService:
             }
         return {"definition": dict(definition_mapping), "usage": usage}
 
+    @staticmethod
+    def _normalize_payload_target_kinds(value: Any) -> tuple[str, ...]:
+        """创建载荷 target_kind 归一（T4）：单字符串或非空字符串数组 ->
+        成员元组（顺序保留，Domain 构造期按字典序规范化身份）。
+
+        形状错误（空、非字符串、成员非字符串、重复成员）按协议错误拒绝；
+        词表越界成员保留 UnsupportedCapabilityError 方向（与既有单值
+        契约一致）。"""
+        if isinstance(value, str):
+            if not value.strip():
+                raise EvaluationValidationError(
+                    f"target_kind 必须是非空字符串或非空字符串数组: "
+                    f"{value!r}"
+                )
+            members = (value,)
+        elif isinstance(value, list):
+            if not value:
+                raise EvaluationValidationError(
+                    "target_kind 必须是非空字符串数组（收到空数组）"
+                )
+            for item in value:
+                if not isinstance(item, str) or not item.strip():
+                    raise EvaluationValidationError(
+                        f"target_kind 成员必须是非空字符串: {item!r}"
+                    )
+            if len(set(value)) != len(value):
+                raise EvaluationValidationError(
+                    f"target_kind 不得有重复成员: {value!r}"
+                )
+            members = tuple(value)
+        else:
+            raise EvaluationValidationError(
+                f"target_kind 必须是非空字符串或非空字符串数组: {value!r}"
+            )
+        for member in members:
+            if member not in TARGET_KINDS:
+                raise UnsupportedCapabilityError(
+                    f"非法 target_kind 成员: {member!r}，"
+                    f"仅允许 {TARGET_KINDS}"
+                )
+        return members
+
     def _build_deterministic(self, payload: Mapping[str, Any]):
         """deterministic：仅固定内置公式组合（能力目录白名单），无外部
         材料（material_hash 恒为空）；evidence_policy/required_fields/
-        judge 材料非空传入显式拒绝。"""
-        combo = (
-            payload["metric_name"],
-            payload["target_kind"],
-            payload["output_type"],
-        )
-        allowed = {
+        judge 材料非空传入显式拒绝。目标多值（T4）：目录条目的目标数组
+        须覆盖载荷全部成员，任一成员不支持即整单拒绝。"""
+        metric = payload["metric_name"]
+        output_type = payload["output_type"]
+        targets = tuple(payload["target_kind"])
+        entry = next(
             (
-                item["metric_name"],
-                item["target_kind"],
-                item["output_type"],
-            )
-            for item in _DETERMINISTIC_CAPABILITIES
-        }
-        if combo not in allowed:
+                item
+                for item in _DETERMINISTIC_CAPABILITIES
+                if item["metric_name"] == metric
+                and item["output_type"] == output_type
+            ),
+            None,
+        )
+        if entry is None:
             raise UnsupportedCapabilityError(
                 "能力目录不含的组合，deterministic 仅支持内置公式指标: "
-                f"{combo}"
+                f"metric={metric} output={output_type}"
+            )
+        unsupported = [
+            target for target in targets
+            if target not in entry["target_kind"]
+        ]
+        if unsupported:
+            raise UnsupportedCapabilityError(
+                "能力目录不含的组合，deterministic 仅支持内置公式指标"
+                "（任一目标成员不支持即整单拒绝）: "
+                f"metric={metric} output={output_type} "
+                f"不支持目标 {unsupported}"
             )
         for name in (
             "judge_model",
@@ -295,7 +412,7 @@ class EvaluationAdminService:
             definition_id=payload["definition_id"],
             version=payload["version"],
             metric_name=payload["metric_name"],
-            target_kind=payload["target_kind"],
+            target_kind=targets,
             method="deterministic",
             required_fields=(),
             evidence_policy="snapshot",
@@ -314,16 +431,32 @@ class EvaluationAdminService:
         """llm_judge：现有 judge 适配器支持的固定输出 schema + 白名单参数；
         rubric/模型名可改，未知参数拒绝；evidence_policy/range_or_categories
         非空传入显式拒绝（固定 snapshot / number）；material_hash 服务端按
-        既有公式（SHA-256 over rubric 文本）生成。"""
-        combo = (payload["metric_name"], payload["target_kind"])
-        allowed = {
-            (item["metric_name"], item["target_kind"])
-            for item in _LLM_JUDGE_CAPABILITIES
-        }
-        if combo not in allowed:
+        既有公式（SHA-256 over rubric 文本）生成。目标多值（T4）：目录
+        条目的目标数组须覆盖载荷全部成员，任一成员不支持即整单拒绝。"""
+        metric = payload["metric_name"]
+        targets = tuple(payload["target_kind"])
+        entry = next(
+            (
+                item
+                for item in _LLM_JUDGE_CAPABILITIES
+                if item["metric_name"] == metric
+            ),
+            None,
+        )
+        if entry is None:
             raise UnsupportedCapabilityError(
-                "能力目录不含的组合，llm_judge 仅支持现有 Judge 适配器"
-                f"已注册指标: {combo}"
+                "能力目录不含的组合，llm_judge 仅支持现有 Judge 适配器已"
+                f"注册指标: metric={metric}"
+            )
+        unsupported = [
+            target for target in targets
+            if target not in entry["target_kind"]
+        ]
+        if unsupported:
+            raise UnsupportedCapabilityError(
+                "能力目录不含的组合，llm_judge 仅支持现有 Judge 适配器已"
+                f"注册指标（任一目标成员不支持即整单拒绝）: metric={metric}"
+                f" 不支持目标 {unsupported}"
             )
         if payload["output_type"] != "number":
             raise UnsupportedCapabilityError(
@@ -367,7 +500,7 @@ class EvaluationAdminService:
             definition_id=payload["definition_id"],
             version=payload["version"],
             metric_name=payload["metric_name"],
-            target_kind=payload["target_kind"],
+            target_kind=targets,
             method="llm_judge",
             required_fields=self._required_fields(payload),
             evidence_policy="snapshot",
@@ -383,16 +516,26 @@ class EvaluationAdminService:
         )
 
     def _build_human(self, payload: Mapping[str, Any]):
-        """human：三种 output_type；值校验复用 validate_evaluation_value
-        （Domain VO 构造期 + 提交期）；不接收 judge 材料。"""
-        if (
-            payload["target_kind"] not in _HUMAN_TARGET_KINDS
-            or payload["output_type"] not in _HUMAN_OUTPUT_TYPES
-        ):
+        """human：三种 output_type；目标多值（T4）：白名单须覆盖载荷全部
+        目标成员，任一成员越界即整单拒绝。值校验复用
+        validate_evaluation_value（Domain VO 构造期 + 提交期）；不接收
+        judge 材料。"""
+        targets = tuple(payload["target_kind"])
+        unsupported = [
+            target for target in targets
+            if target not in _HUMAN_TARGET_KINDS
+        ]
+        if unsupported:
             raise UnsupportedCapabilityError(
                 "能力目录不含的组合，human 仅支持 "
-                f"target_kind={_HUMAN_TARGET_KINDS} x "
-                f"output_type={_HUMAN_OUTPUT_TYPES}"
+                f"target_kind={list(_HUMAN_TARGET_KINDS)}"
+                f"（不支持目标 {unsupported}）"
+            )
+        if payload["output_type"] not in _HUMAN_OUTPUT_TYPES:
+            raise UnsupportedCapabilityError(
+                "能力目录不含的组合，human 仅支持 "
+                f"output_type={list(_HUMAN_OUTPUT_TYPES)}: "
+                f"{payload['output_type']!r}"
             )
         for name in ("judge_model", "judge_params"):
             if payload.get(name):
@@ -414,7 +557,7 @@ class EvaluationAdminService:
             definition_id=payload["definition_id"],
             version=payload["version"],
             metric_name=payload["metric_name"],
-            target_kind=payload["target_kind"],
+            target_kind=targets,
             method="human",
             required_fields=self._required_fields(payload),
             evidence_policy=evidence_policy,
@@ -547,62 +690,149 @@ class EvaluationAdminService:
         *,
         target_kind: str | None = None,
         method: str | None = None,
+        definition_id: str | None = None,
         limit: int = 50,
         cursor: str | None = None,
     ) -> dict[str, Any]:
         """定义 + usage 联合投影（脱敏：最小投影，不含连接密钥/内部路径）。
 
-        按 target_kind / method 过滤；cursor 为不透明偏移分页标记。"""
+        T4 聚合语义（spec 4）：先按目标成员和方法与各版本取交集筛选，再按
+        definition_id 聚合——同 ID 多版本不同目标归同一聚合行，每组返回
+        自然版本序最新的匹配版本。version_count 只计匹配筛选的版本数，
+        history_version_count 始终为该评估器的完整版本数（历史 modal 入口
+        依据，独立于筛选）。definition_id 给定时返回该评估器的匹配版本
+        时间线（自然序新到旧，不分页；无筛选时即完整时间线），显式目标
+        和方法继续与 ID 取交集。cursor 为带格式版本的不透明偏移分页标记
+        （按聚合后行数偏移），旧格式游标按协议错误拒绝。"""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise EvaluationValidationError(
                 f"limit 必须是正整数: {limit!r}"
             )
         limit = min(limit, _LIST_LIMIT_CAP)
+        if definition_id is not None:
+            if not isinstance(definition_id, str) or not definition_id.strip():
+                raise EvaluationValidationError(
+                    f"definition_id 必须是非空字符串: {definition_id!r}"
+                )
         offset = self._decode_list_cursor(cursor)
-        rows = await self._store.list_definitions_with_usage(
-            target_kind=target_kind
-        )
-        if method is not None:
-            rows = [row for row in rows if row.get("method") == method]
-        window = rows[offset : offset + limit]
+        rows = await self._store.list_definitions_with_usage(target_kind=None)
+
+        def _matches(row: Mapping[str, Any]) -> bool:
+            # 目标筛选按成员交集（store 投影 target_kind 为数组）；
+            # method 精确匹配
+            if target_kind is not None and (
+                target_kind not in (row.get("target_kind") or [])
+            ):
+                return False
+            if method is not None and row.get("method") != method:
+                return False
+            return True
+
+        if definition_id is not None:
+            rows = [
+                row
+                for row in rows
+                if row.get("definition_id") == definition_id
+                and _matches(row)
+            ]
+            # 历史 modal 展示顺序：版本自然序新到旧（对齐数据集历史）
+            rows.sort(
+                key=lambda row: _version_natural_key(
+                    str(row.get("version") or "")
+                ),
+                reverse=True,
+            )
+            items = [self._definition_list_item(row) for row in rows]
+            return {"items": items, "next_cursor": None,
+                    "total_count": len(items),
+                    "total_pages": max(1, (len(items) + limit - 1) // limit)}
+        # history_version_count：完整版本数按 definition_id 全量统计
+        # （独立于筛选，供前端历史按钮判断）
+        history_counts: dict[str, int] = {}
+        for row in rows:
+            key = str(row.get("definition_id") or "")
+            history_counts[key] = history_counts.get(key, 0) + 1
+        # 聚合：先筛选再按 definition_id 分组（组序沿用 store 的
+        # ORDER BY definition_id 字典序，跨请求稳定），组内按版本自然序
+        # 升序取最新匹配版本
+        grouped: dict[str, list[Mapping[str, Any]]] = {}
+        for row in rows:
+            if not _matches(row):
+                continue
+            grouped.setdefault(
+                str(row.get("definition_id") or ""), []
+            ).append(row)
+        grouped_rows: list[dict[str, Any]] = []
+        for definition_id_key in sorted(grouped):
+            versions = grouped[definition_id_key]
+            versions.sort(
+                key=lambda row: _version_natural_key(
+                    str(row.get("version") or "")
+                )
+            )
+            grouped_rows.append(
+                {**self._definition_list_item(versions[-1]),
+                 "version_count": len(versions),
+                 "history_version_count": history_counts.get(
+                     definition_id_key, 0
+                 )}
+            )
+        window = grouped_rows[offset : offset + limit]
         next_cursor = (
             self._encode_list_cursor(offset + limit)
-            if offset + limit < len(rows)
+            if offset + limit < len(grouped_rows)
             else None
         )
-        items = []
-        for row in window:
-            items.append(
-                {
-                    "definition_id": row.get("definition_id"),
-                    "version": row.get("version"),
-                    "metric_name": row.get("metric_name"),
-                    "target_kind": row.get("target_kind"),
-                    "method": row.get("method"),
-                    "usage": row.get("usage"),
-                }
-            )
-        total_count = len(rows)
-        return {"items": items, "next_cursor": next_cursor,
+        total_count = len(grouped_rows)
+        return {"items": window, "next_cursor": next_cursor,
                 "total_count": total_count,
                 "total_pages": max(1, (total_count + limit - 1) // limit)}
 
     @staticmethod
+    def _definition_list_item(row: Mapping[str, Any]) -> dict[str, Any]:
+        """列表最小投影（不含连接密钥/内部路径）。"""
+        return {
+            "definition_id": row.get("definition_id"),
+            "version": row.get("version"),
+            "metric_name": row.get("metric_name"),
+            "target_kind": row.get("target_kind"),
+            "method": row.get("method"),
+            "usage": row.get("usage"),
+        }
+
+    @staticmethod
     def _encode_list_cursor(offset: int) -> str:
-        raw = json.dumps({"o": offset}).encode("utf-8")
+        raw = json.dumps(
+            {"v": _LIST_CURSOR_VERSION, "o": offset}
+        ).encode("utf-8")
         return base64.urlsafe_b64encode(raw).decode("ascii")
 
     @staticmethod
     def _decode_list_cursor(cursor: str | None) -> int:
+        """解码列表游标（T4 严格格式版本）：载荷必须是 JSON 对象且携带
+        当前格式版本 v；无版本字段或版本不符的旧游标、解析失败、偏移
+        非法，均按协议错误拒绝（HTTP 422 protocol_invalid，工作台收到后
+        清栈并从首页重新请求）。"""
         if cursor is None or cursor == "":
             return 0
         try:
             raw = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")))
+            if not isinstance(raw, dict):
+                # 不回显客户端可控载荷（同族 D104），只报类型摘要
+                raise ValueError(
+                    f"游标必须是 JSON 对象（收到 {type(raw).__name__}）"
+                )
+            version = raw.get("v")
+            if version != _LIST_CURSOR_VERSION:
+                raise ValueError(
+                    f"游标格式版本不支持（收到 {type(version).__name__}）"
+                    f"（旧游标已失效，请从首页重新请求）"
+                )
             offset = raw["o"]
             if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-                raise ValueError(offset)
+                raise ValueError("偏移须为非负整数")
             return offset
-        except Exception as exc:
+        except (ValueError, KeyError, TypeError) as exc:
             raise EvaluationValidationError(
                 f"非法列表游标: {exc}"
             ) from exc

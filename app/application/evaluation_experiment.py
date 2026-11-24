@@ -1483,7 +1483,7 @@ class EvaluationExperimentRunner:
                     definition_id=definition_id, definition_version=version
                 )
                 for (definition_id, version), row in definitions.items()
-                if row.get("target_kind") == scoring_kind
+                if scoring_kind in (row.get("target_kind") or ())
             )
             submitted = await self._service.submit_sample(
                 SubmitSampleRequest(
@@ -1584,7 +1584,11 @@ class EvaluationExperimentRunner:
                     f"@{definition_version}"
                 )
             row = await self._ledger.get_definition(*tag)
-            if row.get("target_kind") not in EXPERIMENT_DEFINITION_KINDS:
+            # v9 多值 target_kind：按实验评分词表准入（至少命中一条实际
+            # 评分路径）；各路径成员资格由 _split_definitions / replay 的
+            # scoring_kind 比较按实际评分目标收敛（T5）
+            target_members = tuple(row.get("target_kind") or ())
+            if not set(target_members) & set(EXPERIMENT_DEFINITION_KINDS):
                 raise EvaluationValidationError(
                     f"定义 {definition_id}@{definition_version} "
                     f"target_kind {row.get('target_kind')!r} 不属于实验评分定义 "
@@ -1598,14 +1602,21 @@ class EvaluationExperimentRunner:
     def _split_definitions(
         definitions: Mapping[tuple[str, str], Mapping[str, Any]]
     ) -> tuple[tuple[DefinitionKey, ...], tuple[DefinitionKey, ...]]:
+        """按实际评分路径拆分定义（T5 多值收敛）。
+
+        根评分路径成员 = 声明 experiment_item；检索评分路径成员 = 声明
+        retrieval。双路径正本同时进入两个桶（镜像副本删除后同一正本
+        服务两条评分路径）；两条路径的最终准入仍由 submit_sample 的
+        成员校验兜底。"""
         root_defs: list[DefinitionKey] = []
         retrieval_defs: list[DefinitionKey] = []
         for (definition_id, version), row in definitions.items():
             key = DefinitionKey(definition_id=definition_id, definition_version=version)
-            if row.get("target_kind") == "retrieval":
-                retrieval_defs.append(key)
-            else:
+            members = tuple(row.get("target_kind") or ())
+            if "experiment_item" in members:
                 root_defs.append(key)
+            if "retrieval" in members:
+                retrieval_defs.append(key)
         return tuple(root_defs), tuple(retrieval_defs)
 
     def _build_frozen_snapshot(

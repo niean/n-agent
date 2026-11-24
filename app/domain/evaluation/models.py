@@ -122,6 +122,25 @@ def _require_valid_kind(value: Any, label: str) -> None:
         )
 
 
+def _normalize_target_kinds(value: Any, label: str) -> tuple[str, ...]:
+    """EvaluatorDefinition 多值 target_kind 规范化（T1）。
+
+    仅收非空元组：先校验类型，再逐项校验词表、拒绝重复项，最后以字典序
+    规范化，保证重排等价与哈希一致；标量目标模型（EvaluationTarget /
+    DatasetCase / DatasetManifest）保持单值字符串契约，不走本函数。"""
+    if not isinstance(value, tuple):
+        raise EvaluationValidationError(
+            f"{label} 必须是非空元组（多值 target_kind）: {value!r}"
+        )
+    if not value:
+        raise EvaluationValidationError(f"{label} 不得为空元组")
+    for kind in value:
+        _require_valid_kind(kind, f"{label} 条目")
+    if len(set(value)) != len(value):
+        raise EvaluationValidationError(f"{label} 不得有重复项: {value!r}")
+    return tuple(sorted(value))
+
+
 def _require_hex_id(value: Any, length: int, label: str) -> None:
     """校验 OTel 真实身份 ID：定长小写十六进制（trace_id 32 位、span_id 16 位）。"""
     if (
@@ -255,7 +274,9 @@ class EvaluatorDefinition:
     """不可变评估器定义（spec 6.2）。
 
     定义变化创建新版本（definition_id + version 唯一），实验开始时锁定
-    版本。material_hash 记录 rubric / prompt / code 材料的 SHA-256；
+    版本。target_kind 是多值元组（T1）：一份定义可声明多个适用目标
+    种类，构造期校验词表与重复并以字典序规范化（重排等价、哈希一致）。
+    material_hash 记录 rubric / prompt / code 材料的 SHA-256；
     llm_judge 的 judge_model=None 表示跟随组合根默认供给（Provider/env
     基线），显式字符串则冻结该模型。预算为该定义的 USD 上限
     （Decimal），None 表示未设上限。
@@ -264,7 +285,7 @@ class EvaluatorDefinition:
     definition_id: str
     version: str
     metric_name: str
-    target_kind: str
+    target_kind: tuple[str, ...]
     method: str
     required_fields: tuple[str, ...]
     evidence_policy: str
@@ -282,7 +303,11 @@ class EvaluatorDefinition:
         _require_non_empty_str(self.definition_id, "definition_id")
         _require_non_empty_str(self.version, "version")
         _require_non_empty_str(self.metric_name, "metric_name")
-        _require_valid_kind(self.target_kind, "target_kind")
+        object.__setattr__(
+            self,
+            "target_kind",
+            _normalize_target_kinds(self.target_kind, "target_kind"),
+        )
         if self.method not in EVALUATOR_METHODS:
             raise EvaluationValidationError(
                 f"非法 method: {self.method!r}，仅允许 {EVALUATOR_METHODS}"

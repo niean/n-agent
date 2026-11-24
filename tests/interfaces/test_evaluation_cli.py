@@ -168,13 +168,13 @@ def policy_path(tmp_path):
                     "agent.task_success": 0.90,
                     "kb.recall_at_5": 0.80,
                     "kb.ndcg_at_5": 0.75,
-                    "rag.faithfulness": 0.90,
+                    "agent.answer_faithfulness": 0.90,
                 },
                 "coverage_metrics": [
                     "agent.task_success",
                     "kb.recall_at_5",
                     "kb.ndcg_at_5",
-                    "rag.faithfulness",
+                    "agent.answer_faithfulness",
                 ],
                 "safety_slices": [],
                 "key_slices": [],
@@ -197,8 +197,10 @@ class _RuntimeInstaller:
 
     def install(self, **kwargs) -> FakeRuntime:
         rt = FakeRuntime(**kwargs)
+        # T6 起 _load_evaluation_runtime 带 read_only 关键字（show/compare
+        # 只读诊断路径）；FakeRuntime 对两种装配模式同样适用
         self._monkeypatch.setattr(
-            evaluate_cmd, "_load_evaluation_runtime", lambda: rt
+            evaluate_cmd, "_load_evaluation_runtime", lambda **kwargs: rt
         )
         return rt
 
@@ -652,8 +654,9 @@ def test_show_lists_experiment_results_as_json(runtime, capsys):
     assert service.calls[0][1]["experiment_id"] == "exp-1"
 
 
-def test_show_service_failure_exits_1_via_invoke_handler(runtime, capsys):
-    # show 的服务故障沿 main._invoke_handler 通用约定：打印 error 退 1
+def test_show_service_failure_exits_2_operational(runtime, capsys):
+    # show 与 compare/show 同为只读诊断：账本不可用属操作型失败，
+    # 统一走 _operational_failure 退 2（区别于 gate_fail 退 1）
     service = FakeService(list_error=RuntimeError("ledger unavailable"))
     runtime.install(
         runner=FakeRunner(),
@@ -664,7 +667,7 @@ def test_show_service_failure_exits_1_via_invoke_handler(runtime, capsys):
     code = main(
         ["evaluate", "show", "--experiment-id", "exp-1"]
     )
-    assert code == 1
+    assert code == 2
     assert "error:" in capsys.readouterr().err
 
 
@@ -905,3 +908,192 @@ def test_show_passes_cursor_to_service(runtime, capsys):
     assert code == 0
     assert service.calls[0][0] == "list_results"
     assert service.calls[0][1]["cursor"] == "cursor-token-1"
+
+
+# ---------------------------------------------------------------------------
+# T6：组合根判版一致与只读诊断（v9 multi-target 账本）
+# ---------------------------------------------------------------------------
+
+
+def _install_real_composition_root(monkeypatch, tmp_path):
+    """真实组合根 + 临时账本路径：monkeypatch app.main.Settings，让
+    evaluate CLI 的 _load_evaluation_runtime -> build_evaluation_services
+    走真实装配（与 HTTP 组合根同一 store 判版入口）。"""
+    from app.config import Settings as AppSettings
+
+    settings = AppSettings(
+        provider_base_url="",
+        provider_api_key="",
+        provider_model="",
+        sqlite_path=str(tmp_path / "sessions.db"),
+        workspace_root=str(tmp_path),
+        evaluation_ledger_path=str(tmp_path / "evaluations.db"),
+        evaluation_snapshots_root=str(tmp_path / "snapshots"),
+    )
+    monkeypatch.setattr("app.main.Settings", lambda: settings)
+    return tmp_path / "evaluations.db"
+
+
+def _build_legacy_v8_ledger(db_path):
+    """构造旧账本（v9 当前库降版：一行历史定义 + user_version=8）。"""
+    import asyncio
+    import sqlite3
+
+    from app.application.evaluation_service import (
+        EvaluationService,
+        definition_to_mapping,
+    )
+    from app.domain.evaluation.models import EvaluatorDefinition
+    from app.infrastructure.evaluation.store import SQLiteEvaluationStore
+
+    store = SQLiteEvaluationStore(str(db_path))
+    definition = EvaluatorDefinition(
+        definition_id="legacy.metric",
+        version="v1",
+        metric_name="legacy.metric",
+        target_kind=("agent_run",),
+        method="deterministic",
+        required_fields=(),
+        evidence_policy="snapshot",
+        output_type="number",
+        range_or_categories=(0.0, 1.0),
+        direction="higher_is_better",
+        material_hash={},
+        judge_model=None,
+        judge_params={},
+        timeout_seconds=30,
+        budget=None,
+        ci_admissible=False,
+    )
+    asyncio.run(
+        store.save_definition(definition_to_mapping(definition))
+    )
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "DELETE FROM evaluation_schema_migrations "
+            "WHERE version >= 9 AND version < 1000"
+        )
+        conn.execute("PRAGMA user_version = 8")
+        conn.commit()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    finally:
+        conn.close()
+
+
+def _read_user_version(db_path) -> int:
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def _legacy_row_count(db_path) -> int:
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return conn.execute(
+            "SELECT COUNT(*) FROM evaluation_definitions "
+            "WHERE definition_id = 'legacy.metric'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_v9_cli_write_runtime_judges_ledger_like_http_composition_root(
+    monkeypatch, tmp_path
+):
+    """T6：CLI 写运行时（run/replay 路径）与 HTTP 组合根一致判版——
+    旧账本重置为 v9（旧历史清除），未来版本拒绝打开且内容原样。"""
+    import sqlite3
+
+    from app.infrastructure.evaluation.store import EvaluationStoreError
+
+    db_path = _install_real_composition_root(monkeypatch, tmp_path)
+    _build_legacy_v8_ledger(db_path)
+    runtime = evaluate_cmd._load_evaluation_runtime()
+    assert runtime.store is not None
+    assert _read_user_version(db_path) == 9
+    assert _legacy_row_count(db_path) == 0, "旧账本历史定义应随重置清除"
+    with sqlite3.connect(str(db_path)) as conn:
+        versions = {
+            row[0]
+            for row in conn.execute(
+                "SELECT version FROM evaluation_schema_migrations"
+            )
+        }
+    assert 9 in versions
+    # 未来版本：拒绝打开（与 HTTP 组合根同款 EvaluationStoreError）
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("PRAGMA user_version = 10")
+        conn.commit()
+    with pytest.raises(EvaluationStoreError):
+        evaluate_cmd._load_evaluation_runtime()
+
+
+def test_v9_cli_readonly_show_does_not_reset_legacy_ledger(
+    monkeypatch, tmp_path, capsys
+):
+    """T6：只读诊断 evaluate show 走只读装配——旧账本不重置
+    （user_version 保持 8、历史行原样），只报告不兼容 schema 错误。"""
+    db_path = _install_real_composition_root(monkeypatch, tmp_path)
+    _build_legacy_v8_ledger(db_path)
+    code = main(["evaluate", "show", "--experiment-id", "e1", "--json"])
+    assert code != 0
+    assert "error:" in capsys.readouterr().err
+    assert _read_user_version(db_path) == 8, "只读诊断不得重置旧账本"
+    assert _legacy_row_count(db_path) == 1, "只读诊断不得清除历史数据"
+
+
+def test_v9_cli_readonly_diagnostics_do_not_create_missing_ledger(
+    monkeypatch, tmp_path, policy_path, capsys
+):
+    """T6：只读诊断（show/compare）在账本缺失时报告错误且不创建
+    库文件（与写路径 build_evaluation_services 的建库行为区分）。"""
+    db_path = _install_real_composition_root(monkeypatch, tmp_path)
+    code = main(["evaluate", "show", "--experiment-id", "e1"])
+    assert code != 0
+    assert "error:" in capsys.readouterr().err
+    assert not db_path.exists(), "只读诊断不得创建缺失账本"
+    compare_code = main([
+        "evaluate", "compare",
+        "--candidate-id", "cand",
+        "--baseline-id", "base",
+        "--policy", str(policy_path),
+    ])
+    assert compare_code != 0
+    capsys.readouterr()
+    assert not db_path.exists()
+
+
+def test_v9_cli_readonly_show_reads_current_ledger_without_write_surface(
+    monkeypatch, tmp_path, capsys
+):
+    """T6：当前 v9 账本上只读诊断正常工作——mode=ro 连接完成读路径
+    （分页投影），不触发 schema 补建/重置；诊断输出与写运行时一致。"""
+    import json as _json
+    import sqlite3 as _sqlite3
+
+    db_path = _install_real_composition_root(monkeypatch, tmp_path)
+    _build_legacy_v8_ledger(db_path)
+    # 先由写入口完成 v9 升级（服务启动同款判版）
+    evaluate_cmd._load_evaluation_runtime()
+    assert _read_user_version(db_path) == 9
+    schema_sql = _sqlite3.connect(str(db_path)).execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'evaluation_definitions'"
+    ).fetchone()[0]
+    code = main(["evaluate", "show", "--experiment-id", "absent", "--json"])
+    assert code == 0
+    payload = _json.loads(capsys.readouterr().out)
+    assert payload["experiment_id"] == "absent"
+    assert payload["items"] == []
+    assert _read_user_version(db_path) == 9
+    # 只读诊断不改写 schema（表 DDL 原样）
+    assert _sqlite3.connect(str(db_path)).execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'evaluation_definitions'"
+    ).fetchone()[0] == schema_sql

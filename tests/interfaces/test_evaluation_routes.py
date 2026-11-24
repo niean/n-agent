@@ -21,6 +21,7 @@ producer state 高水位 store UPSERT）。
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -1080,6 +1081,9 @@ class _ManagementHarness:
             ),
         )
         self.analytics_service = EvaluationAnalyticsService(self.store)
+        async def run_lookup(run_id: str) -> dict:
+            return {"run_id": run_id, "source": "dashboard"}
+
         self.app = FastAPI()
         register_evaluation_management_routes(
             self.app,
@@ -1090,6 +1094,7 @@ class _ManagementHarness:
             evaluation_annotation_service=self.annotation_service,
             evaluation_analytics_service=self.analytics_service,
             judge_supply=judge_supply,
+            agent_run_lookup=run_lookup,
             session_lookup=session_lookup,
         )
         self.client = TestClient(self.app)
@@ -1104,7 +1109,7 @@ class _ManagementHarness:
             definition_id=definition_id,
             version=version,
             metric_name="answer_relevance",
-            target_kind="agent_run",
+            target_kind=("agent_run",),
             method="deterministic",
             required_fields=["query", "answer"],
             evidence_policy="snapshot_required",
@@ -1223,7 +1228,7 @@ class _ManagementHarness:
             definition_id="quality.judge",
             version="v1",
             metric_name="quality.judge",
-            target_kind="agent_run",
+            target_kind=("agent_run",),
             method="llm_judge",
             required_fields=("query", "answer"),
             evidence_policy="snapshot_required",
@@ -2558,9 +2563,39 @@ class TestFeedbackTargetVerification:
         assert resp.status_code == 422
         assert resp.json()["error"]["code"] == "target_not_found"
 
+    @pytest.mark.parametrize("source", ["schedule", "feishu", None])
+    def test_agent_run_feedback_rejects_non_allowlisted_source(
+        self, tmp_path: Any, source: str | None,
+    ) -> None:
+        async def lookup(subject_id: str) -> dict:
+            return {"run_id": subject_id, "session_id": "sess-1", "source": source}
+
+        client, _ = self._management_harness(tmp_path, lookup)
+        resp = client.post("/chat/evaluations/feedback", json={
+            "target": {
+                "kind": "agent_run", "subject_id": "run-real",
+                "subject_revision": "v1", "source": "dashboard",
+            },
+            "definition_id": "feedback.helpful",
+            "definition_version": "v1",
+            "value": True,
+        })
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "session_source_not_allowed"
+        with sqlite3.connect(str(tmp_path / "mgmt.db")) as conn:
+            assert conn.execute("SELECT count(*) FROM evaluation_feedback").fetchone() == (0,)
+
+    def test_agent_run_feedback_requires_lookup(self, tmp_path: Any) -> None:
+        client, _ = self._management_harness(tmp_path, None)
+        resp = client.post("/chat/evaluations/feedback", json={
+            "target": {"kind": "agent_run", "subject_id": "run-real"},
+        })
+        assert resp.status_code == 503
+        assert resp.json()["error"]["code"] == "agent_run_lookup_unavailable"
+
     def test_agent_run_target_with_real_run_accepted(self, tmp_path: Any) -> None:
         async def lookup(subject_id: str) -> dict | None:
-            return {"run_id": subject_id}
+            return {"run_id": subject_id, "source": "dashboard"}
 
         client, _ = self._management_harness(tmp_path, lookup)
         resp = client.post("/chat/evaluations/feedback", json={
@@ -2580,7 +2615,7 @@ class TestFeedbackTargetVerification:
         """24 项三方审阅 #21：lookup 命中时从真实 Run 恢复身份
         （session_id/run_id/service 归一），人评不再恒 unlinked。"""
         async def lookup(subject_id: str) -> dict | None:
-            return {"run_id": subject_id, "session_id": "sess-real-1"}
+            return {"run_id": subject_id, "session_id": "sess-real-1", "source": "dashboard"}
 
         client, service = self._management_harness(tmp_path, lookup)
         resp = client.post("/chat/evaluations/feedback", json={
@@ -2733,6 +2768,9 @@ class TestFeedbackTargetVerification:
         assert resp.json()["error"]["code"] == "service_mismatch"
 
     def test_non_agent_run_target_skips_lookup(self, tmp_path: Any) -> None:
+        # T3 显式绑定成员契约：feedback.helpful 仅声明 agent_run，retrieval
+        # 目标在 submit_feedback 内按成员关系拒绝（422 protocol_invalid，
+        # 错目标人评不落账）；retrieval 目标不触发 run 核验
         async def lookup(subject_id: str) -> dict | None:
             raise AssertionError("retrieval 目标不应触发 run 核验")
 
@@ -2748,14 +2786,15 @@ class TestFeedbackTargetVerification:
             "definition_version": "v1",
             "value": False,
         })
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["error"]["code"] == "protocol_invalid"
 
     def test_comment_ref_passthrough(self, tmp_path: Any) -> None:
         """#30：人评接口透传 comment_ref（此前静默丢弃）。"""
         captured: dict = {}
 
         async def lookup(subject_id: str) -> dict | None:
-            return {"run_id": subject_id}
+            return {"run_id": subject_id, "source": "dashboard"}
 
         client, service = self._management_harness(tmp_path, lookup)
         original = service.submit_feedback
@@ -2922,7 +2961,7 @@ class TestSessionFeedbackSourceAllowlist:
         assert resp.json()["error"]["code"] == "session_lookup_unavailable"
         assert calls == []
         assert self._ledger_counts(harness) == before
-        # agent_run 无 lookup 保留既有跳过核验语义：提交不受影响
+        # 运行反馈以独立的 Run 核验为准。
         resp_run = harness.post("/chat/evaluations/feedback", {
             "target": {
                 "service": "n-agent",
@@ -3140,7 +3179,9 @@ class TestEvaluatorManagement:
         assert any(
             entry["method"] == "deterministic"
             and entry["metric_name"] == "kb.recall_at_5"
-            and entry["target_kind"] == "retrieval"
+            # T4 多值化：目录条目 target_kind 投影为数组（kb.* 为 retrieval
+            # 单成员数组），按成员断言
+            and entry["target_kind"] == ["retrieval"]
             for entry in entries
         )
         assert all(
@@ -3174,8 +3215,9 @@ class TestEvaluatorManagement:
         )
         assert filtered.status_code == 200
         assert filtered.json()["items"]
+        # v9：列表投影 target_kind 为数组，标量筛选命中数组含该成员的行
         assert all(
-            item["target_kind"] == "retrieval"
+            "retrieval" in item["target_kind"]
             for item in filtered.json()["items"]
         )
         by_method = mgmt.get("/chat/evaluations/evaluators?method=human")
@@ -3358,6 +3400,108 @@ class TestEvaluatorManagement:
         )
         assert resp.status_code == 422
         assert resp.json()["error"]["code"] == "protocol_invalid"
+
+    def test_v9_create_receipt_and_detail_project_target_arrays(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        """T6 HTTP 契约：创建回执与详情的定义目标字段均为数组（spec 7），
+        单字符串载荷归一为数组回执。"""
+        multi = mgmt.post("/chat/evaluations/evaluators", {
+            "definition_id": "agent.task_success",
+            "version": "v9t",
+            "metric_name": "agent.task_success",
+            "target_kind": ["agent_run", "experiment_item"],
+            "method": "deterministic",
+            "output_type": "boolean",
+        })
+        assert multi.status_code == 200
+        receipt = multi.json()["definition"]["target_kind"]
+        assert receipt == ["agent_run", "experiment_item"]
+        detail = mgmt.get(
+            "/chat/evaluations/evaluators/agent.task_success/v9t"
+        )
+        assert detail.status_code == 200
+        assert detail.json()["definition"]["target_kind"] == [
+            "agent_run", "experiment_item",
+        ]
+        single = mgmt.post("/chat/evaluations/evaluators", {
+            "definition_id": "agent.tool_contract",
+            "version": "v9t",
+            "metric_name": "agent.tool_contract",
+            "target_kind": "agent_run",
+            "method": "deterministic",
+            "output_type": "boolean",
+        })
+        assert single.status_code == 200
+        assert single.json()["definition"]["target_kind"] == ["agent_run"]
+
+    def test_v9_list_rejects_legacy_and_future_cursor_422(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        """T6 HTTP 契约：旧格式游标（无版本字段）与未来格式版本 v=2
+        均 422 protocol_invalid（T4 记录项：未来版本拒绝路径在 HTTP
+        契约层显式锁定）。"""
+        legacy = base64.urlsafe_b64encode(
+            json.dumps({"o": 1}).encode("utf-8")
+        ).decode("ascii")
+        future = base64.urlsafe_b64encode(
+            json.dumps({"v": 2, "o": 1}).encode("utf-8")
+        ).decode("ascii")
+        for cursor in (legacy, future):
+            resp = mgmt.get(
+                f"/chat/evaluations/evaluators?limit=1&cursor={cursor}"
+            )
+            assert resp.status_code == 422, cursor
+            assert resp.json()["error"]["code"] == "protocol_invalid"
+        # 无游标仍正常分页
+        ok = mgmt.get("/chat/evaluations/evaluators?limit=1")
+        assert ok.status_code == 200
+
+    def test_v9_storage_corruption_maps_to_system_error(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        """T6 HTTP 契约：定义存储损坏（target_kind 列不是合法 JSON）按
+        系统错误处理——列表与详情 500 internal_error，不得当作空结果
+        或协议错误透出（spec Error Handling）。"""
+        import sqlite3 as _sqlite3
+
+        with _sqlite3.connect(str(mgmt.tmp_path / "evaluations.db")) as conn:
+            # 不可变 trigger 是写入面约束；存储损坏场景先摘除再注入坏列值
+            conn.execute("DROP TRIGGER trg_evaluation_definitions_no_update")
+            conn.execute(
+                "UPDATE evaluation_definitions SET target_kind = 'not-json' "
+                "WHERE definition_id = 'def-answer-relevance'"
+            )
+            conn.commit()
+        listing = mgmt.get("/chat/evaluations/evaluators")
+        assert listing.status_code == 500
+        assert listing.json()["error"]["code"] == "internal_error"
+        detail = mgmt.get("/chat/evaluations/evaluators/def-answer-relevance/v1")
+        assert detail.status_code == 500
+        assert detail.json()["error"]["code"] == "internal_error"
+
+    def test_v9_create_payload_invalid_target_shape_and_vocab_422(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        """T6 HTTP 契约：载荷目标形状错误（空数组/重复/非字符串成员）
+        422 protocol_invalid；词表越界保留类型化 unsupported_capability
+        （T4 取舍：同为 422 方向，HTTP 层不按消息文本二次分类）。"""
+        for bad_shape in ([], ["agent_run", "agent_run"], [1]):
+            resp = mgmt.post(
+                "/chat/evaluations/evaluators",
+                self._deterministic_payload(target_kind=bad_shape),
+            )
+            assert resp.status_code == 422, bad_shape
+            assert resp.json()["error"]["code"] == "protocol_invalid", bad_shape
+        for bad_vocab in ("kb.retrieval", ["agent_run", "bogus_kind"]):
+            resp = mgmt.post(
+                "/chat/evaluations/evaluators",
+                self._deterministic_payload(target_kind=bad_vocab),
+            )
+            assert resp.status_code == 422, bad_vocab
+            assert (
+                resp.json()["error"]["code"] == "unsupported_capability"
+            ), bad_vocab
 
     def test_new_routes_404_when_management_gated_off(
         self, tmp_path: Any

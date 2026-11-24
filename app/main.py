@@ -8,7 +8,7 @@ import sys
 import threading
 import urllib.parse
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping
@@ -770,6 +770,7 @@ def _evaluation_capture_policy(config_service: Any):
         policy_version=cfg.evaluation_sampling_policy_version,
         rate=cfg.evaluation_sampling_rate,
         failure_rate=cfg.evaluation_failure_sampling_rate,
+        session_source_allowlist=cfg.evaluation_session_source_allowlist,
     )
 
 
@@ -1312,12 +1313,18 @@ class _EvaluationJudgeDispatch:
         if expected and self._configuration_fingerprint is not None:
             if expected != await self._configuration_fingerprint():
                 raise _EvaluationJudgeNotConfiguredError("experiment configuration changed")
-        evaluator = self._by_metric.get(definition.metric_name)
+        # Stored definitions and queued jobs can still reference the old name.
+        metric_name = definition.metric_name
+        if metric_name == "rag.faithfulness":
+            metric_name = "agent.answer_faithfulness"
+        evaluator = self._by_metric.get(metric_name)
         if evaluator is None:
             raise _EvaluationJudgeNotConfiguredError(
                 "judge provider 未配置或指标无对应 Judge: "
                 f"{definition.metric_name!r}"
             )
+        if metric_name != definition.metric_name:
+            definition = replace(definition, metric_name=metric_name)
         return await evaluator.evaluate(definition, snapshot)
 
     async def aclose(self) -> None:
@@ -1627,7 +1634,7 @@ def build_application_services(
         )
         # Judge evaluator（B 类三字段同时为空 = Judge env 基线未配置；
         # 部分设置 fail-fast，由 _evaluation_judge_ready 统一判定）。T4：
-        # 五个 LLMJudgeEvaluator 实例无条件装配（构造值允许空），每次
+        # LLMJudgeEvaluator 实例无条件装配（构造值允许空），每次
         # evaluate 经注入的供给 resolver 逐次解析 C 类默认 Provider——
         # Provider 未引用且 env 全空时 evaluate 抛永久错误（worker 按
         # error_type 分类，不重试）。
@@ -4143,6 +4150,8 @@ def _evaluation_kb_retrieve(settings: Settings):
 
 def build_evaluation_services(
     settings: Settings | None = None,
+    *,
+    read_only: bool = False,
 ) -> EvaluationServices:
     """组装评估子域 CLI 依赖（独立账本 locals/evaluations.db，plan 架构节）。
 
@@ -4151,7 +4160,12 @@ def build_evaluation_services(
     agent_run 目标经 AgentHTTPTargetRunner 调运行中的 N-Agent 服务
     （evaluation_agent_base_url 非空时接线，#3 收口），未配置时保持
     target_unwired 诚实上报。证据目录与快照保留沿用 B 类 settings；
-    enabled=True 仅覆盖 CLI 显式发起的实验/查询用例。"""
+    enabled=True 仅覆盖 CLI 显式发起的实验/查询用例。
+
+    read_only=True 用于只读诊断子命令（CLI evaluate show/compare）：与
+    HTTP 组合根共用同一 store 判版入口，但账本只读打开——不建目录、
+    不初始化 schema、不触发旧账本重置、不创建缺失库；实验 runner 不
+    装配（诊断无执行语义）。"""
     from pathlib import Path as _Path
 
     from app.application.evaluation_experiment import EvaluationExperimentRunner
@@ -4169,6 +4183,15 @@ def build_evaluation_services(
 
     settings = settings or Settings()
     db_path = _Path(settings.evaluation_ledger_path)
+    if read_only:
+        store = SQLiteEvaluationStore(str(db_path), read_only=True)
+        service = EvaluationService(store, enabled=True)
+        return EvaluationServices(
+            store=store,
+            service=service,
+            gate=EvaluationGate(),
+            experiment_runner=None,
+        )
     db_path.parent.mkdir(parents=True, exist_ok=True)
     store = SQLiteEvaluationStore(str(db_path))
     service = EvaluationService(store, enabled=True)
@@ -4498,6 +4521,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # 回填自身失败仅记录不阻断启动。
             if services.evaluation_ledger_service is not None:
                 ledger_service = services.evaluation_ledger_service
+                # 预设版本名迁移（hash 后缀 -> 顺序整数 v{n}；独立数据
+                # 迁移段 1004）：必须在预设注册之前执行——顺序版本分配
+                # 只认整数后缀，hash 行残留会使新注册 v{n} 与重命名目标
+                # 碰撞。迁移失败仅记录不阻断启动（下次启动重试；残留时
+                # 注册按冲突重试兜底并记录）。
+                try:
+                    await services.evaluation_store.rename_hash_preset_versions_once()
+                except Exception:
+                    logger.exception(
+                        "evaluation preset version rename migration failed"
+                    )
                 try:
                     await ledger_service.register_feedback_helpful_definition()
                     await (

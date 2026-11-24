@@ -230,21 +230,22 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   };
   const CAPS = {
     judge_configured: false,
+    // plan-261125 T7：目录条目 target_kind 为数组（multi_target 契约）
     entries: [
-      { metric_name: 'kb.recall_at_5', method: 'deterministic', target_kind: 'retrieval',
+      { metric_name: 'kb.recall_at_5', method: 'deterministic', target_kind: ['retrieval'],
         output_type: 'number', executable: true, judge_required: false, online_forbidden: false },
-      { metric_name: 'agent.answer_relevance', method: 'llm_judge', target_kind: 'agent_run',
+      { metric_name: 'agent.answer_relevance', method: 'llm_judge', target_kind: ['agent_run'],
         output_type: 'number', executable: false, judge_required: true, online_forbidden: false },
-      { metric_name: '*', method: 'human', target_kind: 'agent_run',
+      { metric_name: '*', method: 'human', target_kind: ['agent_run', 'retrieval'],
         output_type: 'number', executable: false, judge_required: false, online_forbidden: true },
-      { metric_name: '*', method: 'human', target_kind: 'retrieval',
-        output_type: 'number', executable: false, judge_required: false, online_forbidden: true },
+      { metric_name: '*', method: 'human', target_kind: ['agent_run', 'retrieval'],
+        output_type: 'category', executable: false, judge_required: false, online_forbidden: true },
     ],
   };
   const DETAIL = {
     definition: {
       definition_id: 'kb.recall_at_5', version: 'v1', metric_name: 'kb.recall_at_5',
-      target_kind: 'retrieval', method: 'deterministic', output_type: 'number',
+      target_kind: ['agent_run', 'retrieval'], method: 'deterministic', output_type: 'number',
       direction: '<script>unsafe</script>', required_fields: ['query'],
       judge_model: '', judge_params: {}, timeout_seconds: 30, budget: {},
       material_hash: 'abc12345',
@@ -419,6 +420,8 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.match(root.textContent, /未配置 Judge/, 'llm_judge 条目须显示未配置 Judge');
   assert.match(root.textContent, /执行已就绪/);
   assert.match(root.textContent, /可配置/);
+  // plan-261125 T7：目录目标列为数组，按 multi_target 语义以“成员, 成员”文本渲染
+  assert.match(root.textContent, /agent_run, retrieval/, '能力目录目标列按数组文本渲染');
   assert.ok(!find(root, node => node.textContent === '新建评估器' && node.handlers.click),
     '能力目录为只读视图，不提供新建评估器入口');
   // 回到评估器视图继续后续过滤/列表用例
@@ -517,6 +520,8 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.match(body.textContent, /<script>unsafe<\/script>/);
   assert.ok(!createdTags.includes('script'), '安全渲染：不得创建 script 元素');
   assert.match(body.textContent, /未校准/, '未校准不得显示已校准');
+  // plan-261125 T7：详情目标字段按数组文本渲染（multi_target）
+  assert.match(body.textContent, /目标类型：agent_run, retrieval/, '详情目标按数组文本渲染');
   await findButton('基于此版本新建', body).handlers.click();
   const form = find(body, node => node.tag === 'form');
   assert.ok(form, '复制新建表单未打开');
@@ -534,9 +539,12 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   versionInput.value = 'v2';
   await form.handlers.submit({ preventDefault() {} });
   assert.equal(createdPayloads.length, 1);
+  // plan-261125 T7：来源 target_kind 数组回填后按目录组合裁剪（multi_target
+  // 派生回填 + 失效成员清除：agent_run 不在 deterministic/kb.recall_at_5/
+  // number 目录组合内，仅 retrieval 合法），提交数组
   assert.deepEqual(JSON.parse(JSON.stringify(createdPayloads[0])), {
     definition_id: 'kb.recall_at_5', version: 'v2', metric_name: 'kb.recall_at_5',
-    target_kind: 'retrieval', method: 'deterministic', output_type: 'number',
+    target_kind: ['retrieval'], method: 'deterministic', output_type: 'number',
   });
   assert.match(alerts.at(-1), /已注册/);
   assert.ok(!alerts.join('\n').includes('已就绪执行'), '注册成功不得显示"已就绪执行"');
@@ -590,6 +598,15 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   find(judgeForm, node => node.name === 'version').value = 'v1';
   find(judgeForm, node => node.name === 'judge_model').value = 'gpt-x';
   find(judgeForm, node => node.name === 'rubric').value = '按事实核对';
+  // plan-261125 T7：目标为多选控件（checkbox），成员由目录按方法/指标/输出
+  // 推导；非复制新建不预选，提交前须显式勾选
+  const judgeKindCheck = find(judgeForm,
+    node => node.name === 'target_kind' && node.tag === 'input');
+  assert.ok(judgeKindCheck, 'llm_judge 表单须提供目标多选控件');
+  assert.equal(judgeKindCheck.value, 'agent_run', '目标成员由目录按方法/指标/输出推导');
+  assert.equal(judgeKindCheck.checked, false, '非复制新建不预选目标成员');
+  judgeKindCheck.checked = true;
+  await judgeKindCheck.handlers.change();
   const tempInput = find(judgeForm, node => node.name === 'temperature');
   tempInput.value = 'abc';
   await judgeForm.handlers.submit({ preventDefault() {} });
@@ -619,11 +636,17 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   find(judgeForm2, node => node.name === 'judge_model').value = 'gpt-x';
   find(judgeForm2, node => node.name === 'rubric').value = '按事实核对';
   find(judgeForm2, node => node.name === 'temperature').value = '1';
+  const judgeKind2 = find(judgeForm2,
+    node => node.name === 'target_kind' && node.tag === 'input');
+  assert.ok(judgeKind2, '第二个新建表单同样提供目标多选控件');
+  judgeKind2.checked = true;
+  await judgeKind2.handlers.change();
   await judgeForm2.handlers.submit({ preventDefault() {} });
   assert.equal(createdPayloads.length, 2, '合法 llm_judge 提交应发出请求');
+  // plan-261125 T7：multi_target 契约——目标提交数组
   assert.deepEqual(JSON.parse(JSON.stringify(createdPayloads[1])), {
     definition_id: 'judge.metric', version: 'v1',
-    metric_name: 'agent.answer_relevance', target_kind: 'agent_run',
+    metric_name: 'agent.answer_relevance', target_kind: ['agent_run'],
     method: 'llm_judge', output_type: 'number',
     judge_model: 'gpt-x', judge_params: { rubric: '按事实核对', temperature: 1 },
   });
@@ -639,6 +662,149 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   api.getCapabilities = realCaps;
   assert.match(alerts.join('\n'), /能力目录为空/);
   assert.ok(!find(body, node => node.tag === 'form'), '目录为空不得打开创建表单');
+
+  // -------------------------------------------------------------------------
+  // Part B2：multi_target 工作台（plan-261125 T7）：列表聚合行目标数组文本、
+  // 历史入口依据 history_version_count、历史仅传 definition_id 且展示完整
+  // 时间线、创建表单目标多选（目录联动推导/失效成员清除/无选择反馈/
+  // 提交数组）。
+  // -------------------------------------------------------------------------
+  {
+    const savedListEvaluators = api.listEvaluators;
+    const savedListResult = listResult;
+    const savedCaps = api.getCapabilities;
+    try {
+      // B2-1) 列表：目标列按数组文本渲染；历史入口依据 history_version_count
+      //       （筛选后匹配版本数 version_count=1 仍可打开完整历史）
+      listResult = { items: [
+        { definition_id: 'multi.kind', version: 'v1', metric_name: 'multi.kind',
+          target_kind: ['agent_run', 'retrieval'], method: 'deterministic',
+          version_count: 1, history_version_count: 2,
+          usage: { online_enabled: false, revision: 1 } },
+        { definition_id: 'single.kind', version: 'v1', metric_name: 'single.kind',
+          target_kind: ['agent_run'], method: 'deterministic',
+          version_count: 1, history_version_count: 1,
+          usage: { online_enabled: false, revision: 1 } },
+      ], next_cursor: null };
+      await moduleApi.refresh(state('evaluators'));
+      const rowOf = id => {
+        const rowNode = findAll(root, node => node.tag === 'tr')
+          .find(tr => new RegExp(id.replace('.', '\\.')).test(tr.textContent));
+        assert.ok(rowNode, '列表存在聚合行: ' + id);
+        return rowNode;
+      };
+      const multiRow = rowOf('multi.kind');
+      const singleRow = rowOf('single.kind');
+      assert.match(multiRow.textContent, /agent_run, retrieval/,
+        '列表目标列按数组文本渲染（multi_target）');
+      const multiHistoryBtn = find(multiRow,
+        node => node.tag === 'button' && node.textContent === '历史');
+      assert.ok(multiHistoryBtn && multiHistoryBtn.handlers.click,
+        'history_version_count>1 提供可用历史入口（独立于 version_count）');
+      const singleHistoryBtn = find(singleRow,
+        node => node.tag === 'button' && node.textContent === '历史');
+      assert.ok(singleHistoryBtn && singleHistoryBtn.disabled && !singleHistoryBtn.handlers.click,
+        'history_version_count<=1 历史入口置灰');
+
+      // B2-2) 历史：仅传 definition_id（不传 target_kind），筛选后匹配数为 1
+      //       仍能打开包含全部版本的完整时间线，行内目标按数组文本渲染
+      listResult = { items: [
+        { definition_id: 'multi.kind', version: 'v2', metric_name: 'multi.kind',
+          target_kind: ['agent_run', 'retrieval'], method: 'deterministic',
+          usage: { online_enabled: false, revision: 1 } },
+        { definition_id: 'multi.kind', version: 'v1', metric_name: 'multi.kind',
+          target_kind: ['agent_run'], method: 'deterministic',
+          usage: { online_enabled: true, revision: 2 } },
+      ], next_cursor: null };
+      await multiHistoryBtn.handlers.click();
+      assert.deepEqual(JSON.parse(JSON.stringify(listParamsHistory.at(-1))),
+        { definition_id: 'multi.kind' }, '历史请求仅传 definition_id');
+      const evalHistoryBackdrop = () => find(body, node => typeof node.className === 'string'
+        && node.className.split(/\s+/).includes('modal-backdrop')
+        && /评估器历史 - multi\.kind/.test(node.textContent));
+      const historyModal = evalHistoryBackdrop();
+      assert.ok(historyModal, '历史 Modal 挂载');
+      const historyRows = findAll(find(historyModal, node => node.tag === 'table'),
+        node => node.tag === 'tr' && node.parentElement.tag === 'tbody');
+      assert.equal(historyRows.length, 2, '历史展示完整时间线（含最新匹配版本）');
+      assert.match(historyRows[0].textContent, /agent_run, retrieval/,
+        '历史行目标按数组文本渲染');
+      // 关闭历史弹窗，避免影响后续用例（× 直接整节点移除；底部「关闭」
+      // 走 currentBackdropOf，受 harness classList 桩限制，见 Part G 说明）
+      find(historyModal,
+        node => node.textContent === '×' && node.handlers.click).handlers.click();
+
+      // B2-3) 创建表单目标多选：选项由目录按方法/指标/输出联动推导；组合
+      //       变化时失效成员清除；无选择提交给出校验反馈；提交数组
+      api.getCapabilities = async () => ({ judge_configured: true, entries: [
+        { metric_name: 'm.num', method: 'deterministic',
+          target_kind: ['agent_run', 'retrieval'], output_type: 'number',
+          executable: true, judge_required: false, online_forbidden: false },
+        { metric_name: 'm.num', method: 'deterministic', target_kind: ['retrieval'],
+          output_type: 'score', executable: true, judge_required: false,
+          online_forbidden: false },
+        { metric_name: 'm.alt', method: 'deterministic', target_kind: ['kb_chunk'],
+          output_type: 'number', executable: true, judge_required: false,
+          online_forbidden: false },
+        { metric_name: 'm.txt', method: 'llm_judge', target_kind: ['agent_run'],
+          output_type: 'category', executable: false, judge_required: true,
+          online_forbidden: false },
+      ] });
+      await moduleApi.refresh(state('evaluators'));
+      await findButton('新建评估器').handlers.click();
+      const mtForm = find(body, node => node.tag === 'form');
+      assert.ok(mtForm, 'multi_target 新建表单打开');
+      const kindChecks = () => findAll(mtForm,
+        node => node.name === 'target_kind' && node.tag === 'input');
+      let kinds = kindChecks();
+      assert.deepEqual(kinds.map(c => c.value), ['agent_run', 'retrieval'],
+        '目标选项由目录按方法/指标/输出推导');
+      // 指标联动：切到 m.alt 后目标选项重建为 kb_chunk，切回 m.num 还原
+      // （动态区每次联动重建控件，须重新查找节点后再设值触发）
+      const metricOf = () => find(mtForm, node => node.name === 'metric_name');
+      assert.ok(metricOf() && metricOf().handlers.change, '指标变化须联动重建目标选项');
+      metricOf().value = 'm.alt';
+      await metricOf().handlers.change();
+      assert.deepEqual(kindChecks().map(c => c.value), ['kb_chunk'],
+        '指标变化联动重建目标选项');
+      metricOf().value = 'm.num';
+      await metricOf().handlers.change();
+      assert.deepEqual(kindChecks().map(c => c.value), ['agent_run', 'retrieval'],
+        '切回原指标还原目标选项');
+      kinds.forEach(c => { c.checked = true; });
+      await Promise.all(kinds.map(c => c.handlers.change()));
+      const mtOutput = find(mtForm, node => node.name === 'output_type');
+      assert.ok(mtOutput && mtOutput.handlers.change, '输出类型变化须联动重建目标选项');
+      mtOutput.value = 'score';
+      await mtOutput.handlers.change();
+      kinds = kindChecks();
+      assert.deepEqual(kinds.map(c => c.value), ['retrieval'],
+        '组合变化后目标选项按目录重新推导');
+      assert.equal(kinds[0].checked, true, '失效成员清除后合法成员保留勾选');
+      find(mtForm, node => node.name === 'definition_id').value = 'multi.new';
+      find(mtForm, node => node.name === 'version').value = 'v1';
+      // 无选择反馈：取消勾选后提交不得发请求
+      kinds[0].checked = false;
+      await kinds[0].handlers.change();
+      createdPayloads = [];
+      await mtForm.handlers.submit({ preventDefault() {} });
+      assert.equal(createdPayloads.length, 0, '未选择目标不得提交');
+      assert.match(body.textContent, /请至少选择一个目标类型/, '无选择给出校验反馈');
+      // 重新勾选提交：载荷目标为数组
+      kinds[0].checked = true;
+      await kinds[0].handlers.change();
+      await mtForm.handlers.submit({ preventDefault() {} });
+      assert.equal(createdPayloads.length, 1, '勾选目标后提交成功');
+      assert.deepEqual(JSON.parse(JSON.stringify(createdPayloads[0])), {
+        definition_id: 'multi.new', version: 'v1', metric_name: 'm.num',
+        target_kind: ['retrieval'], method: 'deterministic', output_type: 'score',
+      }, '提交目标为数组');
+    } finally {
+      api.listEvaluators = savedListEvaluators;
+      api.getCapabilities = savedCaps;
+      listResult = savedListResult;
+    }
+  }
 
   // -------------------------------------------------------------------------
   // Part C：annotations 视图（Task 12/spec 4.4 人工标注）
@@ -3624,6 +3790,31 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       await flush();
       assert.deepEqual(JSON.parse(JSON.stringify(listParamsHistory.at(-1))), { limit: 20 },
         '重新查询清空游标栈回首页');
+      // plan-261125 T7：旧格式游标（服务端游标格式版本 v=1 起返回 422
+      // protocol_invalid）——携带游标时自动恢复一次：清空游标栈、保留筛选，
+      // 立即重取首页，不渲染「重新查询」按钮
+      evalMethodFilter().value = 'deterministic';
+      await evalMethodFilter().handlers.change();
+      await flush();
+      listParamsHistory.length = 0;
+      api.listEvaluators = async params => {
+        listParamsHistory.push(params);
+        if (params.cursor) throw new Error('protocol_invalid');
+        return listResult;
+      };
+      await pagerBtn('下一页').handlers.click();
+      await flush();
+      assert.deepEqual(JSON.parse(JSON.stringify(listParamsHistory.at(-1))),
+        { limit: 20, method: 'deterministic' }, 'protocol_invalid 自动清栈并带原筛选重取首页');
+      assert.equal(findButton('重新查询', root), undefined, '自动恢复不渲染重新查询按钮');
+      assert.match(root.textContent, /eval-page1/, '恢复后渲染首页内容');
+      // 恢复仅执行一次：带游标失败触发一次重取；重取（无游标）仍失败时走
+      // 通用同页重试，不形成清栈循环
+      api.listEvaluators = async () => { throw new Error('protocol_invalid'); };
+      await pagerBtn('下一页').handlers.click();
+      await flush();
+      assert.match(root.textContent, /评估器列表加载失败/, '恢复仅一次：重取失败走通用重试');
+      assert.ok(findButton('重试', root), '无游标 protocol_invalid 保留同页重试');
       // 非游标 422（protocol_invalid 也用于参数校验）：不得走重新查询清栈分支
       api.listEvaluators = async () => { throw new Error('protocol_invalid'); };
       await moduleApi.refresh(state('evaluators'));
@@ -4487,6 +4678,12 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     srcMethod2.value = 'deterministic';
     srcMethod2.handlers.change();
     find(srcForm2, node => node.name === 'version').value = 'v9';
+    // plan-261125 T7：multi_target 多选——方法切到 deterministic 后来源的
+    // agent_run 成员失效被清除，不自动重选，须显式勾选目录兼容成员再提交
+    const kind2 = find(srcForm2, node => node.name === 'target_kind' && node.tag === 'input');
+    assert.ok(kind2 && !kind2.checked, '失效成员清除后不自动重选');
+    kind2.checked = true;
+    await kind2.handlers.change();
     createdPayloads = [];
     await srcForm2.handlers.submit({ preventDefault() {} });
     assert.equal(createdPayloads.length, 1, 'deterministic 合法提交');
@@ -4512,6 +4709,11 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     assert.equal(judgeModelInputOf(emptyForm).value, '', '无有效供给时预填留空');
     find(emptyForm, node => node.name === 'definition_id').value = 'judge.none';
     find(emptyForm, node => node.name === 'version').value = 'v1';
+    // plan-261125 T7：目标为多选控件，提交前须显式勾选
+    const emptyKind = find(emptyForm, node => node.name === 'target_kind' && node.tag === 'input');
+    assert.ok(emptyKind, 'llm_judge 表单提供目标多选控件');
+    emptyKind.checked = true;
+    await emptyKind.handlers.change();
     createdPayloads = [];
     await emptyForm.handlers.submit({ preventDefault() {} });
     assert.equal(createdPayloads.length, 1, '无供给留空可提交');
@@ -5508,6 +5710,19 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     '每个复选框 label 挂 evaluations-checkbox-label 对齐类');
   assert.match(kCss, /\.providers-form\s+\.evaluations-checkbox-label\s*\{[^}]*flex-direction:\s*row[^}]*align-items:\s*center/,
     'evaluations-checkbox-label 必须声明 row 方向 + align-items:center，且特异性覆盖 .providers-form label');
+  // 顺序合同：名称 span 在左、checkbox input 在右；点击 label 文本仍可切换
+  assert.ok(kItemLabels.every((node) => {
+    const kids = node.children;
+    return kids.length === 2
+      && kids[0].tag === 'span' && hasClassName(kids[0], 'evaluations-filter__label')
+      && kids[1].tag === 'input' && kids[1].type === 'checkbox';
+  }), '每个复选框项必须按「名称 span -> checkbox input」顺序渲染');
+  // 垂直对齐合同：名称撑满、checkbox 固定不伸缩且覆盖全局 input width:100%，
+  // grid 等宽两列下名称左缘与 checkbox 右缘各自成垂直线
+  assert.match(kCss, /\.evaluations-checkbox-label\s*>\s*\.evaluations-filter__label\s*\{[^}]*flex:\s*1\s+1\s+auto/,
+    '复选框名称 span 必须 flex:1 1 auto 撑满剩余宽度');
+  assert.match(kCss, /\.evaluations-checkbox-label\s*>\s*input\[type="checkbox"\]\s*\{[^}]*flex:\s*0\s+0\s+auto[^}]*width:\s*auto/,
+    'checkbox 必须固定不伸缩且 width:auto 覆盖全局 input width:100%');
 
   // K3) 保存：发出 patchConfig({patch:{...allowlist}, expected_version})，
   // 成功后关弹窗 + alertMessage + onSaved 重绘当前视图

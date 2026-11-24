@@ -16,9 +16,11 @@ import datetime
 import json
 import logging
 import uuid
+from dataclasses import replace
 from datetime import timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -32,10 +34,28 @@ from app.application.evaluation_worker import EvaluationWorker
 from app.config import Settings
 from app.infrastructure.evaluation.store import SQLiteEvaluationStore
 from app.main import (
+    _EvaluationJudgeDispatch,
     build_application_services,
     build_evaluation_services,
     create_app,
 )
+
+
+async def test_judge_dispatch_accepts_legacy_faithfulness_definition():
+    metric = "agent.answer_faithfulness"
+    current = next(
+        definition
+        for definition in EvaluationService.preset_definitions(None)
+        if definition.metric_name == metric and "agent_run" in definition.target_kind
+    )
+    legacy = replace(
+        current, definition_id="rag.faithfulness", metric_name="rag.faithfulness"
+    )
+    evaluator = AsyncMock()
+    dispatch = _EvaluationJudgeDispatch({metric: evaluator})
+
+    assert await dispatch.evaluate(legacy, None) == evaluator.evaluate.return_value
+    evaluator.evaluate.assert_awaited_once_with(replace(legacy, metric_name=metric), None)
 
 
 def _settings(
@@ -212,6 +232,45 @@ def test_enabled_policy_provider_reads_c_config(tmp_path: Path):
         _settings(disabled_dir, evaluation_enabled=True)
     )
     assert disabled.evaluation_capture._current_policy() is None
+
+
+def test_online_capture_respects_session_source_allowlist(tmp_path: Path, monkeypatch):
+    services = build_application_services(
+        _settings(
+            tmp_path,
+            evaluation_enabled=True,
+            evaluation_capture_enabled=True,
+            evaluation_sampling_rate=1.0,
+            evaluation_failure_sampling_rate=1.0,
+        )
+    )
+    capture = services.evaluation_capture
+    queued = []
+    monkeypatch.setattr(capture.queue, "put_nowait", lambda item: queued.append(item) or True)
+    for source in ("schedule", "feishu", None, "dashboard"):
+        capture.capture_agent_run(
+            subject_id=f"run-{source}",
+            session_id=f"session-{source}",
+            source=source,
+            query="test",
+            final_answer="test",
+            failed=source == "schedule",
+        )
+    assert [item.target.subject_id for item in queued] == ["run-dashboard"]
+
+    asyncio.run(services.evaluation_config_service.update(
+        {"evaluation_session_source_allowlist": ["schedule"]},
+        expected_version=0,
+        updated_by="test",
+    ))
+    capture.capture_agent_run(
+        subject_id="run-schedule-after-update",
+        session_id="session-schedule",
+        source="schedule",
+        query="test",
+        final_answer="test",
+    )
+    assert queued[-1].target.subject_id == "run-schedule-after-update"
 
 
 def test_enabled_worker_concurrency_from_settings(tmp_path: Path):
@@ -837,7 +896,7 @@ def test_judge_without_call_ceiling_fails_fast(tmp_path: Path):
 
 
 async def test_enabled_judge_injects_default_supply_resolver(tmp_path, monkeypatch, caplog):
-    """T4 组合根：5 个 LLMJudgeEvaluator 注入 default_supply_resolver。
+    """组合根为内置 LLMJudgeEvaluator 注入 default_supply_resolver。
 
     resolver 热读 evaluation_judge_provider_id（C 类 DB 覆盖）：
     - 无引用 -> None（回落构造 env 基线）；
@@ -857,7 +916,6 @@ async def test_enabled_judge_injects_default_supply_resolver(tmp_path, monkeypat
 
     by_metric = services.evaluation_worker._evaluator._by_metric
     assert set(by_metric) == set(JUDGE_EVALUATOR_FACTORIES)
-    assert len(by_metric) == 5
     assert all(isinstance(e, LLMJudgeEvaluator) for e in by_metric.values())
     resolvers = [e._default_supply_resolver for e in by_metric.values()]
     assert all(r is not None for r in resolvers)
@@ -1319,7 +1377,7 @@ def test_restart_backfill_preserves_disabled_usage(tmp_path: Path):
         definition_id="custom.metric",
         version="v1",
         metric_name="custom.metric",
-        target_kind="retrieval",
+        target_kind=("retrieval",),
         method="deterministic",
         required_fields=(),
         evidence_policy="snapshot",
@@ -2213,7 +2271,7 @@ async def test_worker_provider_supply_roundtrip_with_budget(tmp_path: Path):
         definition_id="agent.answer_correctness",
         version="v1",
         metric_name="agent.answer_correctness",
-        target_kind="agent_run",
+        target_kind=("agent_run",),
         method="llm_judge",
         required_fields=(),
         evidence_policy="snapshot",
@@ -2308,3 +2366,188 @@ async def test_worker_provider_supply_roundtrip_with_budget(tmp_path: Path):
     row_4 = await run_until_terminal(job_4)
     assert row_4["status"] == "succeeded"
     assert len(transport.calls) == 2
+
+
+def test_v9_reset_wiring_preserves_config_clears_history_and_replays_backfill(
+    tmp_path,
+):
+    """v9 升级接线（spec AC 3 + 部署约束）：真实旧账本（含 C 类配置覆盖
+    值、历史执行/场景行、usage 回填标记）经启动整体重置——store 判版
+    先于同库适配器（config/scenario/execution）与 worker 就绪（否则旧
+    历史不会清空）；evaluation_config 覆盖值保留，子适配器表重建为空且
+    迁移标记恢复；旧 usage 标记（1001）清除后注册成功再自动回填；二次
+    启动保留新注册记录与手工启停状态。"""
+    import sqlite3
+
+    from app.application.evaluation_service import definition_to_mapping
+    from app.domain.evaluation.config import EvaluationConfigOverrides
+    from app.domain.evaluation.models import EvaluatorDefinition
+    from app.infrastructure.evaluation.config_store import (
+        SqliteEvaluationConfigStore,
+    )
+    from app.infrastructure.evaluation.execution_store import (
+        SQLiteExecutionStore,
+    )
+    from app.infrastructure.evaluation.scenario_store import (
+        SQLiteScenarioResourceStore,
+    )
+
+    db_path = str(tmp_path / "evaluations.db")
+    store = SQLiteEvaluationStore(db_path)
+    service = EvaluationService(store)
+    # 旧账本历史：预设定义 + usage 回填标记（1001）+ 一行非预设定义
+    asyncio.run(service.register_preset_definitions(None))
+    asyncio.run(store.backfill_definition_usage_once(
+        updated_by="startup-migration"
+    ))
+    legacy = EvaluatorDefinition(
+        definition_id="legacy.metric",
+        version="v1",
+        metric_name="legacy.metric",
+        target_kind=("agent_run",),
+        method="deterministic",
+        required_fields=(),
+        evidence_policy="snapshot",
+        output_type="number",
+        range_or_categories=(0.0, 1.0),
+        direction="higher_is_better",
+        material_hash={},
+        judge_model=None,
+        judge_params={},
+        timeout_seconds=30,
+        budget=None,
+        ci_admissible=False,
+    )
+    asyncio.run(store.save_definition(definition_to_mapping(legacy)))
+    # 同库子适配器历史：执行队列与场景资源各一行（v9 重置清单内）
+    SQLiteExecutionStore(db_path)
+    SQLiteScenarioResourceStore(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO evaluation_executions (execution_id, request_key, "
+            "request_fingerprint, name, dataset_id, dataset_version, "
+            "dataset_hash, frozen_request_json, phase, report_json, "
+            "created_at, updated_at) VALUES ('exec-legacy', 'rk-1', 'fp-1', "
+            "'legacy', 'ds', 'v1', 'hash', '{}', 'queued', '{}', "
+            "'2026-11-01T00:00:00+00:00', '2026-11-01T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO evaluation_scenario_resources (resource_id, "
+            "business_key, fingerprint, execution_id, case_id, "
+            "resource_kind, release_order, release_rule, retention_rule, "
+            "state, created_at, updated_at) VALUES ('res-legacy', 'bk-1', "
+            "'fp-1', 'exec-legacy', 'case-1', 'session', 0, 'manual', "
+            "'keep', 'active', '2026-11-01T00:00:00+00:00', "
+            "'2026-11-01T00:00:00+00:00')"
+        )
+        conn.commit()
+    # C 类覆盖值（evaluation_config 与账本同库，重置保留）
+    config_store = SqliteEvaluationConfigStore(db_path)
+    asyncio.run(config_store.save(
+        EvaluationConfigOverrides(evaluation_worker_concurrency=3),
+        expected_version=0,
+        updated_by="manual",
+    ))
+    # 降版构造旧账本：保留 1001/1002/1003 数据标记，清除 schema 9 版本行
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "DELETE FROM evaluation_schema_migrations "
+            "WHERE version >= 9 AND version < 1000"
+        )
+        conn.execute("PRAGMA user_version = 8")
+        conn.commit()
+
+    with TestClient(create_app(_settings(tmp_path, evaluation_enabled=True))):
+        pass
+
+    def _rows(query: str):
+        conn = sqlite3.connect(db_path)
+        try:
+            return conn.execute(query).fetchall()
+        finally:
+            conn.close()
+
+    assert _read_wiring_user_version(db_path) == 9
+    # C 类覆盖值保留（evaluation_config 不在重置清单）
+    overrides = json.loads(
+        _rows("SELECT config_json FROM evaluation_config WHERE id = 1")[0][0]
+    )
+    assert overrides["evaluation_worker_concurrency"] == 3
+    # 旧历史清除：执行/场景表重建为空，旧定义与旧 usage 消失
+    assert _rows("SELECT COUNT(*) FROM evaluation_executions")[0][0] == 0
+    assert _rows("SELECT COUNT(*) FROM evaluation_scenario_resources")[0][0] == 0
+    assert _rows(
+        "SELECT COUNT(*) FROM evaluation_definitions "
+        "WHERE definition_id = 'legacy.metric'"
+    )[0][0] == 0
+    # 子适配器标记恢复（重开时由其自身 DDL 重新登记）
+    markers = {
+        row[0] for row in _rows(
+            "SELECT version FROM evaluation_schema_migrations"
+        )
+    }
+    assert {1001, 1002, 1003} <= markers
+    # 内建注册成功后回填重跑：自动定义启用，agent_run 预设为双目标数组
+    rows = asyncio.run(SQLiteEvaluationStore(db_path).list_definitions_with_usage())
+    by_key = {(r["definition_id"], r["version"]): r for r in rows}
+    assert by_key[("agent.task_success", "v1")]["usage"]["online_enabled"] is True
+    assert by_key[("feedback.helpful", "v1")]["usage"]["online_enabled"] is False
+    assert set(by_key[("agent.task_success", "v1")]["target_kind"]) == {
+        "agent_run", "experiment_item",
+    }
+
+    # 二次启动：手工启停与新注册记录保留
+    store2 = SQLiteEvaluationStore(db_path)
+    asyncio.run(store2.upsert_definition_usage(
+        "agent.task_success",
+        "v1",
+        online_enabled=False,
+        expected_revision=1,
+        updated_by="manual-operator",
+    ))
+    custom = EvaluatorDefinition(
+        definition_id="custom.metric",
+        version="v1",
+        metric_name="custom.metric",
+        target_kind=("retrieval",),
+        method="deterministic",
+        required_fields=(),
+        evidence_policy="snapshot",
+        output_type="number",
+        range_or_categories=(0.0, 1.0),
+        direction="higher_is_better",
+        material_hash={},
+        judge_model=None,
+        judge_params={},
+        timeout_seconds=30,
+        budget=None,
+        ci_admissible=False,
+    )
+    asyncio.run(
+        EvaluationService(store2).register_definition(custom)
+    )
+    with TestClient(create_app(_settings(tmp_path, evaluation_enabled=True))):
+        pass
+    rows = asyncio.run(
+        SQLiteEvaluationStore(db_path).list_definitions_with_usage()
+    )
+    by_key = {(r["definition_id"], r["version"]): r for r in rows}
+    assert by_key[("custom.metric", "v1")]["target_kind"] == ["retrieval"]
+    assert (
+        by_key[("agent.task_success", "v1")]["usage"]["online_enabled"] is False
+    )
+    assert (
+        by_key[("agent.task_success", "v1")]["usage"]["updated_by"]
+        == "manual-operator"
+    )
+    assert by_key[("kb.recall_at_5", "v1")]["usage"]["online_enabled"] is True
+
+
+def _read_wiring_user_version(db_path: str) -> int:
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+    finally:
+        conn.close()

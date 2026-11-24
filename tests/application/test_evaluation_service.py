@@ -35,6 +35,7 @@ from app.application.evaluation_service import (
     SubmitFeedbackRequest,
     SubmitSampleRequest,
     definition_from_mapping,
+    definition_to_mapping,
     job_idempotency_key,
 )
 from app.domain.evaluation.errors import (
@@ -142,7 +143,7 @@ def make_definition(definition_id: str, version: str = "v1"):
         definition_id=definition_id,
         version=version,
         metric_name=definition_id,
-        target_kind="retrieval",
+        target_kind=("retrieval",),
         method="deterministic",
         required_fields=(),
         evidence_policy="snapshot",
@@ -226,6 +227,7 @@ class TestSubmitSample:
             "definition_id": "kb.context_relevance",
             "version": "v1",
             "metric_name": "kb.context_relevance",
+            "target_kind": "retrieval",
         })
         service = make_service(store)
         outcome = await service.submit_sample(
@@ -264,6 +266,7 @@ class TestSubmitSample:
             "definition_id": "kb.context_relevance",
             "version": "v1",
             "metric_name": "kb.context_relevance",
+            "target_kind": "retrieval",
         })
         service = make_service(store)
         outcome = await service.submit_sample(
@@ -289,6 +292,7 @@ class TestSubmitSample:
                 "definition_id": definition_id,
                 "version": "v1",
                 "metric_name": definition_id,
+                "target_kind": "retrieval",
             })
         await service.submit_sample(
             make_sample_request(
@@ -321,6 +325,7 @@ class TestSubmitSample:
             "definition_id": "kb.context_relevance",
             "version": "v1",
             "metric_name": "kb.context_relevance",
+            "target_kind": "retrieval",
         })
         service = make_service(store)
         capture = await service.submit_sample(
@@ -348,6 +353,7 @@ class TestSubmitSample:
             "definition_id": "kb.context_relevance",
             "version": "v1",
             "metric_name": "kb.context_relevance",
+            "target_kind": "retrieval",
         })
         service = make_service(store)
         trace_id = "a" * 32
@@ -658,7 +664,7 @@ class TestFeedbackHelpfulDefinition:
         row = await store.get_definition("feedback.session_helpful", "v1")
         assert row["metric_name"] == "feedback.session_helpful"
         definition = definition_from_mapping(row["definition"])
-        assert definition.target_kind == "session_feedback"
+        assert definition.target_kind == ("session_feedback",)
         assert definition.method == "human"
         assert definition.output_type == "boolean"
 
@@ -1273,6 +1279,7 @@ class TestCancel:
             "definition_id": "kb.context_relevance",
             "version": "v1",
             "metric_name": "kb.context_relevance",
+            "target_kind": "retrieval",
         })
         # running job（直接经 store 构造）
         running_sample = await store.save_sample({
@@ -1488,62 +1495,42 @@ class TestRecordProducerStateContract:
 
 
 async def test_preset_definitions_shapes(store):
-    """#1：spec 8 正式指标预设定义形状——11 个（6 deterministic + 5
-    judge，plan T3 新增 agent.scenario_assertions/scenario_quality），
-    target_kind / method / judge 字段与目录一致。"""
+    """预设定义的方法、Judge 配置与输出类型与目录一致（目标成员关系
+    与无镜像正本由 multi_target 用例锁定）。"""
     defs = EvaluationService.preset_definitions("judge-model-a")
-    # 11 正式 + 7 experiment_item variant（agent_run 预设镜像，同 metric
-    # 名、版本域 experiment-v1；24 项三方审阅 #1）
-    assert len(defs) == 20
-    by_id = {(d.definition_id, d.version): d for d in defs}
-    assert len(by_id) == 20
-    defs_v1 = {d.definition_id: d for d in defs if d.version == "v1"}
-    variants = [d for d in defs if d.version == "experiment-v1"]
-    assert {d.definition_id for d in variants} == {
-        "agent.task_success",
-        "agent.tool_contract",
-        "agent.scenario_assertions",
-        "agent.answer_correctness",
-        "agent.answer_relevance",
-        "rag.faithfulness",
-        "agent.scenario_quality",
-    }
-    for variant in variants:
-        base = defs_v1[variant.definition_id]
-        assert variant.target_kind == "experiment_item"
-        assert variant.metric_name == base.metric_name
-        assert variant.method == base.method
-        assert variant.judge_model == base.judge_model
+    assert len(defs) == 13
+    by_id = {d.definition_id: d for d in defs if d.version == "v1"}
     deterministic = {
-        "agent.task_success": "agent_run",
-        "agent.tool_contract": "agent_run",
-        "agent.scenario_assertions": "agent_run",
-        "kb.recall_at_5": "retrieval",
-        "kb.ndcg_at_5": "retrieval",
-        "kb.mrr_at_5": "retrieval",
+        "agent.task_success": "boolean",
+        "agent.tool_contract": "boolean",
+        "agent.scenario_assertions": "boolean",
+        "kb.recall_at_5": "number",
+        "kb.ndcg_at_5": "number",
+        "kb.mrr_at_5": "number",
     }
-    for definition_id, kind in deterministic.items():
-        d = defs_v1[definition_id]
+    for definition_id, output_type in deterministic.items():
+        d = by_id[definition_id]
         assert d.method == "deterministic"
-        assert d.target_kind == kind
+        assert d.output_type == output_type
         assert d.judge_model is None
     judges = {
-        "agent.answer_correctness": "agent_run",
-        "agent.answer_relevance": "agent_run",
-        "rag.faithfulness": "agent_run",
-        "agent.scenario_quality": "agent_run",
-        "kb.context_relevance": "retrieval",
+        "agent.answer_correctness",
+        "agent.answer_relevance",
+        "agent.answer_completeness",
+        "agent.answer_faithfulness",
+        "agent.scenario_quality",
+        "kb.context_relevance",
     }
-    for definition_id, kind in judges.items():
-        d = defs_v1[definition_id]
+    for definition_id in judges:
+        d = by_id[definition_id]
         assert d.method == "llm_judge"
-        assert d.target_kind == kind
         assert d.judge_model == "judge-model-a"
     # T4：judge_model=None（Judge 未配置）也注册 llm_judge 预设——
     # 定义跟随组合根默认供给，Provider 就绪后即可执行（不再注册即死条目）
     no_judge = EvaluationService.preset_definitions(None)
-    assert len(no_judge) == 20
     no_judge_judges = [d for d in no_judge if d.method == "llm_judge"]
+    # None 与显式 judge_model 同为 13 条正本（数量全集锁定）
+    assert len(no_judge) == 13
     assert no_judge_judges
     assert all(d.judge_model is None for d in no_judge_judges)
 
@@ -1551,18 +1538,40 @@ async def test_preset_definitions_shapes(store):
 async def test_preset_model_change_registers_new_versions_without_overwrite(store):
     service = EvaluationService(store, enabled=True)
     await service.register_preset_definitions("judge-original")
-    original = await store.get_definition("agent.answer_correctness", "v1")
+    original = await store.get_definition("agent.answer_relevance", "v1")
     await service.register_preset_definitions("judge-new")
-    unchanged = await store.get_definition("agent.answer_correctness", "v1")
+    unchanged = await store.get_definition("agent.answer_relevance", "v1")
     assert unchanged["definition_hash"] == original["definition_hash"]
-    definitions = await store.list_definitions(target_kind="experiment_item")
-    candidates = [row for row in definitions if row["definition_id"] == "agent.answer_correctness"]
+    definitions = await store.list_definitions(target_kind="agent_run")
+    candidates = [row for row in definitions if row["definition_id"] == "agent.answer_relevance"]
     assert len(candidates) == 2
-    new = await store.get_definition("agent.answer_correctness", next(row["version"] for row in candidates if row["version"] != "experiment-v1"))
+    new_version = next(row["version"] for row in candidates if row["version"] != "v1")
+    # 顺序整数版本规则（v{n} = 既有最大整数后缀 + 1），不再用 hash 后缀
+    assert new_version == "v2"
+    new = await store.get_definition("agent.answer_relevance", new_version)
     assert new["definition"]["judge_model"] == "judge-new"
+    # 二次内容变更：顺序推进到 v3；同内容重放不新增行
+    await service.register_preset_definitions("judge-newer")
+    candidates = [row for row in await store.list_definitions(target_kind="agent_run") if row["definition_id"] == "agent.answer_relevance"]
+    assert {row["version"] for row in candidates} == {"v1", "v2", "v3"}
+    v3 = await store.get_definition("agent.answer_relevance", "v3")
+    assert v3["definition"]["judge_model"] == "judge-newer"
     before = len(await store.list_definitions())
     await service.register_preset_definitions("judge-new")
+    await service.register_preset_definitions("judge-newer")
     assert len(await store.list_definitions()) == before
+
+
+def test_next_preset_version_integer_sequential():
+    """顺序整数版本规则：空/仅 v1 -> v2；多版本取最大整数后缀 + 1；
+    非整数版本（历史 hash 后缀残留）不参与分配。"""
+    assert EvaluationService._next_preset_version([]) == "v2"
+    assert EvaluationService._next_preset_version(["v1"]) == "v2"
+    assert EvaluationService._next_preset_version(["v1", "v3", "v2"]) == "v4"
+    assert EvaluationService._next_preset_version(
+        ["v1", "v1-abc123def4567890"]
+    ) == "v2"
+    assert EvaluationService._next_preset_version(["v10", "v2"]) == "v11"
 
 
 async def test_register_preset_definitions_follow_default_then_provider(store):
@@ -1571,21 +1580,24 @@ async def test_register_preset_definitions_follow_default_then_provider(store):
     得到稳定版本（定义不可变约束）。"""
     service = make_service(store)
     await service.register_preset_definitions(None)
-    follow = await store.get_definition("agent.answer_correctness", "v1")
+    follow = await store.get_definition("agent.answer_relevance", "v1")
     assert follow["definition"]["judge_model"] is None
     # Provider 就绪：新模型注册为独立版本，旧定义原样保留
     await service.register_preset_definitions("provider-model-1")
-    unchanged = await store.get_definition("agent.answer_correctness", "v1")
+    unchanged = await store.get_definition("agent.answer_relevance", "v1")
     assert unchanged["definition"]["judge_model"] is None
     definitions = await store.list_definitions(target_kind="agent_run")
     candidates = [
         row for row in definitions
-        if row["definition_id"] == "agent.answer_correctness"
+        if row["definition_id"] == "agent.answer_relevance"
     ]
     assert len(candidates) == 2
+    new_version = next(
+        row["version"] for row in candidates if row["version"] != "v1"
+    )
+    assert new_version == "v2"
     new = await store.get_definition(
-        "agent.answer_correctness",
-        next(row["version"] for row in candidates if row["version"] != "v1"),
+        "agent.answer_relevance", new_version,
     )
     assert new["definition"]["judge_model"] == "provider-model-1"
 
@@ -1604,11 +1616,11 @@ async def test_register_preset_definitions_idempotent(store):
     assert agent_usage is None  # human 定义不经预设注册路径
     assert await service.definitions_for_target("agent_run") == ()
 
-    # 显式启用后按目标种类展开
+    # 显式启用后按目标种类展开（T3：双目标正本 v1，无 experiment-v* 镜像）
     for def_id, version in (
         ("agent.answer_relevance", "v1"),
-        ("rag.faithfulness", "v1"),
-        ("agent.task_success", "experiment-v1"),
+        ("agent.answer_faithfulness", "v1"),
+        ("agent.task_success", "v1"),
     ):
         usage = await store.get_definition_usage(def_id, version)
         await store.upsert_definition_usage(
@@ -1619,13 +1631,13 @@ async def test_register_preset_definitions_idempotent(store):
     agent_ids = {
         k.definition_id for k in await service.definitions_for_target("agent_run")
     }
-    assert {"agent.answer_relevance", "rag.faithfulness"} <= agent_ids
+    assert {"agent.answer_relevance", "agent.answer_faithfulness"} <= agent_ids
     assert "feedback.helpful" not in agent_ids  # human 不展开作业
     experiment_ids = {
         (k.definition_id, k.definition_version)
         for k in await service.definitions_for_target("experiment_item")
     }
-    assert ("agent.task_success", "experiment-v1") in experiment_ids
+    assert ("agent.task_success", "v1") in experiment_ids
 
     # 幂等重放：同版本同内容不 409，且已启用状态不被复活（不重置 usage）
     await service.register_preset_definitions("judge-model-a")
@@ -1668,3 +1680,373 @@ async def test_feedback_reuse_only_when_latest_revision(store):
     replay = await service.submit_feedback("dashboard", request)
     assert replay.reused is True
     assert replay.revision == 3
+
+
+# ---------------------------------------------------------------------------
+# 多值 target_kind 定义映射（T1：definition_to/from_mapping 数组契约）
+# ---------------------------------------------------------------------------
+
+
+class TestDefinitionMappingMultiTarget:
+    def _multi_definition(self):
+        from dataclasses import replace
+
+        return replace(
+            make_definition("kb.mixed", "v1"),
+            target_kind=("session_feedback", "agent_run"),
+        )
+
+    def test_multi_target_to_mapping_outputs_sorted_array(self):
+        mapping = definition_to_mapping(self._multi_definition())
+        assert mapping["target_kind"] == ["agent_run", "session_feedback"]
+
+    def test_multi_target_mapping_round_trip(self):
+        from dataclasses import replace
+
+        multi = self._multi_definition()
+        restored = definition_from_mapping(definition_to_mapping(multi))
+        assert restored == multi
+
+    def test_multi_target_reorder_hash_stable(self):
+        """target_kind 数组重排在还原后哈希一致（域 VO 字典序规范化）。"""
+        from dataclasses import replace
+
+        from app.application.evaluation_calibration import (
+            calibration_definition_hash,
+        )
+
+        definition = make_definition("kb.mixed", "v1")
+        first = replace(
+            definition, target_kind=("session_feedback", "agent_run")
+        )
+        second = replace(
+            definition, target_kind=("agent_run", "session_feedback")
+        )
+        assert first == second
+        assert (
+            calibration_definition_hash(first)
+            == calibration_definition_hash(second)
+        )
+
+    def test_multi_target_mapping_rejects_plain_string(self):
+        mapping = definition_to_mapping(make_definition("kb.mixed", "v1"))
+        mapping["target_kind"] = "agent_run"
+        with pytest.raises(EvaluationValidationError):
+            definition_from_mapping(mapping)
+
+    def test_multi_target_mapping_rejects_empty_array(self):
+        mapping = definition_to_mapping(make_definition("kb.mixed", "v1"))
+        mapping["target_kind"] = []
+        with pytest.raises(EvaluationValidationError):
+            definition_from_mapping(mapping)
+
+    def test_multi_target_mapping_rejects_unknown_member(self):
+        mapping = definition_to_mapping(make_definition("kb.mixed", "v1"))
+        mapping["target_kind"] = ["agent_run", "experiment"]
+        with pytest.raises(EvaluationValidationError):
+            definition_from_mapping(mapping)
+
+
+# ---------------------------------------------------------------------------
+# T3 预设多目标正本与显式绑定（multi_target：消除 experiment-v* 镜像副本）
+# ---------------------------------------------------------------------------
+
+
+async def _enable_usage(store, definition_id: str, version: str) -> None:
+    usage = await store.get_definition_usage(definition_id, version)
+    await store.upsert_definition_usage(
+        definition_id,
+        version,
+        online_enabled=True,
+        expected_revision=usage["revision"] if usage else 0,
+        updated_by="test",
+    )
+
+
+def _ledger_row_counts(store) -> dict[str, int]:
+    """直读账本计数（拒绝写入门禁：错目标不得落任何样本/作业/反馈）。"""
+    import sqlite3
+
+    with sqlite3.connect(store.path) as conn:
+        tables = (
+            "evaluation_samples",
+            "evaluation_jobs",
+            "evaluation_feedback",
+            "evaluation_results",
+        )
+        return {
+            name: conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+            for name in tables
+        }
+
+
+class TestPresetMultiTarget:
+    async def test_preset_definitions_multi_target_no_mirror(self):
+        """agent.* 预设以双目标正本注册，不再派生 experiment-v* 镜像版本；
+        kb.* 仅 retrieval；scenario_quality v1/v2 各自证据槽不动。"""
+        defs = EvaluationService.preset_definitions("judge-model-a")
+        by_id: dict[str, list] = {}
+        for definition in defs:
+            by_id.setdefault(definition.definition_id, []).append(definition)
+        dual = ("agent_run", "experiment_item")
+        for definition_id in (
+            "agent.task_success",
+            "agent.tool_contract",
+            "agent.scenario_assertions",
+            "agent.answer_relevance",
+            "agent.answer_faithfulness",
+        ):
+            v1 = next(
+                d for d in by_id[definition_id] if d.version == "v1"
+            )
+            assert v1.target_kind == dual
+        # correctness/completeness 依赖参考答案（线上快照无 reference
+        # 槽）：仅 experiment_item，不声明线上目标
+        for definition_id in (
+            "agent.answer_correctness",
+            "agent.answer_completeness",
+        ):
+            v1 = next(
+                d for d in by_id[definition_id] if d.version == "v1"
+            )
+            assert v1.target_kind == ("experiment_item",)
+        # scenario_quality：v1/v2 双目标正本，证据槽各自保留
+        v1 = next(
+            d for d in by_id["agent.scenario_quality"] if d.version == "v1"
+        )
+        v2 = next(
+            d for d in by_id["agent.scenario_quality"] if d.version == "v2"
+        )
+        assert v1.target_kind == dual
+        assert v2.target_kind == dual
+        assert v1.required_fields == ("turns",)
+        assert v2.required_fields == ("turns", "scenario_evidence")
+        for definition_id in (
+            "kb.recall_at_5",
+            "kb.ndcg_at_5",
+            "kb.mrr_at_5",
+            "kb.context_relevance",
+        ):
+            v1 = next(
+                d for d in by_id[definition_id] if d.version == "v1"
+            )
+            assert v1.target_kind == ("retrieval",)
+        # 无镜像：13 个正本版本，无 experiment-* 版本域
+        assert len(defs) == 13
+        assert len({(d.definition_id, d.version) for d in defs}) == 13
+        assert not any(
+            d.version.startswith("experiment-") for d in defs
+        )
+
+    async def test_register_preset_multi_target_no_mirror_rows(self, store):
+        """启动注册后：experiment_item 成员查询命中正本版本，账本无
+        experiment-v* 行，agent_run 与 experiment_item 命中同一批版本。"""
+        service = make_service(store)
+        await service.register_preset_definitions("judge-model-a")
+        exp_rows = await store.list_definitions(
+            target_kind="experiment_item"
+        )
+        by_id = {row["definition_id"]: row for row in exp_rows}
+        assert by_id["agent.task_success"]["version"] == "v1"
+        assert by_id["agent.answer_correctness"]["version"] == "v1"
+        assert by_id["agent.scenario_quality"]["version"] == "v2"
+        agent_pairs = {
+            (row["definition_id"], row["version"])
+            for row in await store.list_definitions(target_kind="agent_run")
+        }
+        exp_pairs = {
+            (row["definition_id"], row["version"]) for row in exp_rows
+        }
+        # correctness/completeness 仅 experiment_item：agent_run 命中集
+        # 是实验命中集去掉这两个依赖参考答案的定义
+        reference_only = {"agent.answer_correctness", "agent.answer_completeness"}
+        assert agent_pairs == {
+            (definition_id, version)
+            for definition_id, version in exp_pairs
+            if definition_id not in reference_only
+        }
+        assert not any(
+            row["version"].startswith("experiment-")
+            for row in await store.list_definitions()
+        )
+
+    async def test_definitions_for_target_multi_target_mixed_expansion(
+        self, store
+    ):
+        """线上展开：同指标多启用版本都返回且顺序稳定；停用版本、human
+        定义、缺 usage 行的定义均不展开；agent_run 与 experiment_item
+        对双目标正本展开同一批版本。"""
+        service = make_service(store)
+        await service.register_preset_definitions("judge-model-a")
+        await service.register_preset_definitions("judge-model-b")
+        # 同指标两个启用版本（v1 与 Judge 变更产生的稳定后缀版本）；
+        # answer_relevance 为双目标正本（correctness/completeness 仅
+        # experiment_item，不再出现在 agent_run 命中集）
+        candidates = [
+            row
+            for row in await store.list_definitions(target_kind="agent_run")
+            if row["definition_id"] == "agent.answer_relevance"
+        ]
+        assert len(candidates) == 2
+        for row in candidates:
+            await _enable_usage(store, row["definition_id"], row["version"])
+        # human 定义即使启用也不展开；双目标定义缺 usage 行不展开
+        await service.register_feedback_helpful_definition()
+        await _enable_usage(store, "feedback.helpful", "v1")
+        await store.save_definition({
+            "definition_id": "agent.multi_probe",
+            "version": "v1",
+            "metric_name": "agent.multi_probe",
+            "target_kind": ["agent_run", "experiment_item"],
+            "method": "deterministic",
+        })
+        agent_keys = await service.definitions_for_target("agent_run")
+        exp_keys = await service.definitions_for_target("experiment_item")
+        assert agent_keys == exp_keys
+        assert all(
+            key.definition_id == "agent.answer_relevance"
+            for key in agent_keys
+        )
+        versions = [key.definition_version for key in agent_keys]
+        assert len(versions) == 2
+        assert versions == sorted(versions)
+
+    async def test_submit_sample_multi_target_rejects_wrong_target(
+        self, store
+    ):
+        """显式绑定校验：定义不含样本实际目标时整体拒绝，任何对应记录
+        写入前生效（无样本、无作业落账）。"""
+        service = make_service(store)
+        await store.save_definition({
+            "definition_id": "agent.multi_probe",
+            "version": "v1",
+            "metric_name": "agent.multi_probe",
+            "target_kind": ["agent_run", "experiment_item"],
+            "method": "deterministic",
+        })
+        with pytest.raises(
+            EvaluationValidationError,
+            match="定义 agent.multi_probe@v1 不适用于目标 session_feedback",
+        ):
+            await service.submit_sample(make_sample_request(
+                target=make_target(
+                    service="n-agent",
+                    kind="session_feedback",
+                    subject_id="sess-1",
+                    retrieval_id=None,
+                ),
+                definitions=(DefinitionKey("agent.multi_probe", "v1"),),
+            ))
+        assert _ledger_row_counts(store) == {
+            "evaluation_samples": 0,
+            "evaluation_jobs": 0,
+            "evaluation_feedback": 0,
+            "evaluation_results": 0,
+        }
+        # 正目标绑定不受影响：成员命中的定义正常展开作业
+        outcome = await service.submit_sample(make_sample_request(
+            target=make_target(
+                service="n-agent",
+                kind="agent_run",
+                subject_id="run-1",
+                retrieval_id=None,
+            ),
+            definitions=(DefinitionKey("agent.multi_probe", "v1"),),
+        ))
+        assert len(outcome.job_ids) == 1
+
+    async def test_submit_sample_multi_target_batch_all_or_nothing(
+        self, store
+    ):
+        """批量绑定：匹配项在前、不匹配项在后，任一不匹配则整体拒绝，
+        先校验完整定义引用批次再首次写账（无样本、无作业落账）。"""
+        service = make_service(store)
+        await store.save_definition({
+            "definition_id": "kb.multi_hit",
+            "version": "v1",
+            "metric_name": "kb.multi_hit",
+            "target_kind": ["retrieval"],
+            "method": "deterministic",
+        })
+        await store.save_definition({
+            "definition_id": "agent.multi_miss",
+            "version": "v1",
+            "metric_name": "agent.multi_miss",
+            "target_kind": ["agent_run"],
+            "method": "deterministic",
+        })
+        with pytest.raises(
+            EvaluationValidationError,
+            match="定义 agent.multi_miss@v1 不适用于目标 retrieval",
+        ):
+            await service.submit_sample(make_sample_request(
+                definitions=(
+                    DefinitionKey("kb.multi_hit", "v1"),
+                    DefinitionKey("agent.multi_miss", "v1"),
+                ),
+            ))
+        assert _ledger_row_counts(store)["evaluation_samples"] == 0
+        assert _ledger_row_counts(store)["evaluation_jobs"] == 0
+        # 去掉不匹配项后同一请求正常落账
+        outcome = await service.submit_sample(make_sample_request(
+            definitions=(DefinitionKey("kb.multi_hit", "v1"),),
+        ))
+        assert len(outcome.job_ids) == 1
+
+    async def test_submit_feedback_multi_target_rejects_wrong_target(
+        self, store
+    ):
+        """人评显式绑定：定义不含反馈目标时拒绝（两条内建人评各自原
+        目标），无 feedback/result 落账。"""
+        service = make_service(store)
+        await service.register_feedback_helpful_definition()
+        await service.register_session_feedback_helpful_definition()
+        with pytest.raises(
+            EvaluationValidationError,
+            match="定义 feedback.helpful@v1 不适用于目标 session_feedback",
+        ):
+            await service.submit_feedback("dashboard", make_feedback_request(
+                target=make_target(
+                    service="n-agent",
+                    kind="session_feedback",
+                    subject_id="sess-1",
+                    retrieval_id=None,
+                ),
+            ))
+        with pytest.raises(
+            EvaluationValidationError,
+            match="定义 feedback.session_helpful@v1 不适用于目标 agent_run",
+        ):
+            await service.submit_feedback("dashboard", make_feedback_request(
+                definition_id="feedback.session_helpful",
+            ))
+        counts = _ledger_row_counts(store)
+        assert counts["evaluation_feedback"] == 0
+        assert counts["evaluation_results"] == 0
+
+    async def test_submit_feedback_multi_target_rejects_wrong_target_replay(
+        self, store
+    ):
+        """幂等复用前同样校验成员契约：携带已有 request_key 的错目标
+        重放按校验错误拒绝，不走复用也不落新账。"""
+        service = make_service(store)
+        await service.register_feedback_helpful_definition()
+        first = await service.submit_feedback(
+            "dashboard", make_feedback_request(request_key="k-mt")
+        )
+        assert first.reused is False
+        with pytest.raises(
+            EvaluationValidationError,
+            match="定义 feedback.helpful@v1 不适用于目标 session_feedback",
+        ):
+            await service.submit_feedback(
+                "dashboard", make_feedback_request(
+                    request_key="k-mt",
+                    target=make_target(
+                        service="n-agent",
+                        kind="session_feedback",
+                        subject_id="sess-1",
+                        retrieval_id=None,
+                    ),
+                )
+            )

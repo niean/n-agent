@@ -31,16 +31,24 @@ from pathlib import Path
 import pytest
 
 import app.infrastructure.evaluation.store as _evaluation_store_module
-from app.domain.evaluation.errors import EvaluationBudgetExhaustedError
+from app.domain.evaluation.errors import (
+    EvaluationBudgetExhaustedError,
+    EvaluationStoreError,
+)
 from app.domain.evaluation.models import EvaluationValidationError
 from app.domain.evaluation.ports import EvaluationStore
 from app.domain.evaluation.state import IllegalEvaluationTransition
+from app.infrastructure.evaluation.execution_store import SQLiteExecutionStore
+from app.infrastructure.evaluation.scenario_store import (
+    SQLiteScenarioResourceStore,
+)
 from app.infrastructure.evaluation.store import (
     SQLiteEvaluationStore,
     EvaluationConflictError,
     EvaluationLeaseError,
     EvaluationNotFoundError,
     EvaluationStaleSequenceError,
+    _hash_mapping,
 )
 from tests.infrastructure.evaluation._degraded_helpers import (
     drop_feedback_thread_indexes,
@@ -2244,10 +2252,11 @@ def _result_row_count(db_path, provenance: str) -> int:
         ).fetchone()[0]
 
 
-async def test_schema_v4_migration_rebuilds_results_preserving_rows(tmp_path):
-    """T8 v3->v4 迁移：v3 results 表（provenance 仅 automatic/human、无
-    explanation 列）重开时幂等重建——旧行保留、新 provenance 值可写入、
-    explanation 列存在、索引/触发器重立、版本推进且迁移行恰一条。"""
+async def test_v9_reset_rebuilds_results_table_from_legacy_shape(tmp_path):
+    """v9 升级重置：v3 形态 results 表（provenance 仅 automatic/human、
+    无 explanation 列、含历史行）重开时按旧账本整体重置——历史清空、
+    新表形态（CHECK 扩展 + explanation 列）就位、索引/触发器重立、
+    版本推进到当前版本（v10）且迁移日志恰一条、重开幂等。"""
     db_path = tmp_path / "evaluations.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(str(db_path)) as conn:
@@ -2264,7 +2273,6 @@ async def test_schema_v4_migration_rebuilds_results_preserving_rows(tmp_path):
 
     store = SQLiteEvaluationStore(str(db_path))
 
-    # T18 起 SCHEMA_VERSION=5（v4 -> v5 增列迁移与 v4 重建链式幂等）
     assert _read_user_version(db_path) == store.SCHEMA_VERSION
     with sqlite3.connect(str(db_path)) as conn:
         conn.row_factory = sqlite3.Row
@@ -2295,11 +2303,9 @@ async def test_schema_v4_migration_rebuilds_results_preserving_rows(tmp_path):
         )
     }
     assert "trg_evaluation_results_no_update" in triggers
-    # 旧行保留
-    legacy = await store.load_result("r-legacy")
-    assert legacy["provenance"] == "automatic"
-    assert legacy["typed_value"] == 0.9
-    # 新 provenance 值可写入；重开幂等（再开一次不重复迁移）
+    # v9 重置：旧账本历史清空
+    assert _result_row_count(db_path, "automatic") == 0
+    # 新 provenance 值可写入；重开幂等（再开一次不重复重置）
     await store.save_result(
         _automatic_result_payload(provenance="calibration")
     )
@@ -2433,15 +2439,16 @@ class TestCalibrationReportsT8:
         )
 
 
-async def test_concurrent_v4_migration_all_succeed(tmp_path):
-    """并发首启 v3 -> v4 迁移不竞态：results 表重建（CHECK 扩展 +
-    explanation 列）在 BEGIN IMMEDIATE 内串行化，并发构造 store 全部
-    成功、旧行保留恰一份、迁移日志只记当前版本一条。"""
+async def test_concurrent_v9_reset_all_succeed(tmp_path):
+    """并发首启旧账本（v3 形态 results 表 + 历史行）重置不竞态：重置在
+    BEGIN IMMEDIATE 内串行化，并发构造 store 全部成功、旧账本只清一次、
+    迁移日志只记当前版本一条。"""
     import threading
 
     db_path = tmp_path / "v3-concurrent.db"
-    # 构造 v3 形态库：现版本建库后将 results 表降级为 v3 DDL（无
-    # explanation 列、provenance 仅 automatic/human）并回插一行旧行
+    # 构造旧账本：现版本建库后将 results 表降级为 v3 DDL（无
+    # explanation 列、provenance 仅 automatic/human）、回插一行旧行并
+    # 降版本标记，模拟未升级的旧库
     store = SQLiteEvaluationStore(str(db_path))
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute("DROP TABLE evaluation_results")
@@ -2454,6 +2461,10 @@ async def test_concurrent_v4_migration_all_succeed(tmp_path):
             "'value', '0.9', 'e', '2026-11-10T00:00:00+00:00', "
             "'2026-11-10T00:00:00+00:00')"
         )
+        conn.execute(
+            "DELETE FROM evaluation_schema_migrations WHERE version >= 9"
+        )
+        conn.execute("PRAGMA user_version = 8")
         conn.commit()
     assert "explanation" not in {
         r[1] for r in sqlite3.connect(str(db_path)).execute(
@@ -2496,32 +2507,31 @@ async def test_concurrent_v4_migration_all_succeed(tmp_path):
         "SELECT COUNT(*) AS n FROM evaluation_schema_migrations"
     ).fetchone()["n"]
     check_conn.close()
-    # explanation 列只加一次（表重建一次），CHECK 含新 provenance 值
+    # explanation 列只出现一次（表重建一次），CHECK 含新 provenance 值
     assert columns.count("explanation") == 1
     assert "'calibration'" in sql and "'self_judge'" in sql
-    # 旧行保留恰一份，无重复拷贝
-    assert legacy_rows == 1
-    assert total_rows == 1
+    # v9 重置：旧账本历史清空，无重复重建
+    assert legacy_rows == 0
+    assert total_rows == 0
     # 迁移日志只记当前版本一条（沿用既有单行 baseline 行为）
     assert versions == 1
     assert _read_user_version(db_path) == SQLiteEvaluationStore.SCHEMA_VERSION
 
 
-async def test_schema_v7_migration_adds_evaluation_trace_columns(tmp_path):
-    """v6 -> v7 迁移：results 表（无 evaluation_trace_id/span_id 列）与
-    samples 表（无 cohort 列）重开时幂等增列——旧行 NULL/空串、版本推进
-    且迁移日志收敛到当前版本。"""
+async def test_v9_reset_recreates_legacy_tables_with_current_columns(tmp_path):
+    """v9 升级重置：降级形态的 results/samples 表（缺 evaluation_trace_id/
+    span_id、cohort 列）+ 历史行 + user_version < 9 重开时按旧账本整体
+    重置——历史清空、当前列形态就位、迁移日志收敛到当前版本。"""
     import sqlite3
 
     db_path = tmp_path / "evaluations.db"
     store = SQLiteEvaluationStore(str(db_path))
-    result_id = await store.save_result(
+    await store.save_result(
         _automatic_result_payload(job_id="job-v7")
     )
-    sample_id = await store.save_sample(_sample_payload())
-    assert result_id
+    await store.save_sample(_sample_payload())
 
-    # 降级模拟 v6 库：删三列 + 回退版本与迁移日志
+    # 降级模拟旧库：删三列 + 回退版本与迁移日志
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute(
             "ALTER TABLE evaluation_results DROP COLUMN evaluation_trace_id"
@@ -2551,15 +2561,6 @@ async def test_schema_v7_migration_adds_evaluation_trace_columns(tmp_path):
             r["name"]
             for r in conn.execute("PRAGMA table_info(evaluation_samples)")
         }
-        legacy = conn.execute(
-            "SELECT evaluation_trace_id, evaluation_span_id "
-            "FROM evaluation_results WHERE result_id = ?",
-            (result_id,),
-        ).fetchone()
-        legacy_sample = conn.execute(
-            "SELECT cohort FROM evaluation_samples WHERE sample_id = ?",
-            (sample_id,),
-        ).fetchone()
         versions = [
             r[0]
             for r in conn.execute(
@@ -2569,10 +2570,9 @@ async def test_schema_v7_migration_adds_evaluation_trace_columns(tmp_path):
         ]
     assert {"evaluation_trace_id", "evaluation_span_id"} <= result_columns
     assert "cohort" in sample_columns
-    # 旧行评估身份为 NULL（投影语义诚实，不回退业务身份）、cohort 空串
-    assert legacy["evaluation_trace_id"] is None
-    assert legacy["evaluation_span_id"] is None
-    assert legacy_sample["cohort"] == ""
+    # v9 重置：旧账本历史（含降级前写入的行）清空
+    assert _count(db_path, "evaluation_results") == 0
+    assert _count(db_path, "evaluation_samples") == 0
     assert versions == [SQLiteEvaluationStore.SCHEMA_VERSION]
 
 
@@ -2584,13 +2584,13 @@ async def test_schema_v7_migration_adds_evaluation_trace_columns(tmp_path):
 
 class TestDefinitionUsageStore:
 
-    async def test_new_db_has_usage_table_and_version_is_v8(self, tmp_path):
+    async def test_new_db_has_usage_table_and_version_is_current(self, tmp_path):
         db_path = tmp_path / "evaluations.db"
         store = SQLiteEvaluationStore(str(db_path))
         assert "evaluation_definition_usage" in _table_names(db_path)
-        # v8 完整：版本常量、迁移日志、user_version 均为 8
-        assert SQLiteEvaluationStore.SCHEMA_VERSION == 8
-        assert _read_user_version(db_path) == 8
+        # 当前版本完整：版本常量、迁移日志、user_version 一致
+        assert SQLiteEvaluationStore.SCHEMA_VERSION == 9
+        assert _read_user_version(db_path) == 9
         with sqlite3.connect(str(db_path)) as conn:
             versions = [
                 r[0]
@@ -2605,7 +2605,7 @@ class TestDefinitionUsageStore:
                     "PRAGMA table_info(evaluation_definition_usage)"
                 ).fetchall()
             }
-        assert versions == [8]
+        assert versions == [9]
         assert columns == {
             "definition_id",
             "definition_version",
@@ -2615,28 +2615,33 @@ class TestDefinitionUsageStore:
             "updated_by",
         }
 
-    async def test_v7_db_upgrade_creates_usage_table_and_preserves_data(
+    async def test_v9_legacy_db_without_usage_table_resets_history(
         self, tmp_path
     ):
+        """旧账本（user_version < 9）重开：不增量迁移，整体重置——
+        usage 表随账本重建（空），历史定义/样本清空，配置类数据保留。"""
         db_path = tmp_path / "evaluations.db"
         store = SQLiteEvaluationStore(str(db_path))
-        definition_id = await store.save_definition(_definition_payload())
-        sample_id = await store.save_sample(_sample_payload())
+        await store.save_definition(_definition_payload())
+        await store.save_sample(_sample_payload())
 
         # 模拟旧 v7 库（尚无 usage 表）：删表 + 版本停在 7
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute("DROP TABLE evaluation_definition_usage")
+            conn.execute(
+                "DELETE FROM evaluation_schema_migrations WHERE version >= 7"
+            )
             conn.execute("PRAGMA user_version = 7")
             conn.commit()
 
         SQLiteEvaluationStore(str(db_path))
 
         assert "evaluation_definition_usage" in _table_names(db_path)
-        # 版本随 v8 迁移推进（usage 表重建 + feedback 线程索引迁移同事务）
-        assert _read_user_version(db_path) == 8
-        assert (await store.load_sample(sample_id))["sample_id"] == sample_id
-        definition = await store.get_definition(definition_id, "v1")
-        assert definition["definition_id"] == definition_id
+        # 版本随 v9 重置推进
+        assert _read_user_version(db_path) == 9
+        # v9 重置：旧账本历史清空
+        assert _count(db_path, "evaluation_samples") == 0
+        assert _count(db_path, "evaluation_definitions") == 0
         # usage 表为空：旧定义未自动获得 usage 行（backfill 是显式操作）
         assert (
             _count(db_path, "evaluation_definition_usage") == 0
@@ -2983,7 +2988,7 @@ class TestFeedbackFullThread:
     version 的评分互相占用 revision 槽位；v8 迁移为完整线程八列唯一索引，
     查询（latest/current/revision 自增）同步按完整线程过滤。"""
 
-    async def test_migration_replaces_legacy_index_with_thread_unique_index(
+    async def test_v9_reset_replaces_legacy_index_with_thread_unique_index(
         self, tmp_path
     ):
         db_path = tmp_path / "evaluations.db"
@@ -2995,7 +3000,8 @@ class TestFeedbackFullThread:
             _FEEDBACK_THREAD_INDEX_COLUMNS,
         )
 
-        # 旧库模拟：手工建旧六元组索引（空表可建），降回 v7 后重开触发迁移
+        # 旧库模拟：手工建旧六元组索引（空表可建），降回 v7 后重开触发
+        # v9 重置（feedback 表随账本重建，旧索引随表消失）
         with sqlite3.connect(str(db_path)) as conn:
             conn.execute("DROP INDEX uq_feedback_thread_revision_key")
             conn.execute(
@@ -3017,15 +3023,16 @@ class TestFeedbackFullThread:
         with sqlite3.connect(str(db_path)) as conn:
             rows = conn.execute(
                 "SELECT version, name FROM evaluation_schema_migrations "
-                "WHERE version = 8"
+                "WHERE version = 9"
             ).fetchall()
-        assert rows == [(8, "v8-definition-usage")]
+        assert rows == [(9, "v9-multi-target-kind")]
 
-    async def test_migration_degrades_to_nonunique_index_on_conflict_rows(
-        self, tmp_path, caplog
+    async def test_v9_reset_clears_conflict_rows_and_keeps_thread_unique_index(
+        self, tmp_path
     ):
-        """旧库遗留同线程同 revision 两行时：迁移不失败，索引降级为同列
-        集非唯一索引，并输出只含冲突计数的结构化 warning。"""
+        """v9 重置不降级：旧库遗留同线程同 revision 冲突行随账本清空，
+        feedback 表重建后恒落完整线程唯一索引（v8 时代的非唯一降级分支
+        随增量迁移一并废除）。"""
         db_path = tmp_path / "evaluations.db"
         store = SQLiteEvaluationStore(str(db_path))
         # 旧数据 fixture：唯一索引已拆除后手工插入同线程同 revision 两行
@@ -3039,29 +3046,19 @@ class TestFeedbackFullThread:
         )
         force_schema_v7(db_path)
 
-        with caplog.at_level(logging.WARNING, logger=_STORE_LOGGER):
-            SQLiteEvaluationStore(str(db_path))
+        SQLiteEvaluationStore(str(db_path))
 
         indexes = _feedback_thread_index_info(db_path)
         assert "uq_feedback_revision_key" not in indexes
-        # 降级：同列集非唯一索引
-        assert indexes["ix_feedback_thread_revision_key"] == (
-            False,
+        assert "ix_feedback_thread_revision_key" not in indexes
+        # 唯一索引恒建立
+        assert indexes["uq_feedback_thread_revision_key"] == (
+            True,
             _FEEDBACK_THREAD_INDEX_COLUMNS,
         )
-        # 迁移不失败：版本仍推进到 v8
+        # 冲突历史行随重置清空
+        assert _count(db_path, "evaluation_feedback") == 0
         assert _read_user_version(db_path) == SQLiteEvaluationStore.SCHEMA_VERSION
-        # 结构化诊断日志：只含冲突计数，不含 feedback 行内容
-        records = [
-            r
-            for r in caplog.records
-            if "ix_feedback_thread_revision_key" in r.getMessage()
-        ]
-        assert records, "降级迁移必须输出结构化 warning 日志"
-        message = records[-1].getMessage()
-        # duplicate_rows = 分组保留 1 行之外的多余行数（1 组 2 行 -> 1）
-        assert "duplicate_rows=1" in message
-        assert "fb-dup" not in message
 
     async def test_same_thread_cross_definition_version_same_revision_coexist(
         self, tmp_path
@@ -3205,12 +3202,12 @@ class TestFeedbackFullThread:
         assert by_version["v2"]["revision"] == 1
         assert by_version["v2"]["value"]["typed_value"] == 3
 
-    async def test_list_current_feedback_dedupes_same_thread_same_revision(
-        self, tmp_path, caplog
+    async def test_v9_reopen_fails_fast_on_tampered_feedback_unique_index(
+        self, tmp_path
     ):
-        """降级索引下同线程同 revision 两行并存：current 视图按
-        created_at/feedback_id 决定性择一，且不因旧行隐藏另一线程评分；
-        降级索引存在时输出诊断计数日志。"""
+        """v9 起线程唯一索引在每个当前库初始化时幂等重建：手工拆索引后
+        插入同线程同 revision 冲突行的库（唯一索引无法重建）必须初始化
+        失败（fail-fast），不得降级为非唯一索引静默运行。"""
         db_path = tmp_path / "evaluations.db"
         store = SQLiteEvaluationStore(str(db_path))
         drop_feedback_thread_indexes(db_path)
@@ -3220,30 +3217,14 @@ class TestFeedbackFullThread:
         await store.save_feedback(
             _feedback_payload(feedback_id="fb-dup-b", revision=1)
         )
-        # 另一线程（不同 definition_version）评分不被重复行隐藏
-        fb_other = await store.save_feedback(
-            _feedback_payload(definition_version="v2", revision=1)
-        )
-        # 重开 store：迁移降级为非唯一索引
-        SQLiteEvaluationStore(str(db_path))
 
-        with caplog.at_level(logging.WARNING, logger=_STORE_LOGGER):
-            rows = await store.list_current_feedback()
-
-        ids = [r["feedback_id"] for r in rows]
-        # 同线程同 revision 只保留一行（created_at DESC, feedback_id DESC）
-        assert len([i for i in ids if i in ("fb-dup-a", "fb-dup-b")]) == 1
-        assert fb_other in ids
-        # 诊断计数日志：只含计数，不含 feedback 内容
-        records = [
-            r
-            for r in caplog.records
-            if "ix_feedback_thread_revision_key" in r.getMessage()
-        ]
-        assert records, "降级索引存在时 list_current 必须输出诊断计数日志"
-        message = records[-1].getMessage()
-        assert "duplicate_rows=1" in message
-        assert "fb-dup" not in message
+        # 初始化失败整体回滚：冲突行原样保留，唯一索引仍未建立
+        # （schema DDL 错误不包装，裸 sqlite3.Error 向上传播）
+        with pytest.raises(sqlite3.Error):
+            SQLiteEvaluationStore(str(db_path))
+        assert _count(db_path, "evaluation_feedback") == 2
+        indexes = _feedback_thread_index_info(db_path)
+        assert "uq_feedback_thread_revision_key" not in indexes
 
     async def test_cross_thread_supersedes_rejected(self, tmp_path):
         """supersedes 写入约束：跨线程取代拒绝（EvaluationConflictError），
@@ -3334,61 +3315,6 @@ class TestFeedbackFullThread:
             _feedback_payload(feedback_id="fb-auto")
         )
         assert (await store.get_feedback(auto_id))["revision"] == 3
-
-    async def test_expected_revision_cas_blocks_concurrent_duplicate_on_degraded_index(
-        self, tmp_path
-    ):
-        """降级非唯一索引库（v8 迁移降级分支遗留状态）上并发同 revision
-        提交：BEGIN IMMEDIATE 事务内 expected == MAX(revision) 复查统一
-        生效，仅一成功且不产生同线程同 revision 重复行（spec 4.4 / plan
-        Task 6 S4 硬性要求：降级库禁止重复 revision——唯一索引不在，
-        降级索引本身无法兜底）。"""
-        db_path = tmp_path / "evaluations.db"
-        store = SQLiteEvaluationStore(str(db_path))
-        # 构造降级库：拆线程索引 -> 插同线程同 revision 历史冲突行 ->
-        # 降回 v7 -> 重开触发 v8 迁移降级为非唯一索引
-        drop_feedback_thread_indexes(db_path)
-        await store.save_feedback(
-            _feedback_payload(feedback_id="fb-dup-a", revision=1)
-        )
-        await store.save_feedback(
-            _feedback_payload(feedback_id="fb-dup-b", revision=1)
-        )
-        force_schema_v7(db_path)
-        store = SQLiteEvaluationStore(str(db_path))
-        indexes = _feedback_thread_index_info(db_path)
-        assert indexes["ix_feedback_thread_revision_key"] == (
-            False,
-            _FEEDBACK_THREAD_INDEX_COLUMNS,
-        )
-
-        # 两个并发提交方都基于旧预读（MAX=1）携带 expected_revision=1，
-        # 各自准备 revision=2 新行（仅 feedback_id 不同）
-        outcomes = await asyncio.gather(
-            store.save_feedback_with_result(
-                _feedback_payload(feedback_id="fb-cas-w1", revision=2),
-                _human_result_payload("fb-cas-w1"),
-                expected_revision=1,
-            ),
-            store.save_feedback_with_result(
-                _feedback_payload(feedback_id="fb-cas-w2", revision=2),
-                _human_result_payload("fb-cas-w2"),
-                expected_revision=1,
-            ),
-            return_exceptions=True,
-        )
-        errors = [o for o in outcomes if isinstance(o, Exception)]
-        succeeded = [o for o in outcomes if not isinstance(o, Exception)]
-        assert len(succeeded) == 1
-        assert len(errors) == 1
-        assert isinstance(errors[0], EvaluationConflictError)
-        with sqlite3.connect(str(db_path)) as conn:
-            rows = conn.execute(
-                "SELECT COUNT(*) FROM evaluation_feedback "
-                "WHERE actor_ref = 'user-alice' AND target_subject_id = 'turn-1' "
-                "AND revision = 2"
-            ).fetchone()[0]
-        assert rows == 1, "降级库上并发同 revision 提交禁止产生重复行"
 
 
 # ---------------------------------------------------------------------------
@@ -4175,3 +4101,1049 @@ class TestAnnotationQueries:
             state="annotated", reason="low_score"
         )
         assert rows == []
+
+
+# ---------------------------------------------------------------------------
+# v9：target_kind JSON 数组列 + 旧账本原子重置（spec
+# spec-261125-evaluator-multi-target-kind Data Model / plan T2）
+# ---------------------------------------------------------------------------
+
+# v8 时代账本子集（独立 SQL fixture）：真实 v8 单值 target_kind 结构 +
+# 历史行，用于驱动 v9 升级重置。只列断言涉及的表；v9 重置按明确表清单
+# DROP 全部账本表（缺表走 IF EXISTS），fixture 无需穷举全部 v8 表。
+_V8_LEGACY_SCHEMA_SQL = """
+CREATE TABLE evaluation_schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);
+CREATE TABLE evaluation_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    config_json TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL
+);
+CREATE TABLE evaluation_definitions (
+    definition_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    definition_json TEXT NOT NULL,
+    definition_hash TEXT NOT NULL,
+    metric_name TEXT NOT NULL DEFAULT '',
+    target_kind TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (definition_id, version)
+);
+CREATE TRIGGER trg_evaluation_definitions_no_update
+BEFORE UPDATE ON evaluation_definitions
+BEGIN
+    SELECT RAISE(ABORT, 'evaluation_definitions is immutable');
+END;
+CREATE TABLE evaluation_definition_usage (
+    definition_id TEXT NOT NULL,
+    definition_version TEXT NOT NULL,
+    online_enabled INTEGER NOT NULL CHECK (online_enabled IN (0,1)),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    PRIMARY KEY (definition_id, definition_version)
+);
+CREATE TABLE evaluation_samples (
+    sample_id TEXT PRIMARY KEY,
+    producer_event_id TEXT NOT NULL,
+    service TEXT NOT NULL,
+    target_json TEXT NOT NULL DEFAULT '{}',
+    snapshot_ref TEXT NOT NULL DEFAULT '',
+    snapshot_hash TEXT NOT NULL DEFAULT '',
+    schema_version TEXT NOT NULL DEFAULT '',
+    captured_at TEXT NOT NULL,
+    sample_probability REAL NOT NULL DEFAULT 1.0,
+    sampling_policy_version TEXT NOT NULL DEFAULT '',
+    cohort TEXT NOT NULL DEFAULT '',
+    payload_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE evaluation_results (
+    result_id TEXT PRIMARY KEY,
+    job_id TEXT,
+    feedback_id TEXT,
+    provenance TEXT NOT NULL CHECK (provenance IN
+        ('automatic', 'human', 'calibration', 'self_judge')),
+    metric_name TEXT NOT NULL,
+    metric_version TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    skip_reason TEXT,
+    typed_value_json TEXT,
+    passed INTEGER,
+    explanation TEXT,
+    explanation_ref TEXT,
+    evidence_hash TEXT NOT NULL DEFAULT '',
+    evaluation_trace_id TEXT,
+    evaluation_span_id TEXT,
+    evaluated_at TEXT NOT NULL,
+    supersedes_result_id TEXT,
+    created_at TEXT NOT NULL,
+    CHECK (
+        (provenance IN ('automatic', 'calibration', 'self_judge')
+            AND job_id IS NOT NULL AND feedback_id IS NULL)
+        OR (provenance = 'human'
+            AND job_id IS NULL AND feedback_id IS NOT NULL)
+    )
+);
+CREATE TABLE evaluation_executions (
+    execution_id TEXT PRIMARY KEY,
+    request_key TEXT NOT NULL UNIQUE,
+    request_fingerprint TEXT NOT NULL,
+    name TEXT NOT NULL,
+    dataset_id TEXT NOT NULL,
+    dataset_version TEXT NOT NULL,
+    dataset_hash TEXT NOT NULL,
+    frozen_request_json TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    experiment_id TEXT,
+    owner_token TEXT,
+    lease_until REAL,
+    report_json TEXT NOT NULL DEFAULT '{}',
+    error_code TEXT,
+    started_at REAL,
+    finished_at REAL,
+    scoring_started_at REAL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE evaluation_scenario_resources (
+    resource_id TEXT PRIMARY KEY,
+    business_key TEXT NOT NULL UNIQUE,
+    fingerprint TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    resource_kind TEXT NOT NULL,
+    release_order INTEGER NOT NULL,
+    release_rule TEXT NOT NULL,
+    retention_rule TEXT NOT NULL,
+    state TEXT NOT NULL,
+    external_id TEXT,
+    ref TEXT,
+    expected_sha256 TEXT,
+    process_identity TEXT,
+    retained_until REAL,
+    error_code TEXT,
+    owner_token TEXT,
+    lease_until REAL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE evaluation_scenario_source_refs (
+    source_kind TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_revision TEXT,
+    resource_id TEXT NOT NULL REFERENCES evaluation_scenario_resources(resource_id),
+    PRIMARY KEY (source_kind, source_id, source_revision, resource_id)
+);
+"""
+
+_V8_LEGACY_TS = "2026-11-20T00:00:00+00:00"
+
+_V8_LEGACY_DEFINITION_BODY = {
+    "definition_id": "def-legacy",
+    "version": "v1",
+    "metric_name": "answer_relevance",
+    "target_kind": "agent_run",
+    "method": "deterministic",
+    "required_fields": ["query", "answer"],
+    "evidence_policy": "snapshot_required",
+    "output_type": "number",
+    "range_or_categories": [0, 1],
+    "direction": "higher_is_better",
+    "material_hash": {"rubric": "b" * 64},
+    "judge_model": None,
+    "judge_params": {},
+    "timeout_seconds": 60,
+    "budget": None,
+    "ci_admissible": True,
+}
+
+# 重置时必须清除的旧迁移标记：v1..v8 schema 版本行 + 1001 usage 回填 +
+# 1002/1003 子适配器标记（子适配器重开时按自身 DDL 重新占号）
+_V8_LEGACY_MIGRATION_ROWS = [
+    (8, "v8-definition-usage"),
+    (1001, "data-backfill-definition-usage"),
+    (1002, "dashboard-execution"),
+    (1003, "scenario-resources"),
+]
+
+
+def _build_v8_legacy_db(db_path: Path, *, user_version: int = 8) -> None:
+    """建立真实 v8 单值结构 + 历史行的旧账本库（独立 SQL fixture）。"""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(_V8_LEGACY_SCHEMA_SQL)
+    conn.execute(
+        "INSERT INTO evaluation_definitions (definition_id, version, "
+        "definition_json, definition_hash, metric_name, target_kind, "
+        "method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "def-legacy",
+            "v1",
+            _json_dumps_mapping(_V8_LEGACY_DEFINITION_BODY),
+            "h" * 64,
+            "answer_relevance",
+            "agent_run",
+            "deterministic",
+            _V8_LEGACY_TS,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO evaluation_definition_usage (definition_id, "
+        "definition_version, online_enabled, revision, updated_at, "
+        "updated_by) VALUES ('def-legacy', 'v1', 1, 1, ?, 'system')",
+        (_V8_LEGACY_TS,),
+    )
+    conn.execute(
+        "INSERT INTO evaluation_samples (sample_id, producer_event_id, "
+        "service, target_json, snapshot_ref, snapshot_hash, schema_version, "
+        "captured_at, sample_probability, sampling_policy_version, cohort, "
+        "payload_hash, created_at) VALUES (?, ?, ?, '{}', '', '', '', ?, "
+        "1.0, '', '', ?, ?)",
+        (
+            "sample-legacy",
+            "evt-legacy",
+            "n-agent",
+            _V8_LEGACY_TS,
+            "p" * 64,
+            _V8_LEGACY_TS,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO evaluation_results (result_id, job_id, provenance, "
+        "metric_name, metric_version, status, typed_value_json, passed, "
+        "evidence_hash, evaluated_at, created_at) VALUES (?, ?, 'automatic', "
+        "'answer_relevance', 'v1', 'value', '0.9', 1, ?, ?, ?)",
+        ("result-legacy", "job-legacy", "e" * 64, _V8_LEGACY_TS, _V8_LEGACY_TS),
+    )
+    conn.execute(
+        "INSERT INTO evaluation_executions (execution_id, request_key, "
+        "request_fingerprint, name, dataset_id, dataset_version, "
+        "dataset_hash, frozen_request_json, phase, created_at, updated_at) "
+        "VALUES ('exec-legacy', 'rk-legacy', 'fp-legacy', 'legacy', 'ds', "
+        "'v1', 'dh', '{}', 'done', ?, ?)",
+        (_V8_LEGACY_TS, _V8_LEGACY_TS),
+    )
+    conn.execute(
+        "INSERT INTO evaluation_scenario_resources (resource_id, "
+        "business_key, fingerprint, execution_id, case_id, resource_kind, "
+        "release_order, release_rule, retention_rule, state, created_at, "
+        "updated_at) VALUES ('res-legacy', 'bk-legacy', 'fp-legacy', "
+        "'exec-legacy', 'case-1', 'browser_profile', 1, '', '', 'released', "
+        "?, ?)",
+        (_V8_LEGACY_TS, _V8_LEGACY_TS),
+    )
+    conn.execute(
+        "INSERT INTO evaluation_scenario_source_refs (source_kind, "
+        "source_id, source_revision, resource_id) VALUES "
+        "('dataset', 'ds-1', 'v1', 'res-legacy')"
+    )
+    for version, name in _V8_LEGACY_MIGRATION_ROWS:
+        conn.execute(
+            "INSERT INTO evaluation_schema_migrations (version, name, "
+            "applied_at) VALUES (?, ?, ?)",
+            (version, name, _V8_LEGACY_TS),
+        )
+    conn.execute(
+        "INSERT INTO evaluation_config (id, config_json, version, "
+        "updated_at, updated_by) VALUES (1, '{\"sampling_rate\": 0.42}', 3, "
+        "?, 'admin')",
+        (_V8_LEGACY_TS,),
+    )
+    conn.execute(f"PRAGMA user_version = {user_version}")
+    conn.commit()
+    conn.close()
+
+
+def _json_dumps_mapping(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _migration_rows(db_path: str | Path) -> list[tuple[int, str]]:
+    with sqlite3.connect(str(db_path)) as conn:
+        return [
+            (r[0], r[1])
+            for r in conn.execute(
+                "SELECT version, name FROM evaluation_schema_migrations "
+                "ORDER BY version"
+            ).fetchall()
+        ]
+
+
+def _multi_target_definition_payload(**overrides) -> dict:
+    """v9 双目标定义映射（应用层 definition_to_mapping 输出形态：数组）。"""
+    payload = _definition_payload(
+        definition_id="def-multi",
+        target_kind=["agent_run", "retrieval"],
+    )
+    payload.update(overrides)
+    return payload
+
+
+def _inject_definition_row(
+    db_path: Path,
+    definition_id: str,
+    *,
+    target_kind_column: str,
+    definition_json: str,
+    version: str = "v1",
+) -> None:
+    """直接注入（或替换）一条定义行用于损坏注入测试。
+
+    definitions 表被不可变 trigger 保护：先拆 trigger，替换行后重立，
+    保持与真实库一致的约束状态。"""
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("DROP TRIGGER trg_evaluation_definitions_no_update")
+        conn.execute(
+            "DELETE FROM evaluation_definitions "
+            "WHERE definition_id = ? AND version = ?",
+            (definition_id, version),
+        )
+        conn.execute(
+            "INSERT INTO evaluation_definitions (definition_id, version, "
+            "definition_json, definition_hash, metric_name, target_kind, "
+            "method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                definition_id,
+                version,
+                definition_json,
+                "h" * 64,
+                "answer_relevance",
+                target_kind_column,
+                "deterministic",
+                _V8_LEGACY_TS,
+            ),
+        )
+        conn.execute(
+            "CREATE TRIGGER trg_evaluation_definitions_no_update "
+            "BEFORE UPDATE ON evaluation_definitions BEGIN "
+            "SELECT RAISE(ABORT, 'evaluation_definitions is immutable'); END"
+        )
+        conn.commit()
+
+
+def _valid_multi_target_body(**overrides) -> dict:
+    body = dict(_multi_target_definition_payload())
+    body.update(overrides)
+    return body
+
+
+# 损坏注入矩阵：列非法 JSON / 列合法标量 / 列含非字符串成员 /
+# 列与正文不一致 / 正文非法 JSON / 正文 target_kind 标量
+_CORRUPT_DEFINITION_CASES = {
+    "column_invalid_json": {
+        "target_kind_column": "not-json{",
+        "definition_json": _json_dumps_mapping(_valid_multi_target_body()),
+    },
+    "column_scalar": {
+        "target_kind_column": "agent_run",
+        "definition_json": _json_dumps_mapping(_valid_multi_target_body()),
+    },
+    "column_empty_array": {
+        "target_kind_column": "[]",
+        "definition_json": _json_dumps_mapping(_valid_multi_target_body()),
+    },
+    "column_bad_member": {
+        "target_kind_column": '["agent_run", 3]',
+        "definition_json": _json_dumps_mapping(_valid_multi_target_body()),
+    },
+    "column_body_mismatch": {
+        "target_kind_column": '["agent_run"]',
+        "definition_json": _json_dumps_mapping(
+            _valid_multi_target_body(target_kind=["retrieval"])
+        ),
+    },
+    "body_invalid_json": {
+        "target_kind_column": '["agent_run"]',
+        "definition_json": "not-json{",
+    },
+    "body_scalar_kind": {
+        "target_kind_column": '["agent_run"]',
+        "definition_json": _json_dumps_mapping(
+            _valid_multi_target_body(target_kind="agent_run")
+        ),
+    },
+    "body_empty_array_kind": {
+        "target_kind_column": '["agent_run"]',
+        "definition_json": _json_dumps_mapping(
+            _valid_multi_target_body(target_kind=[])
+        ),
+    },
+}
+
+
+class TestV9SchemaReset:
+    """v9 升级：PRAGMA user_version + 旧账本表存在性区分库状态，旧账本
+    在单个写事务内原子重置（历史清空、配置保留、标记重建、失败回滚）。"""
+
+    async def test_v9_reset_wipes_legacy_ledger_keeps_config_and_logs_once(
+        self, tmp_path, caplog
+    ):
+        db_path = tmp_path / "evaluations.db"
+        _build_v8_legacy_db(db_path)
+
+        with caplog.at_level(logging.INFO, logger=_STORE_LOGGER):
+            store = SQLiteEvaluationStore(str(db_path))
+
+        assert _read_user_version(db_path) == 9
+        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+        # 历史账本数据清空
+        assert _count(db_path, "evaluation_definitions") == 0
+        assert _count(db_path, "evaluation_definition_usage") == 0
+        assert _count(db_path, "evaluation_samples") == 0
+        assert _count(db_path, "evaluation_results") == 0
+        # C 类配置保留（同库非账本数据）
+        with sqlite3.connect(str(db_path)) as conn:
+            config = conn.execute(
+                "SELECT config_json, version FROM evaluation_config WHERE id = 1"
+            ).fetchone()
+        assert config == ('{"sampling_rate": 0.42}', 3)
+        # 重置后新写入即 v9 数组形态
+        definition_id = await store.save_definition(
+            _multi_target_definition_payload()
+        )
+        row = await store.get_definition(definition_id, "v1")
+        assert row["target_kind"] == ["agent_run", "retrieval"]
+        # 待重建的触发器恢复并生效：definitions 不可变 trigger 拒绝 UPDATE
+        with sqlite3.connect(str(db_path)) as conn:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "UPDATE evaluation_definitions SET metric_name = 'hacked'"
+                )
+        assert "uq_feedback_thread_revision_key" in _index_names(db_path)
+        assert "uq_samples_service_event" in _index_names(db_path)
+        # 成功重置日志仅一次（不含定义内容）
+        reset_records = [
+            r for r in caplog.records if "重置完成" in r.getMessage()
+        ]
+        assert len(reset_records) == 1
+        assert "def-legacy" not in reset_records[0].getMessage()
+
+    async def test_v9_reset_clears_subadapter_tables_and_markers(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "evaluations.db"
+        _build_v8_legacy_db(db_path)
+
+        SQLiteEvaluationStore(str(db_path))
+
+        # 主 store 重置清除子适配器表与其旧标记（表由子适配器自身 DDL
+        # 恢复，主 store 不重建）
+        assert "evaluation_executions" not in _table_names(db_path)
+        assert "evaluation_scenario_resources" not in _table_names(db_path)
+        assert "evaluation_scenario_source_refs" not in _table_names(db_path)
+        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+
+        # 子适配器复用自身 DDL 恢复表并重新占号
+        SQLiteExecutionStore(str(db_path))
+        assert _count(db_path, "evaluation_executions") == 0
+        assert (1002, "dashboard-execution") in _migration_rows(db_path)
+        SQLiteScenarioResourceStore(str(db_path))
+        assert _count(db_path, "evaluation_scenario_resources") == 0
+        assert (1003, "scenario-resources") in _migration_rows(db_path)
+        # 1001 usage 回填标记被清除，backfill 可重跑
+        assert (1001, "data-backfill-definition-usage") not in _migration_rows(
+            db_path
+        )
+        store = SQLiteEvaluationStore(str(db_path))
+        inserted = await store.backfill_definition_usage_once(updated_by="system")
+        assert (1001, "data-backfill-definition-usage") in _migration_rows(db_path)
+        assert inserted == 0
+
+    async def test_v9_empty_db_initializes_without_reset(self, tmp_path, caplog):
+        db_path = tmp_path / "evaluations.db"
+        with caplog.at_level(logging.INFO, logger=_STORE_LOGGER):
+            SQLiteEvaluationStore(str(db_path))
+        assert _read_user_version(db_path) == 9
+        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+        assert "evaluation_definitions" in _table_names(db_path)
+        assert "evaluation_definition_usage" in _table_names(db_path)
+        assert not [r for r in caplog.records if "重置完成" in r.getMessage()]
+
+    async def test_v9_config_only_db_keeps_config(self, tmp_path):
+        db_path = tmp_path / "evaluations.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "CREATE TABLE evaluation_config ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                "config_json TEXT NOT NULL, "
+                "version INTEGER NOT NULL CHECK (version >= 1), "
+                "updated_at TEXT NOT NULL, updated_by TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO evaluation_config (id, config_json, version, "
+                "updated_at, updated_by) VALUES (1, '{\"k\": \"v\"}', 2, "
+                "'2026-11-20T00:00:00+00:00', 'admin')"
+            )
+            conn.commit()
+
+        SQLiteEvaluationStore(str(db_path))
+
+        assert _read_user_version(db_path) == 9
+        with sqlite3.connect(str(db_path)) as conn:
+            config = conn.execute(
+                "SELECT config_json, version FROM evaluation_config WHERE id = 1"
+            ).fetchone()
+        assert config == ('{"k": "v"}', 2)
+        assert "evaluation_definitions" in _table_names(db_path)
+
+    async def test_v9_unmarked_legacy_tables_reset(self, tmp_path):
+        """无版本标记但有旧账本表的历史库（未打标）：同样走重置。"""
+        db_path = tmp_path / "evaluations.db"
+        _build_v8_legacy_db(db_path, user_version=0)
+
+        SQLiteEvaluationStore(str(db_path))
+
+        assert _read_user_version(db_path) == 9
+        assert _count(db_path, "evaluation_definitions") == 0
+        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+
+    async def test_v9_current_db_restart_preserves_data(self, tmp_path, caplog):
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        definition_id = await store.save_definition(
+            _multi_target_definition_payload()
+        )
+        await store.upsert_definition_usage(
+            definition_id,
+            "v1",
+            online_enabled=True,
+            expected_revision=0,
+            updated_by="admin",
+        )
+        sample_id = await store.save_sample(_sample_payload())
+
+        with caplog.at_level(logging.INFO, logger=_STORE_LOGGER):
+            SQLiteEvaluationStore(str(db_path))
+
+        assert _read_user_version(db_path) == 9
+        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+        assert _count(db_path, "evaluation_definitions") == 1
+        assert _count(db_path, "evaluation_samples") == 1
+        assert (await store.load_sample(sample_id))["sample_id"] == sample_id
+        row = await store.get_definition(definition_id, "v1")
+        assert row["target_kind"] == ["agent_run", "retrieval"]
+        usage = await store.get_definition_usage(definition_id, "v1")
+        assert usage["online_enabled"] is True
+        assert not [r for r in caplog.records if "重置完成" in r.getMessage()]
+
+    async def test_v9_future_version_rejected_and_data_untouched(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        definition_id = await store.save_definition(
+            _multi_target_definition_payload()
+        )
+        sample_id = await store.save_sample(_sample_payload())
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute("PRAGMA user_version = 10")
+            conn.commit()
+
+        with pytest.raises(EvaluationStoreError):
+            SQLiteEvaluationStore(str(db_path))
+
+        # 未来库内容原样：版本不变（保持 future seed 11）、数据不变
+        assert _read_user_version(db_path) == 10
+        assert _count(db_path, "evaluation_definitions") == 1
+        assert _count(db_path, "evaluation_samples") == 1
+        assert (await store.load_sample(sample_id))["sample_id"] == sample_id
+        row = await store.get_definition(definition_id, "v1")
+        assert row["target_kind"] == ["agent_run", "retrieval"]
+
+    async def test_v9_json_each_probe_failure_rejects_before_writes(
+        self, tmp_path, monkeypatch
+    ):
+        """SQLite 缺少 json_each（JSON1 未启用）时：在任何可能写入的初始化
+        之前拒绝打开，旧账本数据原样保留。"""
+        db_path = tmp_path / "evaluations.db"
+        _build_v8_legacy_db(db_path)
+
+        class _JsonEachUnsupportedConnection:
+            def execute(self, sql, *args):
+                raise sqlite3.OperationalError(
+                    "no such table-valued function: json_each"
+                )
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            _evaluation_store_module,
+            "_open_json_each_probe_connection",
+            lambda path: _JsonEachUnsupportedConnection(),
+            raising=False,
+        )
+
+        with pytest.raises(EvaluationStoreError):
+            SQLiteEvaluationStore(str(db_path))
+
+        # 探测失败发生在任何写入之前：旧库原样
+        assert _read_user_version(db_path) == 8
+        assert _count(db_path, "evaluation_definitions") == 1
+        assert _migration_rows(db_path) == _V8_LEGACY_MIGRATION_ROWS
+
+    async def test_v9_concurrent_init_resets_once(self, tmp_path, caplog):
+        import threading
+
+        db_path = tmp_path / "evaluations.db"
+        _build_v8_legacy_db(db_path)
+        errors: list[Exception] = []
+
+        def _init() -> None:
+            try:
+                SQLiteEvaluationStore(str(db_path))
+            except Exception as exc:  # pragma: no cover - 失败时收集断言
+                errors.append(exc)
+
+        with caplog.at_level(logging.INFO, logger=_STORE_LOGGER):
+            threads = [threading.Thread(target=_init) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        assert errors == []
+        assert _read_user_version(db_path) == 9
+        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+        assert _count(db_path, "evaluation_definitions") == 0
+        reset_records = [
+            r for r in caplog.records if "重置完成" in r.getMessage()
+        ]
+        assert len(reset_records) == 1
+
+    async def test_v9_ddl_failure_midway_rolls_back(
+        self, tmp_path, monkeypatch
+    ):
+        """重置事务内 DDL 中途故障：整体回滚，旧账本数据与标记原样保留。"""
+        db_path = tmp_path / "evaluations.db"
+        _build_v8_legacy_db(db_path)
+
+        statements = tuple(
+            getattr(_evaluation_store_module, "_SCHEMA_STATEMENTS", ())
+        ) + ("CREATE TABLE evaluation_reset_boom (",)
+        monkeypatch.setattr(
+            _evaluation_store_module,
+            "_SCHEMA_STATEMENTS",
+            statements,
+            raising=False,
+        )
+
+        with pytest.raises(sqlite3.Error):
+            SQLiteEvaluationStore(str(db_path))
+
+        # 整体回滚：旧表/标记/数据/版本全部原样
+        assert _read_user_version(db_path) == 8
+        assert _count(db_path, "evaluation_definitions") == 1
+        assert _count(db_path, "evaluation_samples") == 1
+        assert _migration_rows(db_path) == _V8_LEGACY_MIGRATION_ROWS
+        with sqlite3.connect(str(db_path)) as conn:
+            config = conn.execute(
+                "SELECT config_json FROM evaluation_config WHERE id = 1"
+            ).fetchone()
+        assert config == ('{"sampling_rate": 0.42}',)
+
+
+class TestMultiTargetDefinitionStorage:
+    """v9 定义存储：target_kind 列为 JSON 数组文本，两个写入口同一规范
+    数组，三种读入口投影数组并按成员过滤（EXISTS json_each）。"""
+
+    async def test_multi_target_save_definition_roundtrip(self, tmp_path):
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        payload = _multi_target_definition_payload()
+        definition_id = await store.save_definition(payload)
+
+        row = await store.get_definition(definition_id, "v1")
+        assert row["target_kind"] == ["agent_run", "retrieval"]
+        assert row["definition"] == payload
+        # 幂等重注册 + 异内容冲突语义不变
+        assert await store.save_definition(dict(payload)) == definition_id
+        with pytest.raises(EvaluationConflictError):
+            await store.save_definition(
+                _multi_target_definition_payload(
+                    material_hash={"rubric": "f" * 64}
+                )
+            )
+
+    async def test_multi_target_member_filter_in_both_lists(self, tmp_path):
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        multi_id = await store.save_definition(
+            _multi_target_definition_payload()
+        )
+        single_id = await store.save_definition(
+            _definition_payload(definition_id="def-single",
+                                target_kind=["session_feedback"])
+        )
+
+        # 双目标经两个标量筛选各命中一次；无关值不命中
+        assert await store.list_definitions("agent_run") == [
+            {
+                "definition_id": multi_id,
+                "version": "v1",
+                "metric_name": "answer_relevance",
+                "target_kind": ["agent_run", "retrieval"],
+                "method": "deterministic",
+            }
+        ]
+        rows = await store.list_definitions("retrieval")
+        assert [r["definition_id"] for r in rows] == [multi_id]
+        assert rows[0]["target_kind"] == ["agent_run", "retrieval"]
+        assert await store.list_definitions("experiment_item") == []
+        # 无筛选返回全部定义，投影数组
+        rows = await store.list_definitions(None)
+        assert {r["definition_id"] for r in rows} == {multi_id, single_id}
+        assert all(isinstance(r["target_kind"], list) for r in rows)
+
+        # list_definitions_with_usage 同一成员契约
+        rows = await store.list_definitions_with_usage(target_kind="agent_run")
+        assert [r["definition_id"] for r in rows] == [multi_id]
+        assert rows[0]["target_kind"] == ["agent_run", "retrieval"]
+        rows = await store.list_definitions_with_usage(target_kind="retrieval")
+        assert [r["definition_id"] for r in rows] == [multi_id]
+        assert await store.list_definitions_with_usage(
+            target_kind="experiment_item"
+        ) == []
+        rows = await store.list_definitions_with_usage(target_kind=None)
+        assert {r["definition_id"] for r in rows} == {multi_id, single_id}
+        assert all(isinstance(r["target_kind"], list) for r in rows)
+
+    async def test_multi_target_save_definition_with_usage_idempotent(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        payload = _multi_target_definition_payload()
+        saved = await store.save_definition_with_usage(
+            payload, {"updated_by": "system"}
+        )
+        assert saved["target_kind"] == ["agent_run", "retrieval"]
+        assert saved["definition"] == payload
+        # 注册路径默认停用
+        usage = await store.get_definition_usage("def-multi", "v1")
+        assert usage["online_enabled"] is False
+
+        # 显式启用后幂等重注册：usage 状态不被复活/覆盖
+        await store.upsert_definition_usage(
+            "def-multi",
+            "v1",
+            online_enabled=True,
+            expected_revision=1,
+            updated_by="admin",
+        )
+        again = await store.save_definition_with_usage(
+            dict(payload), {"updated_by": "system"}
+        )
+        assert again["target_kind"] == ["agent_run", "retrieval"]
+        usage = await store.get_definition_usage("def-multi", "v1")
+        assert usage["online_enabled"] is True
+
+        # 同版本异内容冲突
+        with pytest.raises(EvaluationConflictError):
+            await store.save_definition_with_usage(
+                _multi_target_definition_payload(
+                    material_hash={"rubric": "f" * 64}
+                ),
+                {"updated_by": "system"},
+            )
+
+    @pytest.mark.parametrize(
+        "corrupt_case", sorted(_CORRUPT_DEFINITION_CASES)
+    )
+    async def test_multi_target_corrupt_row_get_definition_raises(
+        self, tmp_path, corrupt_case
+    ):
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        await store.save_definition(_multi_target_definition_payload())
+        case = _CORRUPT_DEFINITION_CASES[corrupt_case]
+        _inject_definition_row(
+            db_path,
+            "def-multi",
+            target_kind_column=case["target_kind_column"],
+            definition_json=case["definition_json"],
+        )
+        with pytest.raises(EvaluationStoreError):
+            await store.get_definition("def-multi", "v1")
+
+    @pytest.mark.parametrize(
+        "corrupt_case, target_filter",
+        [
+            (case, target_filter)
+            for case in sorted(_CORRUPT_DEFINITION_CASES)
+            for target_filter in (None, "agent_run", "session_feedback")
+        ],
+    )
+    async def test_multi_target_corrupt_row_lists_raise_even_when_filtered_out(
+        self, tmp_path, corrupt_case, target_filter
+    ):
+        """损坏行在筛选排除时同样报存储错误（不得伪装成无匹配结果）。"""
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        await store.save_definition(_multi_target_definition_payload())
+        case = _CORRUPT_DEFINITION_CASES[corrupt_case]
+        _inject_definition_row(
+            db_path,
+            "def-multi",
+            target_kind_column=case["target_kind_column"],
+            definition_json=case["definition_json"],
+        )
+        with pytest.raises(EvaluationStoreError):
+            await store.list_definitions(target_filter)
+        with pytest.raises(EvaluationStoreError):
+            await store.list_definitions_with_usage(target_kind=target_filter)
+
+
+class TestPresetVersionRenameMigration:
+    """1004 段数据迁移：预设版本名 hash 后缀 -> 顺序整数 v{n}。
+
+    纯数据迁移、无 DDL 变化；单事务幂等（检查标记、重命名与记录标记
+    同事务提交）。级联引用面：definition_usage / jobs / feedback 的
+    definition_version 与经 job 定位的 results.metric_version。"""
+
+    @staticmethod
+    def _hash_version(suffix: str) -> str:
+        return f"v1-{suffix * 16}"
+
+    async def test_rename_hash_versions_and_cascade_references(self, tmp_path):
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        hash_version_a = self._hash_version("a")
+        hash_version_b = self._hash_version("b")
+        await store.save_definition_with_usage(
+            _definition_payload(version=hash_version_a),
+            {"updated_by": "startup-preset"},
+        )
+        await store.save_definition(
+            _definition_payload(
+                definition_id="def-other",
+                metric_name="other_metric",
+                version=hash_version_b,
+            )
+        )
+        # 整数版本与既有整数前驱参与新版本号分配
+        await store.save_definition(
+            _definition_payload(
+                definition_id="def-other",
+                metric_name="other_metric",
+                version="v4",
+            )
+        )
+        sample_id = await store.save_sample(_sample_payload())
+        job_id = await store.save_job(
+            _job_payload(
+                sample_id,
+                definition_version=hash_version_a,
+                idempotency_key="idem-hash-a",
+            )
+        )
+        await store.save_result(
+            _auto_result_payload(job_id, metric_version=hash_version_a)
+        )
+        await store.save_feedback(
+            _feedback_payload(
+                definition_version=hash_version_a,
+                target={
+                    "service": "n-agent",
+                    "kind": "session_feedback",
+                    "subject_id": "turn-rename",
+                    "subject_revision": "rev-1",
+                },
+            )
+        )
+
+        renamed = await store.rename_hash_preset_versions_once()
+
+        assert renamed == 2
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = {
+                (row["definition_id"], row["version"]): row
+                for row in conn.execute(
+                    "SELECT definition_id, version, definition_json, "
+                    "definition_hash FROM evaluation_definitions"
+                ).fetchall()
+            }
+        # hash 版本重命名：a 无整数前驱 -> v2；b 有整数前驱 v4 -> v5
+        assert set(rows) == {
+            ("def-answer-relevance", "v2"),
+            ("def-other", "v5"),
+            ("def-other", "v4"),
+        }
+        row = rows[("def-answer-relevance", "v2")]
+        body = json.loads(row["definition_json"])
+        assert body["version"] == "v2"
+        # definition_hash 按新映射重算（hash 覆盖 version 字段）
+        assert row["definition_hash"] == _hash_mapping(body)
+        # 级联：job / result / feedback / usage 引用面全部跟随
+        assert (
+            conn.execute(
+                "SELECT definition_version FROM evaluation_jobs "
+                "WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()[0]
+            == "v2"
+        )
+        assert (
+            conn.execute(
+                "SELECT metric_version FROM evaluation_results "
+                "WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()[0]
+            == "v2"
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM evaluation_feedback "
+                "WHERE definition_id = 'def-answer-relevance' "
+                "AND definition_version = 'v2'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM evaluation_definition_usage "
+                "WHERE definition_id = 'def-answer-relevance' "
+                "AND definition_version = 'v2'"
+            ).fetchone()[0]
+            == 1
+        )
+        marker = conn.execute(
+            "SELECT name FROM evaluation_schema_migrations WHERE version = 1004"
+        ).fetchone()
+        assert marker is not None
+        assert marker[0] == "preset-version-integer-rename"
+
+        # 幂等：标记已记录，重启重跑零改动
+        assert await store.rename_hash_preset_versions_once() == 0
+        with sqlite3.connect(str(db_path)) as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM evaluation_definitions "
+                    "WHERE version LIKE 'v1-%'"
+                ).fetchone()[0]
+                == 0
+            )
+            # 不可变触发器按原 DDL 恢复（事务内摘除、更新后重建）
+            triggers = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+                ).fetchall()
+            }
+            assert {
+                "trg_evaluation_definitions_no_update",
+                "trg_evaluation_results_no_update",
+                "trg_evaluation_attempts_no_update",
+            } <= triggers
+            # 恢复后的触发器仍然生效：更新定义行被拒绝
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute("BEGIN")
+                conn.execute(
+                    "UPDATE evaluation_definitions SET metric_name = 'x' "
+                    "WHERE definition_id = 'def-answer-relevance'"
+                )
+
+    async def test_rename_orders_multiple_hash_rows_same_id(self, tmp_path):
+        """同 id 多个 hash 行依次重命名：已分配新名计入既有集合防碰撞。"""
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        await store.save_definition(
+            _definition_payload(
+                metric_name="first_metric",
+                version=self._hash_version("c"),
+            )
+        )
+        await store.save_definition(
+            _definition_payload(
+                metric_name="second_metric",
+                version=self._hash_version("d"),
+            )
+        )
+
+        renamed = await store.rename_hash_preset_versions_once()
+
+        assert renamed == 2
+        with sqlite3.connect(str(db_path)) as conn:
+            versions = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT version FROM evaluation_definitions "
+                    "WHERE definition_id = 'def-answer-relevance' "
+                    "ORDER BY version"
+                ).fetchall()
+            ]
+        assert versions == ["v2", "v3"]
+
+    async def test_rename_without_hash_rows_records_marker_zero_changes(
+        self, tmp_path
+    ):
+        """无 hash 版本行：零重命名但仍记录标记（幂等语义恒成立）。"""
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        await store.save_definition(_definition_payload(version="v1"))
+        await store.save_definition(_definition_payload(version="v2"))
+
+        assert await store.rename_hash_preset_versions_once() == 0
+
+        with sqlite3.connect(str(db_path)) as conn:
+            versions = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT version FROM evaluation_definitions ORDER BY version"
+                ).fetchall()
+            ]
+            marker = conn.execute(
+                "SELECT COUNT(*) FROM evaluation_schema_migrations "
+                "WHERE version = 1004"
+            ).fetchone()[0]
+        assert versions == ["v1", "v2"]
+        assert marker == 1
+
+    async def test_rename_failure_rolls_back_and_retries(self, tmp_path, monkeypatch):
+        """迁移中途失败整体回滚：账本无标记、数据原样，下次调用重试成功。"""
+        db_path = tmp_path / "evaluations.db"
+        store = SQLiteEvaluationStore(str(db_path))
+        await store.save_definition(
+            _definition_payload(version=self._hash_version("e"))
+        )
+        original = _evaluation_store_module._definition_row_payload
+        calls = {"count": 0}
+
+        def flaky(definition):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError("injected rename failure")
+            return original(definition)
+
+        monkeypatch.setattr(
+            _evaluation_store_module, "_definition_row_payload", flaky
+        )
+        with pytest.raises(RuntimeError):
+            await store.rename_hash_preset_versions_once()
+        monkeypatch.undo()
+        with sqlite3.connect(str(db_path)) as conn:
+            # 回滚完整：版本名未改、无标记
+            assert (
+                conn.execute(
+                    "SELECT version FROM evaluation_definitions"
+                ).fetchone()[0]
+                == self._hash_version("e")
+            )
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM evaluation_schema_migrations "
+                    "WHERE version = 1004"
+                ).fetchone()[0]
+                == 0
+            )
+        # 重试成功
+        assert await store.rename_hash_preset_versions_once() == 1

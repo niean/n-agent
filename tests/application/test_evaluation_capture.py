@@ -811,6 +811,66 @@ class TestBackgroundConsumer:
         finally:
             await service.stop()
 
+    async def test_persist_multi_target_preset_expands_online_jobs(
+        self, tmp_path
+    ):
+        """multi_target 正本的线上链路（真实服务+真实账本）：捕获按
+        agent_run 成员展开双目标正本，作业使用正本真实版本，不产生
+        experiment-v* 镜像作业。"""
+        import sqlite3
+
+        from app.application.evaluation_service import EvaluationService
+        from app.infrastructure.evaluation.store import SQLiteEvaluationStore
+
+        store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+        evaluation = EvaluationService(store, enabled=True)
+        await evaluation.register_preset_definitions("judge-model-a")
+        usage = await store.get_definition_usage(
+            "agent.answer_relevance", "v1"
+        )
+        await store.upsert_definition_usage(
+            "agent.answer_relevance",
+            "v1",
+            online_enabled=True,
+            expected_revision=usage["revision"],
+            updated_by="test",
+        )
+        evidence = FakeEvidenceStore()
+        service = make_capture_service(
+            rate=1.0, evidence_store=evidence, evaluation_service=evaluation,
+        )
+        await service.start()
+        try:
+            service.capture_agent_run(
+                subject_id="sess-1:abcd",
+                session_id="sess-1",
+                run_id="run-1",
+                query="q",
+                final_answer="a",
+                failed=False,
+                finish_reason="stop",
+            )
+
+            def job_counts():
+                with sqlite3.connect(store.path) as conn:
+                    return conn.execute(
+                        "SELECT COUNT(*) FROM evaluation_jobs WHERE "
+                        "definition_id = 'agent.answer_relevance'"
+                    ).fetchone()[0]
+
+            assert await wait_until(lambda: job_counts() == 1)
+            with sqlite3.connect(store.path) as conn:
+                versions = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT definition_version FROM evaluation_jobs "
+                        "WHERE definition_id = 'agent.answer_relevance'"
+                    ).fetchall()
+                ]
+            assert versions == ["v1"]
+        finally:
+            await service.stop()
+
 
 class TestQueueLifecycle:
     async def test_repeated_start_stop_no_task_leak(self):

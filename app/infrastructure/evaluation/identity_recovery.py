@@ -24,11 +24,16 @@ import uuid
 
 _REF = re.compile(r"snapshots/([0-9a-f]{64})\.json\Z")
 _ORIGINAL = ("target_json", "snapshot_ref", "snapshot_hash", "payload_hash")
+# 只读诊断判版的必需表（v8/v9 表名兼容）；版本上限与 store 的
+# SCHEMA_VERSION 同源，避免两处漂移
+_RECOVERY_REQUIRED_TABLES = (
+    "evaluation_samples", "evaluation_jobs", "evaluation_results",
+)
 
 
 @contextmanager
 def _readonly(path: Path):
-    conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+    conn = _raw_sqlite_connect(path.absolute().as_uri() + "?mode=ro", uri=True)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN")
@@ -37,8 +42,44 @@ def _readonly(path: Path):
         conn.close()
 
 
+def _raw_sqlite_connect(*args, **kwargs) -> sqlite3.Connection:
+    """sqlite3.connect 裸连接（解包观测代理）。
+
+    OTel sqlite3 插桩在进程内全局替换 connect，后续连接返回
+    TracedConnectionProxy——代理对象不能作为 ``Connection.backup()``
+    的对端（TypeError）。恢复工具是离线运维入口，不承载业务追踪语义，
+    统一取 ``__wrapped__`` 裸连接，未插桩环境下原样返回。"""
+    conn = sqlite3.connect(*args, **kwargs)
+    return getattr(conn, "__wrapped__", conn)
+
+
 def _table(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _assert_readable_ledger(conn: sqlite3.Connection) -> None:
+    """只读诊断判版（非写入，spec 部署约束"只读诊断入口不得触发重置"）。
+
+    以 PRAGMA user_version 与必需表存在性判定可读性：旧账本
+    （user_version < 当前版本，表名兼容）允许读取；未来版本或缺必需表
+    报告明确错误——只读诊断不重置、不建库、不猜测。"""
+    from app.infrastructure.evaluation.store import SCHEMA_VERSION
+
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version > SCHEMA_VERSION:
+        raise ValueError(
+            f"评估账本 schema 版本超前（user_version={version} 高于支持的 "
+            f"v{SCHEMA_VERSION}），只读诊断无法读取，请使用更新版本的应用"
+        )
+    missing = [
+        name for name in _RECOVERY_REQUIRED_TABLES
+        if not _table(conn, name)
+    ]
+    if missing:
+        raise ValueError(
+            f"评估账本缺少必需表 {missing}，无法读取（账本未初始化或"
+            "不是评估账本）"
+        )
 
 
 def _text(value: Any) -> str | None:
@@ -146,6 +187,7 @@ def plan_recovery(evaluation_path, business_path, snapshots_root, *, sample_id=N
                            "evaluation_path": str(evaluation_path.absolute()), "business_path": str(business_path.absolute()),
                            "snapshots_root": str(root.absolute()), "items": []}
     with _readonly(evaluation_path) as evaluation, _readonly(business_path) as business:
+        _assert_readable_ledger(evaluation)
         query = "SELECT DISTINCT s.* FROM evaluation_samples s JOIN evaluation_jobs j ON j.sample_id=s.sample_id WHERE j.experiment_id IS NOT NULL"
         rows = evaluation.execute(query + (" AND s.sample_id=?" if sample_id else "") + " ORDER BY s.sample_id", (sample_id,) if sample_id else ()).fetchall()
         plan["experimental_samples"] = len(rows)
@@ -198,16 +240,31 @@ def _write_report(path: Path, plan):
 
 
 async def apply_plan(plan: dict[str, Any], report_path) -> dict[str, Any]:
-    """Persist audit first, back up before DDL/writes, then revalidate each item."""
+    """Persist audit first, guard ledger schema, back up, then revalidate.
+
+    恢复写入仅在当前 schema 账本上执行：写模式打开旧账本会触发 v9 原子
+    重置（清空账本历史），恰好毁掉待恢复的数据——v8 旧账本只允许只读
+    诊断（plan_recovery），恢复写入前必须先完成升级。"""
     report_path = Path(report_path)
     _write_report(report_path, plan)
     pending = [item for item in plan["items"] if item["status"] == "planned"]
     if not pending:
         return plan
     evaluation_path = Path(plan["evaluation_path"])
+    from app.infrastructure.evaluation.store import SCHEMA_VERSION
+    with _readonly(evaluation_path) as conn:
+        ledger_version = int(
+            conn.execute("PRAGMA user_version").fetchone()[0]
+        )
+    if ledger_version != SCHEMA_VERSION:
+        raise ValueError(
+            f"评估账本 schema 版本为 {ledger_version}，恢复写入仅支持当前"
+            f" schema {SCHEMA_VERSION}；旧账本须先完成升级（升级会重置账本"
+            "历史），禁止在非当前版本账本上执行恢复写入"
+        )
     backup_path = report_path.with_name(report_path.name + f".{uuid.uuid4().hex}.backup.sqlite3")
     os.close(os.open(backup_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    with _readonly(evaluation_path) as source, sqlite3.connect(backup_path) as destination:
+    with _readonly(evaluation_path) as source, _raw_sqlite_connect(backup_path) as destination:
         source.backup(destination)
     plan["backup_path"] = str(backup_path.absolute())
     _write_report(report_path, plan)
@@ -231,6 +288,8 @@ async def apply_plan(plan: dict[str, Any], report_path) -> dict[str, Any]:
 
 
 def main(argv=None) -> int:
+    import sys
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", required=True)
     parser.add_argument("--apply", action="store_true")
@@ -239,10 +298,22 @@ def main(argv=None) -> int:
         parser.error("identity recovery must run inside Docker")
     from app.config import Settings
     settings = Settings()
-    plan = plan_recovery(settings.evaluation_ledger_path, settings.sqlite_path, settings.evaluation_snapshots_root)
+    try:
+        plan = plan_recovery(settings.evaluation_ledger_path, settings.sqlite_path, settings.evaluation_snapshots_root)
+    except ValueError as exc:
+        # 无法读取的不兼容 schema（未来版本/缺必需表）：明确报告，退 2
+        # （区别于计划内 rejected 项的退出码 1）
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     _write_report(Path(args.report), plan)
     if args.apply:
-        asyncio.run(apply_plan(plan, args.report))
+        try:
+            asyncio.run(apply_plan(plan, args.report))
+        except ValueError as exc:
+            # 与 plan_recovery 同口径：守卫类错误明确报告退 2，
+            # 不向运维裸抛 traceback（如"旧账本须先完成升级"指引）
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     print(json.dumps({"report": args.report, "backup_path": plan.get("backup_path"),
                       "summary": plan["summary"], "source_counts": plan["source_counts"],
                       "experimental_samples": plan["experimental_samples"],

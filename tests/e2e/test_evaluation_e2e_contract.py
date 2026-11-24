@@ -73,10 +73,23 @@ class TestEvaluationScriptStructure:
         # 固定 3 个已知 sample（对账分母）
         assert re.search(r"e2e-eval-fixed-[0-9]", content)
 
+    def test_ledger_path_run_unique_and_shared(self) -> None:
+        content = self._content()
+        # T8 隔离账本：路径按 RUN_TAG 唯一，经 compose override 注入容器，
+        # 应用/容器内 CLI/账本探针共用同一配置，不留固定路径残留
+        assert 'EVALUATION_DB="/app/locals/evaluations-$RUN_TAG.db"' in content
+        assert "N_AGENT_EVALUATION_LEDGER_PATH" in content
+        # 账本探针使用同一变量（容器内只读 SQLite）
+        assert 'compose exec -T n-agent python - "$EVALUATION_DB"' in content
+        # 运行结束清理本轮唯一账本文件（套件自有测试数据，按 RUN_TAG 精确匹配）
+        assert 'rm -f "$INSTALL_ROOT/locals/evaluations-$RUN_TAG.db"' in content
+        # v9 多值 target_kind（T1）：容器内定义注册载荷归一为非空元组
+        assert "target_kind = tuple(" in content
+
     def test_three_way_reconciliation(self) -> None:
         content = self._content()
         # 本地账本（容器内只读 SQLite）+ Langfuse Score API + Loki 事件
-        assert "evaluations.db" in content
+        assert "$EVALUATION_DB" in content
         assert "n-langfuse-web:3000/api/public" in content
         assert "gen_ai.evaluation.result" in content
 

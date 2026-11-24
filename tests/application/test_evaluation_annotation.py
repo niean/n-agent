@@ -41,10 +41,6 @@ from app.domain.evaluation.models import (
     EvaluationValidationError,
 )
 from app.infrastructure.evaluation.store import SQLiteEvaluationStore
-from tests.infrastructure.evaluation._degraded_helpers import (
-    drop_feedback_thread_indexes,
-    force_schema_v7,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +166,7 @@ def make_definition(**overrides) -> dict:
         definition_id="quality.judge",
         version="v1",
         metric_name="quality.judge",
-        target_kind="agent_run",
+        target_kind=("agent_run",),
         method="llm_judge",
         required_fields=("query", "answer"),
         evidence_policy="snapshot_required",
@@ -940,87 +936,8 @@ class TestSubmitAnnotation:
 # ---------------------------------------------------------------------------
 # 降级索引库（v8 迁移降级分支遗留状态）上的事务内 CAS
 # ---------------------------------------------------------------------------
-
-
-async def _make_degraded_index_store(tmp_path):
-    """构造降级非唯一索引库：先建正常库 -> 拆线程索引 -> 插同线程同
-    revision 历史冲突行 -> 降回 v7 -> 重开触发 v8 迁移降级。返回
-    (store, result_id)，result_id 为可标注的 agent_run 自动结果。
-    索引降级 helpers 与 store 测试共用（_degraded_helpers）；播种数据
-    差异属测试意图，保留在本文件。"""
-    db_path = Path(str(tmp_path)) / "evaluations-degraded.db"
-    store = SQLiteEvaluationStore(str(db_path))
-    result_id = await seed_agent_run_result(store)
-    drop_feedback_thread_indexes(db_path)
-    for feedback_id in ("fb-dup-a", "fb-dup-b"):
-        await store.save_feedback({
-            "feedback_id": feedback_id,
-            "actor_ref": ANNOTATION_DASHBOARD_ACTOR,
-            "definition_id": "quality.judge",
-            "definition_version": "v1",
-            "target": {
-                "service": "n-agent",
-                "kind": "agent_run",
-                "subject_id": "run-1",
-                "subject_revision": "stop",
-            },
-            "value": 0.1,
-            "revision": 1,
-        })
-    force_schema_v7(db_path)
-    store = SQLiteEvaluationStore(str(db_path))
-    return store, result_id
-
-
-def _thread_revision_row_counts(store) -> dict:
-    """dashboard@run-1@stop@quality.judge@v1 线程内各 revision 的行数。"""
-    with sqlite3.connect(str(store.path)) as conn:
-        rows = conn.execute(
-            "SELECT revision, COUNT(*) FROM evaluation_feedback "
-            "WHERE actor_ref = ? AND definition_id = ? "
-            "AND target_subject_id = ? GROUP BY revision",
-            (ANNOTATION_DASHBOARD_ACTOR, "quality.judge", "run-1"),
-        ).fetchall()
-    return {int(revision): count for revision, count in rows}
-
-
-class TestSubmitAnnotationDegradedIndex:
-    async def test_concurrent_same_revision_on_degraded_index_single_winner(
-        self, tmp_path
-    ):
-        """降级非唯一索引库上并发同 revision 标注提交：权威 CAS 必须在
-        BEGIN IMMEDIATE 写事务内复查（expected == MAX(revision)，唯一索引
-        与降级索引统一生效），仅一成功、落败方 409，且不产生同线程同
-        revision 重复行（spec 4.4 / plan Task 6 S4 硬性要求：降级库禁止
-        重复 revision）。"""
-        store, result_id = await _make_degraded_index_store(tmp_path)
-        evaluation_service = EvaluationService(
-            store,
-            enabled=True,
-            delivery_sink_specs=(
-                {"sink": "langfuse", "projection_version": "v1"},
-            ),
-        )
-        service = make_submittable_service(store, evaluation_service)
-
-        outcomes = await asyncio.gather(
-            service.submit_annotation(
-                result_id, value=0.8, request_key="rk-dg1", expected_revision=1
-            ),
-            service.submit_annotation(
-                result_id, value=0.6, request_key="rk-dg2", expected_revision=1
-            ),
-            return_exceptions=True,
-        )
-        errors = [o for o in outcomes if isinstance(o, Exception)]
-        succeeded = [o for o in outcomes if not isinstance(o, Exception)]
-        assert len(succeeded) == 1
-        assert len(errors) == 1
-        assert isinstance(errors[0], EvaluationRevisionConflictError)
-        # 降级库禁止重复 revision：本次提交产生的 revision（>=2）至多
-        # 一行（revision=1 的两行是构造降级库的历史冲突 fixture，修复不
-        # 追溯清理既有重复行）
-        counts = _thread_revision_row_counts(store)
-        new_counts = {r: c for r, c in counts.items() if r >= 2}
-        assert all(count == 1 for count in new_counts.values()), new_counts
-        assert counts.get(2) == 1
+# v9 起旧账本升级走整体重置，feedback 线程唯一索引在每个当前库初始化时
+# 幂等重建，降级非唯一索引状态不再可产生（store 侧 fail-fast 断言见
+# tests/infrastructure/evaluation/test_evaluation_store.py
+# TestFeedbackFullThread.test_v9_reopen_fails_fast_on_tampered_feedback_unique_index）；
+# 事务内 expected_revision CAS 复查由既有 CAS 用例覆盖。

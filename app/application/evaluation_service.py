@@ -40,6 +40,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -437,7 +438,7 @@ def definition_to_mapping(definition: EvaluatorDefinition) -> dict[str, Any]:
         "definition_id": definition.definition_id,
         "version": definition.version,
         "metric_name": definition.metric_name,
-        "target_kind": definition.target_kind,
+        "target_kind": list(definition.target_kind),
         "method": definition.method,
         "required_fields": list(definition.required_fields),
         "evidence_policy": definition.evidence_policy,
@@ -458,13 +459,24 @@ def definition_to_mapping(definition: EvaluatorDefinition) -> dict[str, Any]:
 
 
 def definition_from_mapping(mapping: Mapping[str, Any]) -> EvaluatorDefinition:
-    """从 store 保存的定义映射还原领域 VO（构造期不变量重新校验）。"""
+    """从 store 保存的定义映射还原领域 VO（构造期不变量重新校验）。
+
+    target_kind 仅收合法数组（T1 多值化：数组转元组，域 VO 再做词表/
+    去重/字典序规范化）；旧单值字符串形态拒绝，存量数据迁移由 T2 承担。"""
+    # target_kind 形状守卫先于构造 try 块：保持独立文案，也避免扩大
+    # 下方 except 的豁免面（其余字段的既有包装语义不变）。
+    raw_target_kinds = mapping.get("target_kind")
+    if not isinstance(raw_target_kinds, list) or not raw_target_kinds:
+        raise EvaluationValidationError(
+            f"definition 映射必须包含非空数组 target_kind: "
+            f"{raw_target_kinds!r}"
+        )
     try:
         return EvaluatorDefinition(
             definition_id=mapping["definition_id"],
             version=mapping["version"],
             metric_name=mapping["metric_name"],
-            target_kind=mapping["target_kind"],
+            target_kind=tuple(raw_target_kinds),
             method=mapping["method"],
             required_fields=tuple(mapping["required_fields"]),
             evidence_policy=mapping["evidence_policy"],
@@ -756,10 +768,13 @@ class EvaluationService:
 
     @staticmethod
     def helpful_definition_factory(
-        definition_id: str, version: str, *, target_kind: str = "agent_run"
+        definition_id: str,
+        version: str,
+        *,
+        target_kind: tuple[str, ...] = ("agent_run",),
     ) -> EvaluatorDefinition:
         """构造 human 方法定义 VO（feedback.helpful 及同形态定义复用；
-        target_kind 区分运行人评与会话人评目标）。"""
+        target_kind 区分运行人评与会话人评目标，T1 起为多值元组）。"""
         return EvaluatorDefinition(
             definition_id=definition_id,
             version=version,
@@ -801,7 +816,7 @@ class EvaluationService:
         await self.register_definition(
             self.helpful_definition_factory(
                 "feedback.session_helpful", "v1",
-                target_kind="session_feedback",
+                target_kind=("session_feedback",),
             )
         )
 
@@ -814,54 +829,73 @@ class EvaluationService:
             "definition_id": "agent.task_success",
             "target_kind": "agent_run",
             "output_type": "boolean",
+            "description": "任务执行是否成功",
         },
         {
             "definition_id": "agent.tool_contract",
             "target_kind": "agent_run",
             "output_type": "boolean",
+            "description": "工具调用是否符合契约，如入参是否符合Schema",
         },
         {
             "definition_id": "agent.scenario_assertions",
             "target_kind": "agent_run",
             "output_type": "boolean",
+            "description": "Agent的实际表现是否满足测试用例的每项要求(场景测试)",
         },
         {
             "definition_id": "kb.recall_at_5",
             "target_kind": "retrieval",
             "output_type": "number",
+            "description": "前5个检索结果找到了多少比例的相关内容",
         },
         {
             "definition_id": "kb.ndcg_at_5",
             "target_kind": "retrieval",
             "output_type": "number",
+            "description": "前5个检索结果是否把更相关的内容排在前面",
         },
         {
             "definition_id": "kb.mrr_at_5",
             "target_kind": "retrieval",
             "output_type": "number",
+            "description": "前5个检索结果中，第1个相关结果排第几",
         },
     )
 
     _PRESET_JUDGE: tuple[dict[str, Any], ...] = (
         {
             "definition_id": "agent.answer_correctness",
-            "target_kind": "agent_run",
+            # 依赖参考答案（reference 槽线上快照不提供）：仅进实验，
+            # 线上不声明目标（作业展开按成员匹配自动不派）
+            "target_kind": "experiment_item",
             "required_fields": ("request", "answer", "reference"),
+            "description": "回答是否正确(对照参考答案)",
         },
         {
             "definition_id": "agent.answer_relevance",
             "target_kind": "agent_run",
             "required_fields": ("request", "answer"),
+            "description": "回答是否相关(切题)",
         },
         {
-            "definition_id": "rag.faithfulness",
+            "definition_id": "agent.answer_completeness",
+            # 同 answer_correctness：依赖参考答案，仅进实验
+            "target_kind": "experiment_item",
+            "required_fields": ("request", "answer", "reference"),
+            "description": "回答是否完整(关键要点无遗漏)",
+        },
+        {
+            "definition_id": "agent.answer_faithfulness",
             "target_kind": "agent_run",
             "required_fields": ("answer", "contexts"),
+            "description": "回答是否有检索资料依据(忠实性)",
         },
         {
             "definition_id": "kb.context_relevance",
             "target_kind": "retrieval",
             "required_fields": ("query", "chunks"),
+            "description": "检索到的内容是否与查询相关(切题)",
         },
         {
             # plan T3：场景语义质量（逐轮 0/0.5/1，最终分取最低档）；
@@ -869,15 +903,37 @@ class EvaluationService:
             "definition_id": "agent.scenario_quality",
             "target_kind": "agent_run",
             "required_fields": ("turns", "scenario_evidence"),
+            "description": "按测试用例的要求给Agent每轮表现打分，取最低分(场景测试)",
         },
     )
 
-    # 离线实验 variant 版本（24 项三方审阅 #1）：实验 runner 只接受
-    # target_kind=experiment_item/retrieval 的评分定义（T13），而线上
-    # 正式预设是 agent_run——同 metric 增设 experiment_item 镜像定义
-    # （definition_id 不变、版本域隔离），metric_name 保持正式目录名，
-    # 门禁策略 required_metrics 无需感知 variant
-    EXPERIMENT_PRESET_VERSION = "experiment-v1"
+    # v9 多目标正本（spec 3）：agent_run 自动预设同时声明线上与实验
+    # 目标，一份定义服务两类评分，消除 experiment-v* 镜像副本；kb.*
+    # 预设仅声明 retrieval（实验数据集与 case 仍是单值业务目标）。
+    # experiment_item 键：依赖参考答案的 judge 预设（correctness/
+    # completeness）仅进实验——线上快照无 reference 槽，线上展开恒
+    # missing_reference 空转，故不声明线上目标（作业展开按成员匹配
+    # 自动不派，账本不积累无意义 skipped 行）。
+    # 映射按目录单值 kind 键入，键入即取整个元组——同类预设一律同键，
+    # 勿静默复用语义不符的键。
+    _PRESET_TARGET_KINDS: dict[str, tuple[str, ...]] = {
+        "agent_run": ("agent_run", "experiment_item"),
+        "experiment_item": ("experiment_item",),
+        "retrieval": ("retrieval",),
+    }
+
+    @classmethod
+    def _preset_target_kinds(cls, preset: Mapping[str, Any]) -> tuple[str, ...]:
+        """按目录单值 kind 取预设目标元组，漏配给出来源与合法键。"""
+        kind = preset["target_kind"]
+        try:
+            return cls._PRESET_TARGET_KINDS[kind]
+        except KeyError:
+            raise ValueError(
+                f"预设 {preset.get('definition_id', '<unknown>')} 的目标种类 "
+                f"{kind!r} 未在 _PRESET_TARGET_KINDS 登记目标元组"
+                f"（合法键: {sorted(cls._PRESET_TARGET_KINDS)}）"
+            ) from None
 
     @classmethod
     def preset_definitions(
@@ -885,8 +941,8 @@ class EvaluationService:
     ) -> tuple[EvaluatorDefinition, ...]:
         """spec 8 正式指标目录的预设定义（v1，不可变；启动期幂等注册）。
 
-        - deterministic 五个：worker 内建 handler 执行；
-        - llm_judge 四个：judge_model 取组合根 Judge 供给（env 基线或
+        - deterministic：worker 内建 handler 执行；
+        - llm_judge：judge_model 取组合根 Judge 供给（env 基线或
           None = 跟随组合根默认供给）；T4 起 Judge 未配置（None）也注册
           llm_judge 预设——定义跟随默认供给，Provider 就绪后即可执行
           （不再"注册即死条目"）；
@@ -899,7 +955,7 @@ class EvaluationService:
                     definition_id=preset["definition_id"],
                     version="v1",
                     metric_name=preset["definition_id"],
-                    target_kind=preset["target_kind"],
+                    target_kind=cls._preset_target_kinds(preset),
                     method="deterministic",
                     required_fields=(),
                     evidence_policy="snapshot",
@@ -926,7 +982,7 @@ class EvaluationService:
                     definition_id=preset["definition_id"],
                     version="v2" if preset["definition_id"] == "agent.scenario_quality" else "v1",
                     metric_name=preset["definition_id"],
-                    target_kind=preset["target_kind"],
+                    target_kind=cls._preset_target_kinds(preset),
                     method="llm_judge",
                     required_fields=preset["required_fields"],
                     evidence_policy="snapshot",
@@ -950,26 +1006,58 @@ class EvaluationService:
         scenario_v2 = next((d for d in defs if d.metric_name == "agent.scenario_quality"), None)
         if scenario_v2 is not None:
             defs.append(replace(scenario_v2, version="v1", required_fields=("turns",)))
-        return cls._with_experiment_variants(tuple(defs))
+        return tuple(defs)
 
-    @classmethod
-    def _with_experiment_variants(
-        cls, definitions: tuple[EvaluatorDefinition, ...]
-    ) -> tuple[EvaluatorDefinition, ...]:
-        """agent_run 正式预设 -> experiment_item 镜像 variant（同内容、
-        版本域隔离）：定义不可变约束（同 id+version 必须同内容）要求
-        variant 走独立版本，target_kind 是内容的一部分。"""
-        variants = tuple(
-            replace(
-                definition,
-                version=("experiment-v2" if definition.metric_name == "agent.scenario_quality"
-                         and definition.version == "v2" else cls.EXPERIMENT_PRESET_VERSION),
-                target_kind="experiment_item",
-            )
-            for definition in definitions
-            if definition.target_kind == "agent_run"
+    @staticmethod
+    def _next_preset_version(existing_versions) -> str:
+        """预设内容冲突的下一个顺序版本：v{n}，n = 既有版本中最大整数
+        后缀 + 1（最小 2）。非整数版本（如历史 hash 后缀残留）不参与
+        分配，保证版本名形如 v1/v2/v3 递增。"""
+        max_n = 1
+        for version in existing_versions:
+            matched = re.fullmatch(r"v(\d+)", str(version))
+            if matched:
+                max_n = max(max_n, int(matched.group(1)))
+        return f"v{max_n + 1}"
+
+    async def _register_preset_next_version(
+        self, definition: EvaluatorDefinition
+    ) -> None:
+        """预设内容冲突后的顺序版本注册（v{n} 规则）。
+
+        整数版本无内容寻址：逐一取既有定义正文，剔除 version 字段后比对
+        内容哈希，同内容已登记则幂等跳过（重放语义）；否则登记到下一个
+        顺序整数版本（n = 既有最大整数后缀 + 1）。并发竞争导致的目标版本
+        冲突重算重试（有限次，超限上抛由调用方按启动失败处理）。"""
+        content_mapping = definition_to_mapping(definition)
+        content_mapping.pop("version", None)
+        content_hash = _sha256_hex(content_mapping)
+        for _attempt in range(3):
+            rows = await self._store.list_definitions()
+            existing = [
+                row["version"]
+                for row in rows
+                if row["definition_id"] == definition.definition_id
+            ]
+            for version in existing:
+                row = await self._store.get_definition(
+                    definition.definition_id, version
+                )
+                stored_mapping = dict(row["definition"])
+                stored_mapping.pop("version", None)
+                if _sha256_hex(stored_mapping) == content_hash:
+                    return  # 同内容已在既有版本登记：幂等跳过
+            try:
+                await self.register_definition(replace(
+                    definition,
+                    version=self._next_preset_version(existing),
+                ))
+                return
+            except EvaluationConflictError:
+                continue  # 极端并发竞争：重算下一版本
+        raise EvaluationConflictError(
+            f"预设 {definition.definition_id} 顺序版本注册连续冲突"
         )
-        return definitions + variants
 
     async def register_preset_definitions(self, judge_model: str | None) -> None:
         """启动期幂等注册 spec 8 正式指标预设定义（同版本同内容重放）。
@@ -981,12 +1069,10 @@ class EvaluationService:
             try:
                 await self.register_definition(definition)
             except EvaluationConflictError:
-                # 启用/更换 Judge 不覆盖既有不可变定义，也不让一个旧预设
-                # 阻断后续 experiment_item 镜像的注册。新内容得到稳定版本。
-                content_hash = _sha256_hex(definition_to_mapping(definition))
-                await self.register_definition(replace(
-                    definition, version=definition.version + "-" + content_hash[:16],
-                ))
+                # 启用/更换 Judge 不覆盖既有不可变定义；正常冲突由顺序
+                # 版本兜住，不让一个旧预设阻断后续预设的注册（重试耗尽的
+                # 病态并发场景上抛，由启动装配记录并下次启动重试）。
+                await self._register_preset_next_version(definition)
 
     # ------------------------------------------------------------------
     # submit_sample
@@ -1049,11 +1135,20 @@ class EvaluationService:
         mode_component = (
             "online" if request.experiment_id is None else request.mode
         )
-        # 定义先解析后写入：任一 definition 不存在整体拒绝，不落半截样本
+        # 定义先解析后写入：任一 definition 不存在或不含样本实际目标时
+        # 整体拒绝，不落半截样本（spec 6：显式绑定先校验完整定义引用
+        # 批次，再首次写账；错目标在任何对应记录写入前拒绝）。成员关系
+        # 读 store 已校验的正文 target_kind 数组，无需还原完整 VO
         for key in request.definitions:
-            await self._store.get_definition(
+            definition_row = await self._store.get_definition(
                 key.definition_id, key.definition_version
             )
+            members = definition_row["definition"]["target_kind"]
+            if request.target.kind not in members:
+                raise EvaluationValidationError(
+                    f"定义 {key.definition_id}@{key.definition_version} "
+                    f"不适用于目标 {request.target.kind}"
+                )
         await self._check_capacity()
 
         sample_id = await self._store.save_sample(
@@ -1258,6 +1353,13 @@ class EvaluationService:
             request.definition_id, request.definition_version
         )
         definition = definition_from_mapping(definition_row["definition"])
+        # 显式绑定成员契约（spec 6）：定义不含反馈目标时拒绝，幂等复用
+        # 与任何写入之前生效
+        if request.target.kind not in definition.target_kind:
+            raise EvaluationValidationError(
+                f"定义 {request.definition_id}@{request.definition_version} "
+                f"不适用于目标 {request.target.kind}"
+            )
         validate_evaluation_value(definition, request.value)
 
         payload_hash = feedback_payload_hash(

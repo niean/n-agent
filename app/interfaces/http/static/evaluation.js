@@ -303,6 +303,15 @@
     return el('span', 'badge badge--' + badgeVariant(status), status || '-');
   }
 
+  // 目标类型统一文本渲染（multi_target）：聚合行/详情/目录的 target_kind
+  // 为成员数组，以“成员, 成员”文本展示；兼容旧标量与空值。成员按
+  // 字符串过滤，脏数据（嵌套数组/对象/空串）不进入渲染
+  function targetKindText(value) {
+    const kinds = (Array.isArray(value) ? value : (value ? [value] : []))
+      .filter((kind) => typeof kind === 'string' && kind.trim());
+    return kinds.length ? kinds.join(', ') : '-';
+  }
+
   // 共享表格构建（与 observations-otel.js 同款 document-table 组件）。
   // headers 允许字符串或 { label, numeric?, tip? }；numeric 为唯一数值列
   // 声明，纯文本数值单元格右对齐并经 formatNumber 千分位；Node 单元格
@@ -928,8 +937,8 @@
   // 共享类，不新增 CSS 文件）；标签文本复用 evaluations-filter__label
   // （共享类显式声明字号 token，不依赖 body 继承）。label 挂
   // evaluations-checkbox-label：覆盖全局 label 的 flex-direction:column
-  // （styles.css 全局规则会把 checkbox 与文本压成上下两行），恢复行内
-  // 水平居中对齐。
+  // （styles.css 全局规则会把 checkbox 与文本压成上下两行），名称在左、
+  // checkbox 在右，文本 span 撑满剩余宽度使同列 checkbox 右缘垂直对齐。
   function buildSessionSourceCheckboxGroup(checkedValues) {
     const group = el('div');
     group.setAttribute('role', 'group');
@@ -944,7 +953,8 @@
       input.name = 'evaluation_session_source_allowlist';
       input.value = value;
       input.checked = checkedValues.includes(value);
-      item.append(input, el('span', 'evaluations-filter__label', label));
+      // 名称在前、checkbox 在后；点击 label 文本仍可切换勾选
+      item.append(el('span', 'evaluations-filter__label', label), input);
       group.appendChild(item);
       inputs.push(input);
     });
@@ -2902,14 +2912,14 @@
         dataBody.appendChild(el('div', 'empty-state',
           '暂无能力目录。当前没有可注册的指标组合，请检查评估服务配置。'));
       } else {
-        // spec 4.2：仅目录内组合可注册自动评估器
-        dataBody.appendChild(blockTitle('能力目录（仅目录内组合可注册自动评估器）'));
+        // spec 4.2：仅目录内组合可注册自动评估器（页面即目录，不再重复标题）
         dataBody.appendChild(scrollTable(table(
-          ['方法', '指标', '目标类型', '输出类型', '状态'],
+          ['方法', '指标', '描述', '目标类型', '输出类型', '状态'],
           sliced.pageItems.map((entry) => [
             EVALUATOR_METHOD_LABELS[entry.method] || entry.method,
             entry.metric_name,
-            entry.target_kind,
+            entry.description || '-',
+            targetKindText(entry.target_kind),
             entry.output_type,
             evaluatorStatusText(entry, judgeConfigured),
           ]),
@@ -2992,6 +3002,14 @@
     } catch (err) {
       if (token !== renderToken || seq !== viewRequestSeq.evaluators) return;
       const code = err && err.message ? err.message : '';
+      // 旧格式游标（服务端游标格式版本 v=1 起拒绝）返回 protocol_invalid：
+      // 仅在携带游标时自动恢复一次——清空游标栈、保留筛选，立即重取首页，
+      // 不要求手动重新查询；无游标时 protocol_invalid 属参数校验错误，
+      // 走通用重试分支，不误清栈也不形成循环
+      if (evaluatorCursor && code === 'protocol_invalid') {
+        resetEvaluatorPaging();
+        return renderEvaluators(body, renderToken);
+      }
       // protocol_invalid 在本接口也用于非游标参数校验，只有确认游标错误码
       // 才走「重新查询」清栈分支；其余错误保留筛选并给出同页重试。
       if (evaluatorCursor && code === 'cursor_invalid') {
@@ -3084,11 +3102,20 @@
           actions.appendChild(actionButton('详情',
             () => openEvaluatorDetail(item.definition_id, item.version)));
         }
+        // 历史：依据完整时间线版本数（history_version_count，独立于筛选后
+        // 的匹配版本数 version_count）控制入口——multi_target 聚合行在目标
+        // 筛选下匹配数可能为 1，但完整时间线仍有多个版本可回看
+        if ((item.history_version_count || 0) > 1) {
+          actions.appendChild(actionButton('历史',
+            () => openEvaluatorHistory(item.definition_id)));
+        } else {
+          actions.appendChild(disabledButton('历史'));
+        }
         return [
           item.definition_id,
           item.version,
           item.metric_name,
-          item.target_kind,
+          targetKindText(item.target_kind),
           EVALUATOR_METHOD_LABELS[item.method] || item.method,
           statusBadge(usage.online_enabled ? '已启用' : '未启用'),
           actions,
@@ -3096,6 +3123,50 @@
       }),
       )));
     dataBody.appendChild(evaluatorPager);
+  }
+
+  // 评估器历史 Modal：详情类弹窗（mountDetailModal，不响应 backdrop 点击），
+  // 风格对齐数据集历史。仅传 definition_id 拉取完整时间线（新到旧）——
+  // multi_target 聚合行的 target_kind 是成员数组，回传目标成员会静默把
+  // 时间线缩小成单成员切片；入口可见性由列表依据 history_version_count
+  // 控制，这里不再过滤最新匹配版本，完整时间线包含全部版本。行内详情先
+  // 关弹窗再复用 openEvaluatorDetail 的逐版本请求。
+  async function openEvaluatorHistory(definitionId) {
+    const requestToken = renderToken;
+    let data;
+    try {
+      data = await api.evaluations.listEvaluators({ definition_id: definitionId });
+    } catch (err) {
+      alertMessage('评估器历史加载失败：' + (err && err.message ? err.message : ''));
+      return;
+    }
+    if (requestToken !== renderToken) return;
+    const items = Array.isArray(data.items) ? data.items : [];
+    const frame = buildFrame('评估器历史 - ' + definitionId);
+    if (!items.length) {
+      frame.form.appendChild(el('div', 'empty-state', '该评估器没有历史版本。'));
+    } else {
+      frame.form.appendChild(scrollTable(table(
+        ['版本', '目标类型', '方法', '在线状态', '操作'],
+        items.map((item) => {
+          const usage = item.usage || {};
+          const actions = el('div', 'row-actions');
+          actions.appendChild(actionButton('详情', () => {
+            closeBackdrop(frame.backdrop);
+            openEvaluatorDetail(item.definition_id, item.version);
+          }));
+          return [
+            item.version,
+            targetKindText(item.target_kind),
+            EVALUATOR_METHOD_LABELS[item.method] || item.method,
+            statusBadge(usage.online_enabled ? '已启用' : '未启用'),
+            actions,
+          ];
+        }),
+      )));
+    }
+    formActions(frame.form, '关闭');
+    mountDetailModal(frame);
   }
 
   async function openEvaluatorDetail(definitionId, version) {
@@ -3116,7 +3187,7 @@
     const kv = el('div', 'policy-list');
     kv.appendChild(kvRow('指标', definition.metric_name));
     kv.appendChild(kvRow('方法', EVALUATOR_METHOD_LABELS[definition.method] || definition.method));
-    kv.appendChild(kvRow('目标类型', definition.target_kind));
+    kv.appendChild(kvRow('目标类型', targetKindText(definition.target_kind)));
     kv.appendChild(kvRow('输出类型', definition.output_type));
     kv.appendChild(kvRow('方向', definition.direction));
     kv.appendChild(kvRow('必填字段', (definition.required_fields || []).join(', ')));
@@ -3236,35 +3307,59 @@
       methods.map((m) => [m, EVALUATOR_METHOD_LABELS[m] || m]),
       source && methods.includes(source.method) ? source.method : methods[0]);
 
-    // 动态区：指标/输出类型/Judge 字段随 method 变化，选项由能力目录生成
+    // 动态区：指标/输出类型/目标多选/Judge 字段随 method/指标/输出联动变化，
+    // 选项由能力目录生成；目标为多选控件（multi_target），成员按所选组合
+    // 从目录推导，组合变化时清除不再合法的已选成员
     const dynamic = el('div', 'evaluations-export-cases');
-    const kindSelect = document.createElement('select');
-    kindSelect.className = 'select-control';
-    kindSelect.name = 'target_kind';
     let metricControl = null;
     let outputTypeSelect = null;
+    let targetGroup = null;
     let judgeModelInput = null;
     let judgeModelDatalist = null;
     let rubricInput = null;
     let temperatureInput = null;
+    // 已选目标成员：复制场景回填来源定义的合法成员（标量兼容归一为数组），
+    // 后续组合变化只保留仍合法的成员（失效成员清除）
+    let selectedTargetKinds = source
+      ? (Array.isArray(source.target_kind) ? source.target_kind.map(String)
+        : (source.target_kind ? [String(source.target_kind)] : []))
+      : [];
+    // 来源回填只在首次构建生效，之后的联动重建以用户当前选择为准
+    let sourceApplied = false;
+
+    // 目录兼容目标成员：按方法+指标（human 指标由创建者提供，目录按 '*'
+    // 声明，不参与匹配）+输出过滤后合并各条目的目标数组
+    function catalogTargetKinds(scoped, metricValue, outputValue, method) {
+      const kinds = [];
+      scoped.forEach((entry) => {
+        if (method !== 'human' && entry.metric_name !== metricValue) return;
+        if (entry.output_type !== outputValue) return;
+        const members = (Array.isArray(entry.target_kind)
+          ? entry.target_kind
+          : (entry.target_kind ? [entry.target_kind] : []))
+          .filter((kind) => typeof kind === 'string' && kind.trim());
+        members.forEach((kind) => {
+          if (!kinds.includes(kind)) kinds.push(kind);
+        });
+      });
+      return kinds;
+    }
 
     function rebuildDynamic() {
       dynamic.textContent = '';
       const method = methodSelect.value;
       const scoped = entries.filter((entry) => entry.method === method);
-      const kinds = [];
-      scoped.forEach((entry) => {
-        if (!kinds.includes(entry.target_kind)) kinds.push(entry.target_kind);
-      });
-      setOptions(kindSelect, kinds.map((k) => [k, k]),
-        source && source.method === method ? String(source.target_kind || '') : '');
-      fieldRow(dynamic, '目标类型', kindSelect);
+      // 联动重建时保留用户当前选择；首次构建优先回填来源定义（复制场景）
+      const preferSource = source && !sourceApplied && source.method === method;
+      sourceApplied = true;
+      const prevMetric = metricControl ? String(metricControl.value || '') : '';
+      const prevOutput = outputTypeSelect ? String(outputTypeSelect.value || '') : '';
+
       // 指标：human 由创建者提供（目录按 '*' 声明）；其余从目录生成
       if (method === 'human') {
         metricControl = document.createElement('input');
         metricControl.name = 'metric_name';
-        metricControl.value = source && source.method === 'human'
-          ? String(source.metric_name || '') : '';
+        metricControl.value = preferSource ? String(source.metric_name || '') : prevMetric;
       } else {
         const metrics = [];
         scoped.forEach((entry) => {
@@ -3273,11 +3368,15 @@
         metricControl = document.createElement('select');
         metricControl.className = 'select-control';
         metricControl.name = 'metric_name';
+        const sourceMetric = preferSource ? String(source.metric_name || '') : '';
         setOptions(metricControl, metrics.map((m) => [m, m]),
-          source && source.method === method && metrics.includes(source.metric_name)
-            ? source.metric_name : (metrics[0] || ''));
+          sourceMetric && metrics.includes(sourceMetric) ? sourceMetric
+            : (metrics.includes(prevMetric) ? prevMetric : (metrics[0] || '')));
+        // 指标变化联动重建输出/目标选项
+        metricControl.addEventListener('change', rebuildDynamic);
       }
       fieldRow(dynamic, '指标', metricControl);
+
       // 输出类型：目录内该组合可用的 output_type（human 枚举全部）
       const outputTypes = [];
       scoped.forEach((entry) => {
@@ -3287,10 +3386,45 @@
       outputTypeSelect = document.createElement('select');
       outputTypeSelect.className = 'select-control';
       outputTypeSelect.name = 'output_type';
+      const sourceOutput = preferSource && outputTypes.includes(source.output_type)
+        ? String(source.output_type) : '';
       setOptions(outputTypeSelect, outputTypes.map((o) => [o, o]),
-        source && source.method === method && outputTypes.includes(source.output_type)
-          ? source.output_type : (outputTypes[0] || ''));
+        sourceOutput || (outputTypes.includes(prevOutput) ? prevOutput : (outputTypes[0] || '')));
+      // 输出变化联动重建目标选项
+      outputTypeSelect.addEventListener('change', rebuildDynamic);
       fieldRow(dynamic, '输出类型', outputTypeSelect);
+
+      // 目标多选：选项由目录按方法+指标+输出推导；已选成员仅保留仍合法的
+      // 部分（失效成员清除）。成员文本复用 evaluations-filter__label（共享
+      // 类显式声明字号 token，不依赖 body 继承）；label 挂
+      // evaluations-checkbox-label 使名称在左、checkbox 在右；两列排布经
+      // 内联 grid style，样式全部复用共享类（对齐会话类型白名单组）
+      const kindOptions = catalogTargetKinds(scoped, String(metricControl.value || ''),
+        String(outputTypeSelect.value || ''), method);
+      selectedTargetKinds = selectedTargetKinds.filter((kind) => kindOptions.includes(kind));
+      targetGroup = el('div', 'evaluations-target-kind-group');
+      targetGroup.setAttribute('role', 'group');
+      targetGroup.setAttribute('aria-label', '目标类型多选');
+      targetGroup.setAttribute('style',
+        'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:12px;row-gap:4px;');
+      kindOptions.forEach((kind) => {
+        const item = el('label', 'evaluations-checkbox-label');
+        const check = document.createElement('input');
+        check.type = 'checkbox';
+        check.name = 'target_kind';
+        check.value = kind;
+        check.checked = selectedTargetKinds.includes(kind);
+        check.addEventListener('change', () => {
+          if (check.checked) {
+            if (!selectedTargetKinds.includes(kind)) selectedTargetKinds.push(kind);
+          } else {
+            selectedTargetKinds = selectedTargetKinds.filter((k) => k !== kind);
+          }
+        });
+        item.append(el('span', 'evaluations-filter__label', kind), check);
+        targetGroup.appendChild(item);
+      });
+      fieldRow(dynamic, '目标类型', targetGroup);
       if (method === 'llm_judge') {
         judgeModelInput = document.createElement('input');
         judgeModelInput.name = 'judge_model';
@@ -3363,11 +3497,18 @@
         errorLine.hidden = false;
         return;
       }
+      // 目标为多选控件：至少选择一个目录兼容成员（无选择给校验反馈，
+      // 不发请求）；提交数组（multi_target 契约，服务端归一词表与顺序）
+      if (!selectedTargetKinds.length) {
+        errorLine.textContent = '请至少选择一个目标类型';
+        errorLine.hidden = false;
+        return;
+      }
       const payload = {
         definition_id: definitionId,
         version: version,
         metric_name: metricName,
-        target_kind: String(kindSelect.value || ''),
+        target_kind: selectedTargetKinds.slice(),
         method: String(methodSelect.value || ''),
         output_type: String(outputTypeSelect.value || ''),
       };
@@ -3743,7 +3884,8 @@
   // Sector 渲染：Provider 列表表格 + 评估供给精简区（全部 textContent/value
   // 渲染，不拼接 HTML；empty-state 复用共享样式类）。表格列与主模型页
   // Provider 列表同构（名称/类型/Base URL/Model/Key/Vision/操作），"启用"
-  // 列替换为"默认"（是/否，当前评估默认）；不包滚动层，宽度与主模型页一致。
+  // 列替换为"默认"（badge 徽章：是/否，当前评估默认，渲染效果与主模型页
+  // "启用"列一致）；不包滚动层，宽度与主模型页一致。
   function renderJudgeSupplySectors(providerBody, supplyBody, body) {
     const projection = judgeSupply.projection || {};
     const defaultId = String(projection.default_provider_id || '');
@@ -3765,7 +3907,10 @@
             provider.model || '-',
             provider.api_key_present ? '已配置' : '未配置',
             provider.supports_vision ? '✓' : '-',
-            String(provider.id) === defaultId ? '是' : '否',
+            // 默认列渲染效果与主模型页"启用"列一致：badge 徽章（是=success，否=warning）
+            String(provider.id) === defaultId
+              ? el('span', 'badge badge--success', '是')
+              : el('span', 'badge badge--warning', '否'),
             judgeProviderActions(provider, body),
           ]),
         ));

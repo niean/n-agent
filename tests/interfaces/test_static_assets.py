@@ -2191,8 +2191,10 @@ def test_select_control_shared_dropdown_contract():
 
     evaluation = (STATIC_DIR / 'evaluation.js').read_text()
     select_count = evaluation.count("document.createElement('select')")
-    assert select_count == 4, (
-        f'evaluation.js 现有 {select_count} 处 select 创建（selectControl helper + 3 处动态区），'
+    # 4 -> 3（评估器多值化 T7）：目标选择由下拉改为 checkbox 多选控件，
+    # 其余三处（selectControl helper + 指标/输出动态区）仍走共享下拉
+    assert select_count == 3, (
+        f'evaluation.js 现有 {select_count} 处 select 创建（selectControl helper + 指标/输出 2 处动态区），'
         '新增下拉必须走 selectControl 或同步接入 .select-control'
     )
     assert evaluation.count("className = 'select-control'") == select_count, (
