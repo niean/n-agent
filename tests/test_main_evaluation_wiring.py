@@ -1308,7 +1308,10 @@ def test_startup_backfill_enables_automatic_definitions(tmp_path: Path):
         else:
             assert row["usage"] is not None
             assert row["usage"]["online_enabled"] is (
-                (row["definition_id"], row["version"]) != ("agent.scenario_quality", "v1")
+                (row["definition_id"], row["version"]) not in {
+                    ("agent.scenario_quality", "v1"),
+                    ("agent.answer_relevance", "v1"),
+                }
             )
     assert human_ids == {"feedback.helpful", "feedback.session_helpful"}
     conn = sqlite3.connect(tmp_path / "evaluations.db")
@@ -1460,7 +1463,10 @@ def test_backfill_once_rolls_back_on_failure(tmp_path: Path, monkeypatch):
             assert row["usage"]["online_enabled"] is False
         else:
             assert row["usage"]["online_enabled"] is (
-                (row["definition_id"], row["version"]) != ("agent.scenario_quality", "v1")
+                (row["definition_id"], row["version"]) not in {
+                    ("agent.scenario_quality", "v1"),
+                    ("agent.answer_relevance", "v1"),
+                }
             )
 
 

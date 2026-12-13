@@ -4343,3 +4343,375 @@ class TestRunScoresRoute:
             )
             assert resp.status_code == 422, bad_token
             assert resp.json()["error"]["code"] == "cursor_invalid", bad_token
+
+
+class TestSessionIdRouteFilters:
+    """session_id 路由透传（spec 3）：results 仅 online 场景读取并转发，
+    experiment-results 忽略；run-scores/session-scores 白名单放行并透传。
+    覆盖身份/总数、未知会话 200 空页、空串等价省略、特殊 ID 原样透传、
+    无评分服务降级与游标矩阵。"""
+
+    @staticmethod
+    def _seed_session_group(
+        mgmt: _ManagementHarness, *, step: int, run_id: str,
+        session_id: str | None = None,
+    ) -> str:
+        from tests.infrastructure.evaluation.test_run_scores_page import (
+            _seed_auto_raw,
+        )
+
+        return _run(_seed_auto_raw(
+            mgmt.store, ts=_ts(step), run_id=run_id,
+            session_id=session_id,
+            definition_id=f"def-{run_id}", metric_name=f"metric-{run_id}",
+        ))
+
+    @staticmethod
+    def _scored_app(mgmt: _ManagementHarness) -> FastAPI:
+        """带评分服务的组合根（与 test_composite_run_and_session_routes
+        同构：store 即 ScoreLedger；fake 仅提供根布线（无 session_id 键，
+        会话过滤下复合证据路径由 application 层测试覆盖）。"""
+        from app.application.evaluation_scores import EvaluationScoreService
+
+        run = {
+            "id": "scored-run", "execution_kind": "dialogue",
+            "status": "completed", "started_at": 1,
+        }
+
+        async def load_snapshot(_):
+            return EvidenceSnapshot(content={
+                "answer": "answer", "tool_calls": [], "contexts": [],
+                "capture_completeness": {
+                    "tool_trace_count": 0, "retrieval_count": 0,
+                    "evidence_drops": 0,
+                },
+            }, redaction_version="test")
+
+        async def lookup_run(_):
+            return run
+
+        async def session_runs(_):
+            return [run]
+
+        scoring = EvaluationScoreService(
+            mgmt.store, mgmt.evaluation_service,
+            load_snapshot=load_snapshot, lookup_run=lookup_run,
+            list_session_runs=session_runs,
+        )
+        app = FastAPI()
+        register_evaluation_management_routes(
+            app, evaluation_service=mgmt.evaluation_service,
+            config_service=mgmt.config_service,
+            review_service=mgmt.review_service, score_service=scoring,
+        )
+        return app
+
+    def test_session_id_filters_identity_totals_empty_page_and_empty_string(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        run_a = self._seed_session_group(
+            mgmt, step=1, run_id="run-a", session_id="sess-a",
+        )
+        run_b = self._seed_session_group(
+            mgmt, step=2, run_id="run-b", session_id="sess-b",
+        )
+        with TestClient(self._scored_app(mgmt)) as client:
+            results_a = client.get(
+                "/chat/evaluations/results", params={"session_id": "sess-a"},
+            )
+            results_b = client.get(
+                "/chat/evaluations/results", params={"session_id": "sess-b"},
+            )
+            runs_a = client.get(
+                "/chat/evaluations/run-scores", params={"session_id": "sess-a"},
+            )
+            sessions_a = client.get(
+                "/chat/evaluations/session-scores",
+                params={"session_id": "sess-a"},
+            )
+            assert results_a.status_code == 200
+            assert [row["result_id"] for row in results_a.json()["items"]] == [
+                run_a,
+            ]
+            assert (results_a.json()["total_count"],
+                    results_a.json()["total_pages"]) == (1, 1)
+            assert results_b.status_code == 200
+            assert [row["result_id"] for row in results_b.json()["items"]] == [
+                run_b,
+            ]
+            assert results_b.json()["total_count"] == 1
+            assert runs_a.status_code == 200
+            assert [row["run_id"] for row in runs_a.json()["items"]] == ["run-a"]
+            assert runs_a.json()["items"][0]["session_id"] == "sess-a"
+            assert runs_a.json()["total_count"] == 1
+            assert sessions_a.status_code == 200
+            assert [
+                row["session_id"] for row in sessions_a.json()["items"]
+            ] == ["sess-a"]
+            assert (sessions_a.json()["total_count"],
+                    sessions_a.json()["total_pages"]) == (1, 1)
+            # 未知会话：三入口 200 空页（total_pages 恒 1）
+            for path in (
+                "/chat/evaluations/results",
+                "/chat/evaluations/run-scores",
+                "/chat/evaluations/session-scores",
+            ):
+                resp = client.get(path, params={"session_id": "missing"})
+                assert resp.status_code == 200, path
+                assert resp.json()["items"] == [], path
+                assert (resp.json()["total_count"],
+                        resp.json()["total_pages"]) == (0, 1), path
+            # 空串与省略等价（identity/total 一致，不产生筛选）
+            for path, key in (
+                ("/chat/evaluations/results", "result_id"),
+                ("/chat/evaluations/run-scores", "run_id"),
+                ("/chat/evaluations/session-scores", "session_id"),
+            ):
+                omitted = client.get(path)
+                empty = client.get(path, params={"session_id": ""})
+                assert empty.status_code == 200, path
+                assert [
+                    row[key] for row in empty.json()["items"]
+                ] == [row[key] for row in omitted.json()["items"]], path
+                assert (empty.json()["total_count"],
+                        empty.json()["total_pages"]) == (
+                    omitted.json()["total_count"],
+                    omitted.json()["total_pages"],
+                ), path
+            # 无过滤全量：两个会话各一条
+            assert client.get("/chat/evaluations/results").json()["total_count"] == 2
+
+    def test_session_id_special_characters_passthrough(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        special = "sess A&B=c/中文%20id"
+        run_sp = self._seed_session_group(
+            mgmt, step=1, run_id="run-sp", session_id=special,
+        )
+        with TestClient(self._scored_app(mgmt)) as client:
+            results = client.get(
+                "/chat/evaluations/results", params={"session_id": special},
+            )
+            runs = client.get(
+                "/chat/evaluations/run-scores", params={"session_id": special},
+            )
+            sessions = client.get(
+                "/chat/evaluations/session-scores",
+                params={"session_id": special},
+            )
+        assert results.status_code == runs.status_code == sessions.status_code == 200
+        assert [row["result_id"] for row in results.json()["items"]] == [run_sp]
+        assert runs.json()["items"][0]["run_id"] == "run-sp"
+        assert runs.json()["items"][0]["session_id"] == special
+        assert sessions.json()["items"][0]["session_id"] == special
+
+    def test_session_id_experiment_results_ignores_param(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        from tests.infrastructure.evaluation.test_evaluation_store import (
+            _seed_auto_result,
+        )
+
+        # 实验结果 3 条（不含 session_id），另播 1 条 online 会话结果
+        for _ in range(3):
+            _run(_seed_auto_result(mgmt.store, experiment_id="exp-1"))
+        self._seed_session_group(
+            mgmt, step=1, run_id="run-a", session_id="sess-a",
+        )
+        with_filter = mgmt.get(
+            "/chat/evaluations/experiment-results?session_id=sess-a"
+        )
+        without = mgmt.get("/chat/evaluations/experiment-results")
+        assert with_filter.status_code == without.status_code == 200
+        assert [row["result_id"] for row in with_filter.json()["items"]] == [
+            row["result_id"] for row in without.json()["items"]
+        ]
+        # 传入会话参数不产生筛选：与省略时相同的非空实验结果
+        assert with_filter.json()["items"]
+        assert with_filter.json()["total_count"] == 3
+        assert without.json()["total_count"] == 3
+        # online 场景端点同一参数仍生效（1 条会话结果）
+        assert mgmt.get(
+            "/chat/evaluations/results?session_id=sess-a"
+        ).json()["total_count"] == 1
+
+    def test_session_id_unknown_keys_results_ignored_scores_rejected(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        self._seed_session_group(
+            mgmt, step=1, run_id="run-a", session_id="sess-a",
+        )
+        with TestClient(self._scored_app(mgmt)) as client:
+            # results 端点既有语义：未知键忽略（不因 session_id 变化）
+            resp = client.get(
+                "/chat/evaluations/results",
+                params={"session_id": "sess-a", "bogus": "1"},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["total_count"] == 1
+            # 两个 scores 端点白名单外未知键拒绝（session_id 在白名单内）
+            for path in (
+                "/chat/evaluations/run-scores",
+                "/chat/evaluations/session-scores",
+            ):
+                resp = client.get(
+                    path, params={"session_id": "sess-a", "bogus": "1"},
+                )
+                assert resp.status_code == 422, path
+                assert resp.json()["error"]["code"] == "protocol_invalid", path
+
+    def test_session_id_fallback_without_score_service(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        self._seed_session_group(
+            mgmt, step=1, run_id="run-a", session_id="sess-a",
+        )
+        # mgmt 组合根无 score_service：run-scores 回退 EvaluationService
+        resp = mgmt.get("/chat/evaluations/run-scores?session_id=sess-a")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [row["run_id"] for row in body["items"]] == ["run-a"]
+        assert body["items"][0]["session_id"] == "sess-a"
+        assert body["total_count"] == 1
+        # 回退路径无加权合成投影
+        assert all("composite" not in row for row in body["items"])
+        # session-scores 无评分服务：503 service_unavailable（带/不带参数一致）
+        for query in ("", "?session_id=sess-a"):
+            resp = mgmt.get("/chat/evaluations/session-scores" + query)
+            assert resp.status_code == 503, query
+            assert resp.json()["error"]["code"] == "service_unavailable", query
+
+    def test_session_id_results_cursor_matrix(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        run_a1 = self._seed_session_group(
+            mgmt, step=1, run_id="run-a1", session_id="sess-a",
+        )
+        run_a2 = self._seed_session_group(
+            mgmt, step=2, run_id="run-a2", session_id="sess-a",
+        )
+        self._seed_session_group(
+            mgmt, step=3, run_id="run-b", session_id="sess-b",
+        )
+        # v2 游标 + 会话过滤：翻页正确（时间倒序）
+        first = mgmt.get(
+            "/chat/evaluations/results?session_id=sess-a&limit=1"
+        )
+        assert first.status_code == 200
+        assert (first.json()["total_count"],
+                first.json()["total_pages"]) == (2, 2)
+        assert first.json()["items"][0]["result_id"] == run_a2
+        assert first.json()["next_cursor"]
+        second = mgmt.get(
+            "/chat/evaluations/results?session_id=sess-a&limit=1&cursor="
+            + quote(first.json()["next_cursor"])
+        )
+        assert second.status_code == 200
+        assert [row["result_id"] for row in second.json()["items"]] == [run_a1]
+        assert second.json()["next_cursor"] is None
+        # 旧 b64 {"c","r"} 游标：省略/空串 session_id 可翻页（兼容不变）
+        legacy = base64.urlsafe_b64encode(json.dumps({
+            "c": first.json()["items"][0]["created_at"],
+            "r": run_a2,
+        }, sort_keys=True).encode("utf-8")).decode("ascii")
+        for query in (
+            f"limit=1&cursor={quote(legacy)}",
+            f"limit=1&session_id=&cursor={quote(legacy)}",
+        ):
+            resp = mgmt.get(f"/chat/evaluations/results?{query}")
+            assert resp.status_code == 200, query
+            assert [
+                row["result_id"] for row in resp.json()["items"]
+            ] == [run_a1], query
+        # 旧游标 + 会话过滤（新增过滤）拒绝：422 cursor_invalid
+        resp = mgmt.get(
+            f"/chat/evaluations/results?session_id=sess-a&cursor={quote(legacy)}"
+        )
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "cursor_invalid"
+        # 不可解码游标：422 cursor_invalid
+        resp = mgmt.get(
+            "/chat/evaluations/results?session_id=sess-a&cursor=not-base64!!"
+        )
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "cursor_invalid"
+
+    def test_session_id_scores_v2_fingerprint_conflict(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        # results/run-scores：同会话两个身份保证带会话过滤的首屏能签发 v2 游标
+        run_a1 = self._seed_session_group(
+            mgmt, step=1, run_id="run-a1", session_id="sess-a",
+        )
+        run_a2 = self._seed_session_group(
+            mgmt, step=2, run_id="run-a2", session_id="sess-a",
+        )
+        self._seed_session_group(
+            mgmt, step=3, run_id="run-b", session_id="sess-b",
+        )
+        with TestClient(self._scored_app(mgmt)) as client:
+            # results：指纹冲突 -> protocol_invalid（results 既有映射）
+            results_token = client.get(
+                "/chat/evaluations/results",
+                params={"session_id": "sess-a", "limit": 1},
+            ).json()["next_cursor"]
+            assert results_token
+            resp = client.get(
+                "/chat/evaluations/results",
+                params={"session_id": "sess-b", "cursor": results_token},
+            )
+            assert resp.status_code == 422
+            assert resp.json()["error"]["code"] == "protocol_invalid"
+            # run-scores：指纹冲突 -> cursor_invalid
+            runs_token = client.get(
+                "/chat/evaluations/run-scores",
+                params={"session_id": "sess-a", "limit": 1},
+            ).json()["next_cursor"]
+            assert runs_token
+            resp = client.get(
+                "/chat/evaluations/run-scores",
+                params={"session_id": "sess-b", "cursor": runs_token},
+            )
+            assert resp.status_code == 422
+            assert resp.json()["error"]["code"] == "cursor_invalid"
+            # session-scores：带过滤首屏签发游标（时间区间过滤，两个会话），
+            # 换过滤复用 -> cursor_invalid；同过滤复用翻页正常
+            sessions_token = client.get(
+                "/chat/evaluations/session-scores",
+                params={"created_from": _ts(1), "limit": 1},
+            ).json()["next_cursor"]
+            assert sessions_token
+            resp = client.get(
+                "/chat/evaluations/session-scores",
+                params={"created_from": _ts(1), "session_id": "sess-b",
+                        "cursor": sessions_token},
+            )
+            assert resp.status_code == 422
+            assert resp.json()["error"]["code"] == "cursor_invalid"
+            second = client.get(
+                "/chat/evaluations/session-scores",
+                params={"created_from": _ts(1), "cursor": sessions_token},
+            )
+            assert second.status_code == 200
+            # 时间倒序首屏 sess-b，翻页取 sess-a
+            assert [row["session_id"] for row in second.json()["items"]] == [
+                "sess-a",
+            ]
+            assert second.json()["total_count"] == 2
+            # 跨端点拒绝保留：results v2 token -> run-scores cursor_invalid
+            cross = client.get(
+                "/chat/evaluations/run-scores",
+                params={"session_id": "sess-a", "cursor": results_token},
+            )
+            assert cross.status_code == 422
+            assert cross.json()["error"]["code"] == "cursor_invalid"
+            # 普通参数校验保留：limit 非法 -> protocol_invalid（优先于游标归类）
+            for path, limit in (
+                ("/chat/evaluations/run-scores", "0"),
+                ("/chat/evaluations/session-scores", "abc"),
+            ):
+                resp = client.get(
+                    path, params={"session_id": "sess-a", "limit": limit},
+                )
+                assert resp.status_code == 422, path
+                assert resp.json()["error"]["code"] == "protocol_invalid", path

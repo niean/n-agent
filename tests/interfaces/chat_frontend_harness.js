@@ -4735,16 +4735,22 @@ async function testRunFooterRenderAndFormat() {
   await _prepareSession(genericEnv, 's-generic', [
     { id: 'gu', role: 'user', content: '问', created_at: '2020-01-01T00:00:00Z' },
     { id: 'gs', role: 'system', name: 'ui.notice', content: '系统', created_at: '2020-01-01T00:00:01Z' },
+    { id: 'gt', role: 'tool', content: '{}', created_at: '2020-01-01T00:00:02Z' },
     { id: 'ga', role: 'assistant', content: '流式片段', created_at: null },
   ]);
   const genericFooters = _messageFooters(genericEnv);
-  ok(genericFooters.length === 3, 'all message bubble types receive generic footer');
+  ok(genericFooters.length === 4, 'all message bubble types receive generic footer');
   ok(genericFooters[0].querySelector('.chat-run-footer__time').textContent === '2020/1/1 08:00'
     && genericFooters[1].querySelector('.chat-run-footer__time').textContent !== '',
     'user and system timestamps render in footer using UTC+8');
-  ok(genericFooters[2].querySelector('.chat-run-footer__time').textContent === '',
+  ok(genericFooters[2].parentNode.dataset.debugKind === 'tool'
+    && !genericFooters[3].parentNode.dataset.debugKind,
+    'debug visibility includes the tool footer and leaves the following assistant visible');
+  ok(genericFooters[3].querySelector('.chat-run-footer__time').textContent === '',
     'transient message without created_at does not invent timestamp');
   ok(_runFooters(genericEnv).length === 0, 'generic footers do not invent Run actions');
+  ok(genericFooters.every((f) => _runFooterLinks(f).length === 0),
+    'messages without a mounted Run footer gain no score entry');
 
   // 1. 仅 assistant+run_id 渲染 Run 操作；同 Run 多消息各一个操作组
   let env = loadChat();
@@ -4767,14 +4773,27 @@ async function testRunFooterRenderAndFormat() {
     'footer is outside assistant bubble in a shared turn wrapper');
   ok(f0 && f0.querySelector('.chat-run-footer__time').textContent === '2020/1/1 08:00'
     && f0.textContent.indexOf('已完成') === -1 && f0.textContent.indexOf('18秒') === -1
-    && f0.textContent.indexOf('工具调用') === -1 && _runFooterLinks(f0).length === 1,
+    && f0.textContent.indexOf('工具调用') === -1 && _runFooterLinks(f0).length === 2,
     'Run reconciliation preserves timestamp and shows no visible run metadata');
   const detailAction = _runFooterLinks(f0)[0];
   ok(detailAction.getAttribute('aria-label') === '查看执行详情'
     && detailAction.getAttribute('title') === '详情'
     && !!detailAction.querySelector('svg'),
     'Details icon has accessible label, native hover tooltip and SVG');
-  ok(footers[1] && _runFooterLinks(footers[1]).length === 1, 'same-run footers keep identical icon-only actions');
+  const scoreAction = _runFooterLinks(f0)[1];
+  ok(scoreAction && scoreAction.getAttribute('aria-label') === '查看评分详情'
+    && scoreAction.getAttribute('title') === '评分详情' && !!scoreAction.querySelector('svg'),
+    'Score detail icon has accessible label, native hover tooltip and SVG');
+  ok(scoreAction && scoreAction.href === '/evaluations/results?session_id=s1'
+    && scoreAction.target === '_blank' && scoreAction.rel === 'noopener',
+    'Score detail links to evaluation results of the session, new window with noopener (got '
+      + (scoreAction && scoreAction.href) + ')');
+  ok(footers[1] && _runFooterLinks(footers[1]).length === 2
+    && _runFooterLinks(footers[1])[0].getAttribute('aria-label') === '查看执行详情'
+    && _runFooterLinks(footers[1])[1].getAttribute('aria-label') === '查看评分详情',
+    'same-run footers keep identical icon-only actions in order (详情 -> 评分详情)');
+  ok(fetchCalls.every((c) => String(c.url).indexOf('/evaluations') === -1),
+    'no score existence probe request is issued');
   ok(_collectByClass(env.messageStack, 'msg').filter((m) => m.className.indexOf('user') !== -1
     && _collectByClass(m, 'chat-run-footer').length).length === 0, 'user message has no footer');
 
@@ -4784,6 +4803,16 @@ async function testRunFooterRenderAndFormat() {
   await env.chat.applySessionDetail({ session: { id: 's1' }, messages: msgs2, summary: null, task_state: null }, { partialMessages: true });
   await _settle(env);
   ok(_runFooters(env).length === 2, 'repeat refresh keeps one footer per message (got ' + _runFooters(env).length + ')');
+
+  // 2b. 评分详情链接的 session id 编码：空格/加号/斜杠（沿用 T7 的 'A +/B' 样例）
+  env = loadChat();
+  env.setListSessionRunsHandler(() => Promise.resolve([_runRow({ id: 'run-1' })]));
+  env.setGetSessionRunHandler(() => Promise.resolve(_runRow({ id: 'run-1', trace_links: [] })));
+  await _prepareSession(env, 'A +/B', [{ id: 'm', role: 'assistant', content: '回答', run_id: 'run-1' }]);
+  const encScore = _runFooterLinks(_runFooters(env)[0])
+    .find((a) => a.getAttribute('aria-label') === '查看评分详情');
+  ok(!!encScore && encScore.href === '/evaluations/results?session_id=A%20%2B%2FB',
+    'score detail session id is encodeURIComponent-ed (%20/%2B/%2F) (got ' + (encScore && encScore.href) + ')');
 
   // 3. 状态全映射及未知
   env = loadChat();
@@ -5140,6 +5169,12 @@ async function testRunFooterTraceAndQueue() {
   ok(ef && ef.textContent.trim() === '' && !_runFooterTraceLink(ef),
     'empty valid links omit Trace action without footer text');
   ok(traceLink && traceLink.target === '_blank' && traceLink.rel === 'noopener', 'Trace link opens new window with noopener');
+  const tOrderLinks = _runFooterLinks(tf[0]);
+  ok(tOrderLinks.length === 3
+    && tOrderLinks[0].getAttribute('aria-label') === '查看执行详情'
+    && tOrderLinks[1].getAttribute('aria-label') === '查看 Trace'
+    && tOrderLinks[2].getAttribute('aria-label') === '查看评分详情',
+    'footer action order with trace: 详情 -> Trace -> 评分详情');
 
   // 配置失败重试 / 配置更新 / 未配置
   env = loadChat();

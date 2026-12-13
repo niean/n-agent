@@ -1044,6 +1044,12 @@ def register_evaluation_management_routes(
         cursor_kind, cursor_err = _classify_result_cursor(cursor)
         if cursor_err is not None:
             return cursor_err
+        # session_id 仅 online 场景读取并转发（spec 3）：experiment-results
+        # 传入会话参数不产生筛选（不透传、不纳入扩展过滤判定）；空串与
+        # 省略等价
+        session_id: str | None = None
+        if scene == "online":
+            session_id = params.get("session_id") or None
         has_new_filters = any(
             value is not None
             for value in (
@@ -1052,6 +1058,7 @@ def register_evaluation_management_routes(
                 definition_version,
                 provenance,
                 evaluation_scene,
+                session_id,
             )
         )
         if cursor_kind == "legacy" and has_new_filters:
@@ -1074,6 +1081,7 @@ def register_evaluation_management_routes(
                 experiment_id=params.get("experiment_id"),
                 status=params.get("status"),
                 provenance=provenance,
+                session_id=session_id,
                 evaluation_scene=scene,
                 cursor=cursor,
                 limit=limit,
@@ -1103,7 +1111,7 @@ def register_evaluation_management_routes(
     # scene/target_kind 在 store 内固定，不作为入参暴露
     _RUN_SCORES_PARAM_WHITELIST = (
         "created_from", "created_to", "definition_id", "definition_version",
-        "provenance", "status", "cursor", "limit",
+        "provenance", "status", "session_id", "cursor", "limit",
     )
 
     @app.get("/chat/evaluations/run-scores")
@@ -1142,6 +1150,7 @@ def register_evaluation_management_routes(
                 status=params.get("status"),
                 created_from=params.get("created_from"),
                 created_to=params.get("created_to"),
+                session_id=params.get("session_id") or None,
                 cursor=cursor,
                 limit=limit,
             )
@@ -1160,7 +1169,9 @@ def register_evaluation_management_routes(
         if score_service is None:
             return _err(503, "service_unavailable", "session scores unavailable")
         params = dict(request.query_params)
-        unknown = set(params) - {"created_from", "created_to", "cursor", "limit"}
+        unknown = set(params) - {
+            "created_from", "created_to", "session_id", "cursor", "limit",
+        }
         if unknown:
             return _err(422, "protocol_invalid", f"unknown parameters: {sorted(unknown)}")
         limit, limit_err = _parse_limit(params)
@@ -1172,6 +1183,7 @@ def register_evaluation_management_routes(
         try:
             page = await score_service.list_session_scores_page(
                 created_from=params.get("created_from"), created_to=params.get("created_to"),
+                session_id=params.get("session_id") or None,
                 cursor=cursor, limit=limit,
             )
         except EvaluationValidationError as exc:

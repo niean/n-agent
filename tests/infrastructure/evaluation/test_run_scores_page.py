@@ -1,12 +1,16 @@
 """run-scores 游标编解码与过滤指纹（ns 绑定）单元测试 + 聚合分页集成用例。"""
 import base64
+import hashlib
 import json
 from contextlib import contextmanager
 from uuid import uuid4
 
 import pytest
 
-from app.domain.evaluation.models import EvaluationValidationError
+from app.domain.evaluation.models import (
+    EvaluationValidationError,
+    canonical_json_bytes,
+)
 from app.infrastructure.evaluation.store import (
     SQLiteEvaluationStore,
     _encode_run_scores_cursor,
@@ -793,6 +797,115 @@ async def test_composite_inputs_prefer_latest_result_and_include_pending(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_composite_run_inputs_session_filter(tmp_path):
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluation.db"))
+    relevance = "agent.answer_relevance"
+    faithfulness = "agent.answer_faithfulness"
+
+    async def seed_snapshot(*, ts, run_id, session_id, snapshot_ref,
+                            metrics, producer_event_id):
+        """显式 snapshot_ref 的单样本种子；metrics 为
+        (definition_id, metric_name, typed_value) 三元组列表。"""
+        with _fixed_store_now(ts):
+            for definition_id, metric_name, _ in metrics:
+                await store.save_definition(_definition_payload(
+                    definition_id=definition_id, metric_name=metric_name,
+                ))
+            sample_id = await store.save_sample(_sample_payload(
+                producer_event_id=producer_event_id,
+                target=_run_target(run_id, session_id),
+                snapshot_ref=snapshot_ref,
+            ))
+            return [
+                await store.save_result(_auto_result_payload(
+                    await store.save_job(_job_payload(
+                        sample_id, definition_id=definition_id,
+                        definition_version="v1",
+                        idempotency_key=f"{producer_event_id}-{metric_name}",
+                    )),
+                    metric_name=metric_name, metric_version="v1",
+                    typed_value=typed_value,
+                ))
+                for definition_id, metric_name, typed_value in metrics
+            ]
+
+    # 同服务同 run 跨两个会话：A 与 B 快照引用、relevance 值均不同，
+    # B 独有 faithfulness
+    await seed_snapshot(
+        ts=_ts(1), run_id="run-composite", session_id="sess-A",
+        snapshot_ref="snap-a", producer_event_id="sample-a",
+        metrics=[(relevance, relevance, 0.9)],
+    )
+    await seed_snapshot(
+        ts=_ts(2), run_id="run-composite", session_id="sess-B",
+        snapshot_ref="snap-b", producer_event_id="sample-b",
+        metrics=[(relevance, relevance, 0.7),
+                 (faithfulness, faithfulness, 0.8)],
+    )
+    # 单会话正常 run（sess-A），用于区分 by_run 过滤与 by_session 守卫
+    await seed_snapshot(
+        ts=_ts(3), run_id="run-solo", session_id="sess-A",
+        snapshot_ref="snap-solo", producer_event_id="sample-solo",
+        metrics=[(relevance, relevance, 0.6)],
+    )
+
+    snap = _ts(4)
+    # 无过滤（省略）：跨会话 run 命中最新样本 B，指标含 faithfulness
+    unfiltered = await store.query_composite_run_inputs(
+        [("n-agent", "run-composite")], snapshot_at=snap)
+    assert len(unfiltered) == 1
+    assert unfiltered[0]["snapshot_ref"] == "snap-b"
+    assert unfiltered[0]["session_id"] is None  # 跨会话组不暴露 session_id
+    assert {m["metric_name"] for m in unfiltered[0]["metrics"]} == {
+        relevance, faithfulness}
+    assert next(m for m in unfiltered[0]["metrics"]
+                if m["metric_name"] == relevance)["typed_value"] == 0.7
+
+    # 空串归一化：与省略结果一致
+    blank = await store.query_composite_run_inputs(
+        [("n-agent", "run-composite")], session_id="", snapshot_at=snap)
+    assert blank == unfiltered
+
+    # 筛 sess-A：只返回一个 A 组，排除 B 独有指标
+    filtered = await store.query_composite_run_inputs(
+        [("n-agent", "run-composite")], session_id="sess-A", snapshot_at=snap)
+    assert len(filtered) == 1
+    assert filtered[0]["snapshot_ref"] == "snap-a"
+    assert filtered[0]["session_id"] == "sess-A"
+    assert {m["metric_name"] for m in filtered[0]["metrics"]} == {relevance}
+    assert next(m for m in filtered[0]["metrics"]
+                if m["metric_name"] == relevance)["typed_value"] == 0.9
+
+    # by_run + 会话过滤：单会话正常 run 保留
+    both = await store.query_composite_run_inputs(
+        [("n-agent", "run-composite"), ("n-agent", "run-solo")],
+        session_id="sess-A", snapshot_at=snap)
+    assert {(row["target_service"], row["run_id"]) for row in both} == {
+        ("n-agent", "run-composite"), ("n-agent", "run-solo")}
+
+    # by_session=True：跨会话冲突 run 被排除，单会话 run 保留
+    by_session = await store.query_composite_run_inputs(
+        [("n-agent", "sess-A")], by_session=True, snapshot_at=snap)
+    assert {(row["target_service"], row["run_id"]) for row in by_session} == {
+        ("n-agent", "run-solo")}
+
+    # 无匹配为空
+    assert await store.query_composite_run_inputs(
+        [("n-agent", "run-composite")], session_id="sess-missing",
+        snapshot_at=snap) == []
+
+    # 快照上界后新增的 A 样本不参与
+    await seed_snapshot(
+        ts=_late_ts(1), run_id="run-composite", session_id="sess-A",
+        snapshot_ref="snap-late", producer_event_id="sample-late",
+        metrics=[(relevance, relevance, 0.1)],
+    )
+    late = await store.query_composite_run_inputs(
+        [("n-agent", "run-composite")], session_id="sess-A", snapshot_at=snap)
+    assert late == filtered
+
+
+@pytest.mark.asyncio
 async def test_composite_session_page_includes_sample_and_feedback_only_sessions(tmp_path):
     store = SQLiteEvaluationStore(str(tmp_path / "evaluation.db"))
     with _fixed_store_now(_ts(2)):
@@ -828,3 +941,497 @@ async def test_composite_session_page_includes_sample_and_feedback_only_sessions
     assert second["items"][0]["human_feedback"][0]["result_id"] == result_id
     assert second["next_cursor"] is None
     assert [row["session_id"] for row in amended["items"]] == ["new-session"]
+
+
+# ---------------------------------------------------------------------------
+# session_id 过滤（运行评分分页）：分组前作用于成员行 + 游标指纹矩阵
+# ---------------------------------------------------------------------------
+
+async def _seed_session_matrix(store) -> dict:
+    """会话过滤种子矩阵：同服务 run-1 的 sess-A(t1,t2)/sess-B(t5)、
+    run-2 的 sess-A(t3)、另一服务同名 run-1 的 sess-A(t4)、仅 sess-B
+    的 run-3(t6)。返回 result_id 索引。"""
+    return {
+        "a1": await _seed_auto_raw(
+            store, ts=_ts(1), run_id="run-1", session_id="sess-A"),
+        "a2": await _seed_auto_raw(
+            store, ts=_ts(2), run_id="run-1", session_id="sess-A"),
+        "a3": await _seed_auto_raw(
+            store, ts=_ts(3), run_id="run-2", session_id="sess-A"),
+        "a4": await _seed_auto_raw(
+            store, ts=_ts(4), run_id="run-1", session_id="sess-A",
+            service="other-svc"),
+        "b5": await _seed_auto_raw(
+            store, ts=_ts(5), run_id="run-1", session_id="sess-B"),
+        "b6": await _seed_auto_raw(
+            store, ts=_ts(6), run_id="run-3", session_id="sess-B"),
+    }
+
+
+# 冻结的 run-scores 指纹载荷基座（测试内独立编码，不调用待测指纹函数）：
+# 旧键为 12 个过滤键，固定 evaluation_scene=online、target_kind=agent_run，
+# 其余空键保留，另加 ns=run；session_id 不在基座中（改动前无此键）。
+_RUN_SCORES_FROZEN_BASE = {
+    "ns": "run",
+    "target_service": None,
+    "target_kind": "agent_run",
+    "target_subject_id": None,
+    "target_subject_revision": None,
+    "definition_id": None,
+    "definition_version": None,
+    "experiment_id": None,
+    "evaluation_scene": "online",
+    "status": None,
+    "provenance": None,
+    "created_from": None,
+    "created_to": None,
+}
+
+
+def _frozen_run_scores_fp(**session) -> str:
+    """冻结指纹：不传 session_id 表示旧载荷（键省略）；传空串或具体值
+    分别构造不同 fp。SHA-256 前 16 位，与生产序列化约定一致。"""
+    payload = dict(_RUN_SCORES_FROZEN_BASE)
+    payload.update(session)
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode()).hexdigest()[:16]
+
+
+def _frozen_run_scores_token(fp: str, cur, snap: str = _SNAP) -> str:
+    """冻结 run-scores v2 token：urlsafe base64 JSON（v/ns/fp/snap/cur）。"""
+    raw = json.dumps(
+        {"v": 2, "ns": "run", "fp": fp, "snap": snap, "cur": list(cur)},
+        sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode()
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _assert_group_shape(group, service, run_id, session_id, last, count,
+                        metric_ids):
+    """逐组断言完整键与分组/成员语义。"""
+    assert set(group) == {
+        "target_service", "run_id", "session_id", "last_created_at",
+        "result_count", "metrics",
+    }
+    assert group["target_service"] == service
+    assert group["run_id"] == run_id
+    assert group["session_id"] == session_id
+    assert group["last_created_at"] == last
+    assert group["result_count"] == count == len(group["metrics"])
+    assert [m["result_id"] for m in group["metrics"]] == metric_ids
+    for metric in group["metrics"]:
+        _assert_metric_shape(metric)
+
+
+@pytest.mark.asyncio
+async def test_run_scores_session_filter_before_grouping(tmp_path):
+    """session_id 过滤在分组前作用于成员行：筛 sess-A 后 sess-B 的
+    t5/t6 不进入任何组，组序/last_created_at/计数/metrics 均按筛选后
+    成员计算；快照上界固定，首查后的新写入不穿透本次分页。"""
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluation.db"))
+    ids = await _seed_session_matrix(store)
+
+    # 首查（counted 入口）：快照上界固定为 _SNAP，晚于种子
+    with _fixed_store_now(_SNAP):
+        page = await store.query_run_scores_page_counted(
+            session_id="sess-A", limit=1)
+    assert page["total_count"] == 3
+    assert page["total_pages"] == 3
+    snap = page["snapshot_at"]
+    assert snap == _SNAP
+
+    # 首查后追加 sess-A 新记录（created_at 晚于快照上界）：不穿透本次分页
+    late_id = await _seed_auto_raw(
+        store, ts=_late_ts(1), run_id="run-late", session_id="sess-A")
+
+    # 三页依次为另一服务 run-1(t4)、本服务 run-2(t3)、本服务 run-1(t1,t2)
+    expected_pages = [
+        ("other-svc", "run-1", "sess-A", _ts(4), 1, [ids["a4"]]),
+        ("n-agent", "run-2", "sess-A", _ts(3), 1, [ids["a3"]]),
+        ("n-agent", "run-1", "sess-A", _ts(2), 2, [ids["a2"], ids["a1"]]),
+    ]
+    seen: list[tuple[str, str]] = []
+    all_metric_ids: list[str] = []
+    cursor = page["next_cursor"]
+    for index, expected in enumerate(expected_pages):
+        if index:
+            page = await store.query_run_scores_page_counted(
+                session_id="sess-A", cursor=cursor, limit=1)
+            # 追加行被快照上界隔离：总数与总页数恒定，快照复用
+            assert page["total_count"] == 3
+            assert page["total_pages"] == 3
+            assert page["snapshot_at"] == snap
+            cursor = page["next_cursor"]
+        assert len(page["items"]) == 1
+        group = page["items"][0]
+        _assert_group_shape(group, *expected)
+        seen.append((group["target_service"], group["run_id"]))
+        all_metric_ids.extend(m["result_id"] for m in group["metrics"])
+    # 末页空游标；无重复遗漏；sess-B 行（t5/t6）与追加行均不出现
+    assert cursor is None
+    assert seen == [("other-svc", "run-1"), ("n-agent", "run-2"),
+                    ("n-agent", "run-1")]
+    assert set(all_metric_ids) == {ids["a1"], ids["a2"], ids["a3"], ids["a4"]}
+    assert ids["b5"] not in all_metric_ids
+    assert ids["b6"] not in all_metric_ids
+    assert late_id not in all_metric_ids
+
+    # 普通入口（三元组）同序：解包 items、next_cursor、snapshot_at
+    with _fixed_store_now(_SNAP):
+        items, next_cursor, triple_snap = await store.query_run_scores_page(
+            session_id="sess-A", limit=1)
+    assert triple_snap == _SNAP
+    assert [(g["target_service"], g["run_id"]) for g in items] \
+        == [("other-svc", "run-1")]
+    assert next_cursor is not None
+
+
+@pytest.mark.asyncio
+async def test_run_scores_session_filter_cursor_matrix(tmp_path):
+    """run-scores 游标矩阵：冻结旧载荷（无 session 键）省略或显式空串
+    session_id 均准确续页、携带 session 过滤拒绝；携带 session 过滤的
+    新 token 同值翻页、改 B/移除键/传空串均拒绝；cur 边界为最近时间、
+    服务、run_id。"""
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluation.db"))
+    ids = await _seed_session_matrix(store)
+
+    fp_old = _frozen_run_scores_fp()
+    fp_a = _frozen_run_scores_fp(session_id="sess-A")
+    fp_b = _frozen_run_scores_fp(session_id="sess-B")
+    fp_empty = _frozen_run_scores_fp(session_id="")
+
+    # 无 session 过滤首页：真实游标与冻结旧载荷逐字段一致（含 cur 边界）
+    items, next_cursor, snap_out = await store.query_run_scores_page(limit=1)
+    assert [(g["target_service"], g["run_id"]) for g in items] \
+        == [("n-agent", "run-3")]
+    assert json.loads(base64.urlsafe_b64decode(next_cursor)) == {
+        "v": 2, "ns": "run", "fp": fp_old, "snap": snap_out,
+        "cur": [_ts(6), "n-agent", "run-3"],
+    }
+
+    # 冻结旧 token：省略或显式空串 session_id 均准确返回后续页（顺序：
+    # run-1(t5) -> other-svc run-1(t4) -> run-2(t3)，末页空游标；cur 为
+    # 各页末组边界 [最近时间, 服务, run_id]）
+    old_token = _frozen_run_scores_token(fp_old, [_ts(6), "n-agent", "run-3"])
+    expected_pages = [
+        ("n-agent", "run-1", [_ts(5), "n-agent", "run-1"]),
+        ("other-svc", "run-1", [_ts(4), "other-svc", "run-1"]),
+        ("n-agent", "run-2", None),
+    ]
+    seen: list[tuple[str, str]] = []
+    cursor = old_token
+    for service, run_id, expected_cur in expected_pages:
+        items, cursor, _ = await store.query_run_scores_page(
+            cursor=cursor, limit=1)
+        assert [(g["target_service"], g["run_id"]) for g in items] \
+            == [(service, run_id)]
+        seen.append((service, run_id))
+        if expected_cur is None:
+            assert cursor is None
+        else:
+            assert json.loads(base64.urlsafe_b64decode(cursor))["cur"] \
+                == expected_cur
+    assert seen == [(s, r) for s, r, _ in expected_pages]
+
+    items_empty, _, _ = await store.query_run_scores_page(
+        cursor=old_token, session_id="", limit=1)
+    assert [(g["target_service"], g["run_id"]) for g in items_empty] \
+        == [("n-agent", "run-1")]
+
+    # 旧 token + session 过滤：指纹不匹配拒绝（普通入口与 counted 入口）
+    with pytest.raises(EvaluationValidationError):
+        await store.query_run_scores_page(
+            cursor=old_token, session_id="sess-A", limit=1)
+    with pytest.raises(EvaluationValidationError):
+        await store.query_run_scores_page_counted(
+            cursor=old_token, session_id="sess-A", limit=1)
+
+    # 携带 session 过滤的真实首页：指纹与冻结新载荷一致，cur 为末组边界
+    items_a, cursor_a, snap_a = await store.query_run_scores_page(
+        session_id="sess-A", limit=1)
+    assert [(g["target_service"], g["run_id"]) for g in items_a] \
+        == [("other-svc", "run-1")]
+    assert json.loads(base64.urlsafe_b64decode(cursor_a)) == {
+        "v": 2, "ns": "run", "fp": fp_a, "snap": snap_a,
+        "cur": [_ts(4), "other-svc", "run-1"],
+    }
+
+    # 冻结新 A token（cur 为会话筛选首页末组边界）：同值翻页准确，
+    # 后续页指纹延续、末页空游标
+    token_a = _frozen_run_scores_token(fp_a, [_ts(4), "other-svc", "run-1"])
+    items_p2, cursor_p2, snap_p2 = await store.query_run_scores_page(
+        session_id="sess-A", cursor=token_a, limit=1)
+    assert [(g["target_service"], g["run_id"]) for g in items_p2] \
+        == [("n-agent", "run-2")]
+    assert snap_p2 == _SNAP
+    token_p2 = json.loads(base64.urlsafe_b64decode(cursor_p2))
+    assert token_p2["fp"] == fp_a
+    assert token_p2["cur"] == [_ts(3), "n-agent", "run-2"]
+    items_p3, cursor_p3, _ = await store.query_run_scores_page(
+        session_id="sess-A", cursor=cursor_p2, limit=1)
+    assert [(g["target_service"], g["run_id"]) for g in items_p3] \
+        == [("n-agent", "run-1")]
+    assert cursor_p3 is None
+
+    # 新 A token 篡改：改 B、移除 session 键（退化为旧指纹）、传空串
+    # 均拒绝；query 侧会话值变更同样拒绝
+    with pytest.raises(EvaluationValidationError):
+        await store.query_run_scores_page(
+            session_id="sess-A",
+            cursor=_frozen_run_scores_token(
+                fp_b, [_ts(4), "other-svc", "run-1"]), limit=1)
+    with pytest.raises(EvaluationValidationError):
+        await store.query_run_scores_page(
+            session_id="sess-A",
+            cursor=_frozen_run_scores_token(
+                fp_old, [_ts(4), "other-svc", "run-1"]), limit=1)
+    with pytest.raises(EvaluationValidationError):
+        await store.query_run_scores_page(
+            session_id="sess-A",
+            cursor=_frozen_run_scores_token(
+                fp_empty, [_ts(4), "other-svc", "run-1"]), limit=1)
+    with pytest.raises(EvaluationValidationError):
+        await store.query_run_scores_page(
+            session_id="sess-B", cursor=token_a, limit=1)
+
+
+# ---------------------------------------------------------------------------
+# session_id 过滤（会话评分分页）：sessions 外层求交 + 游标指纹矩阵
+# ---------------------------------------------------------------------------
+
+async def _seed_session_scores_matrix(store) -> dict:
+    """会话评分过滤种子矩阵：n-agent/sess-A 含样本(t1)+人评(t2)、
+    other-svc/sess-A 仅旧 session_feedback(t3, target 无 session_id 经
+    target_subject_id 回退)、n-agent/sess-B 仅样本(t4)。返回人评
+    result_id 索引。"""
+    await _seed_auto_raw(store, ts=_ts(1), run_id="run-1", session_id="sess-A")
+    with _fixed_store_now(_ts(2)):
+        human_a = await _seed_human_result(store, target={
+            "service": "n-agent", "kind": "session_feedback",
+            "subject_id": "subject-a", "subject_revision": "rev-1",
+            "session_id": "sess-A",
+        })
+    with _fixed_store_now(_ts(3)):
+        human_old_a = await _seed_human_result(store, target={
+            "service": "other-svc", "kind": "session_feedback",
+            "subject_id": "sess-A", "subject_revision": "rev-1",
+        })
+    await _seed_auto_raw(store, ts=_ts(4), run_id="run-2", session_id="sess-B")
+    return {"human_a": human_a, "human_old_a": human_old_a}
+
+
+def _frozen_session_scores_fp(**session) -> str:
+    """冻结会话评分指纹：规范化日期字典（无日期为 {}，session 非空时
+    另加 session_id 键）经 canonical_json_bytes 后 SHA-256 前 16 位，
+    不调用待测指纹逻辑。"""
+    return hashlib.sha256(canonical_json_bytes(dict(session))).hexdigest()[:16]
+
+
+def _frozen_session_scores_token(fp: str, cur, snap: str = _SNAP) -> str:
+    """冻结会话评分 v2 token：urlsafe base64 JSON（v/ns/fp/snap/cur），
+    cur 为 [最近活动时间, target_service, session_id]。"""
+    raw = json.dumps(
+        {"v": 2, "ns": "session", "fp": fp, "snap": snap, "cur": list(cur)},
+        sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode()
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+_SESSION_PAGE_ITEM_KEYS = {
+    "target_service", "session_id", "last_created_at", "human_feedback",
+}
+
+
+@pytest.mark.asyncio
+async def test_session_scores_session_filter_pages(tmp_path):
+    """session_id 过滤在 sessions 外层求交（计数与当前页共用）：同名
+    A 跨服务两页各自的服务/会话/最近活动时间/人评 result_id 正确，
+    旧 session_feedback 经 target_subject_id 回退命中；日期左闭右开
+    与会话求交，未知 ID 空页，筛选生效时日期仍校验。"""
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluation.db"))
+    ids = await _seed_session_scores_matrix(store)
+
+    # 首查：快照上界固定为 _SNAP，晚于种子
+    with _fixed_store_now(_SNAP):
+        page = await store.query_composite_session_page(
+            session_id="sess-A", limit=1)
+    assert page["total_count"] == 2
+    assert page["total_pages"] == 2
+    snap = page["snapshot_at"]
+    assert snap == _SNAP
+    assert page["next_cursor"]
+
+    # 日期左闭右开与会话求交（独立快照；不能在 _fixed_store_now 内执行，
+    # 固定时钟会把 created_from/created_to 规范化值一并改写为固定值）：
+    # created_from=_ts(2) 左闭含 n-agent A；created_to=_ts(3) 右开排除
+    # 恰在 _ts(3) 的 other-svc A
+    from_left = await store.query_composite_session_page(
+        session_id="sess-A", created_from=_ts(2), limit=10)
+    assert [(r["target_service"], r["session_id"])
+            for r in from_left["items"]] \
+        == [("other-svc", "sess-A"), ("n-agent", "sess-A")]
+    to_right = await store.query_composite_session_page(
+        session_id="sess-A", created_to=_ts(3), limit=10)
+    assert [(r["target_service"], r["session_id"])
+            for r in to_right["items"]] == [("n-agent", "sess-A")]
+
+    # 未知会话 ID 返回空页；携带会话筛选时日期仍校验
+    unknown = await store.query_composite_session_page(
+        session_id="sess-Z", limit=10)
+    assert unknown["items"] == []
+    assert unknown["total_count"] == 0
+    assert unknown["next_cursor"] is None
+    with pytest.raises(EvaluationValidationError):
+        await store.query_composite_session_page(
+            session_id="sess-A", created_from="not-a-date", limit=1)
+
+    # 首查后追加 sess-A 新样本（created_at 晚于快照上界）：不穿透本次分页
+    late_id = await _seed_auto_raw(
+        store, ts=_late_ts(1), run_id="run-late", session_id="sess-A")
+
+    # 两页依次为 other-svc A(t3, 旧人评回退)、n-agent A(t2, 样本+人评)
+    expected_pages = [
+        ("other-svc", "sess-A", _ts(3), [ids["human_old_a"]]),
+        ("n-agent", "sess-A", _ts(2), [ids["human_a"]]),
+    ]
+    seen: list[tuple[str, str]] = []
+    all_feedback_ids: list[str] = []
+    cursor = page["next_cursor"]
+    for index, expected in enumerate(expected_pages):
+        if index:
+            page = await store.query_composite_session_page(
+                session_id="sess-A", cursor=cursor, limit=1)
+            # 追加样本被快照上界隔离：总数与总页数恒定，快照复用
+            assert page["total_count"] == 2
+            assert page["total_pages"] == 2
+            assert page["snapshot_at"] == snap
+            cursor = page["next_cursor"]
+        assert len(page["items"]) == 1
+        row = page["items"][0]
+        assert set(row) == _SESSION_PAGE_ITEM_KEYS
+        service, session, last, feedback_ids = expected
+        assert row["target_service"] == service
+        assert row["session_id"] == session
+        assert row["last_created_at"] == last
+        assert [f["result_id"] for f in row["human_feedback"]] == feedback_ids
+        seen.append((service, session))
+        all_feedback_ids.extend(feedback_ids)
+    # 末页空游标；sess-B 与追加样本均不出现
+    assert cursor is None
+    assert seen == [("other-svc", "sess-A"), ("n-agent", "sess-A")]
+    assert late_id not in all_feedback_ids
+
+
+@pytest.mark.asyncio
+async def test_session_scores_session_filter_cursor_matrix(tmp_path):
+    """session-scores 游标矩阵：冻结旧载荷（无 session 键）省略或显式
+    空串 session_id 均准确续页、携带 session 过滤拒绝；携带 session
+    过滤的新 token 同值翻页、改 B/移除键/传空串均拒绝；cur 边界为
+    最近活动时间、服务、会话 ID。"""
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluation.db"))
+    await _seed_session_scores_matrix(store)
+
+    fp_old = _frozen_session_scores_fp()
+    fp_a = _frozen_session_scores_fp(session_id="sess-A")
+    fp_b = _frozen_session_scores_fp(session_id="sess-B")
+    fp_empty = _frozen_session_scores_fp(session_id="")
+
+    # 无 session 过滤首页：真实游标与冻结旧载荷逐字段一致（含 cur 边界）
+    with _fixed_store_now(_SNAP):
+        unfiltered = await store.query_composite_session_page(limit=1)
+    assert unfiltered["snapshot_at"] == _SNAP
+    assert json.loads(base64.urlsafe_b64decode(unfiltered["next_cursor"])) == {
+        "v": 2, "ns": "session", "fp": fp_old, "snap": _SNAP,
+        "cur": [_ts(4), "n-agent", "sess-B"],
+    }
+    old_token = _frozen_session_scores_token(fp_old, [_ts(4), "n-agent", "sess-B"])
+
+    # A 筛选首页：真实游标与冻结新载荷逐字段一致（禁止借用无筛选游标）
+    with _fixed_store_now(_SNAP):
+        first_a = await store.query_composite_session_page(
+            session_id="sess-A", limit=1)
+    assert first_a["next_cursor"]
+    assert first_a["snapshot_at"] == _SNAP
+    assert json.loads(base64.urlsafe_b64decode(first_a["next_cursor"])) == {
+        "v": 2, "ns": "session", "fp": fp_a, "snap": _SNAP,
+        "cur": [_ts(3), "other-svc", "sess-A"],
+    }
+    token_a = _frozen_session_scores_token(fp_a, [_ts(3), "other-svc", "sess-A"])
+
+    # 首查后追加 sess-A 新样本（晚于 _SNAP）：不穿透两次分页的上界
+    await _seed_auto_raw(
+        store, ts=_late_ts(1), run_id="run-late", session_id="sess-A")
+
+    # 冻结旧 token：省略 session_id 准确返回后续页（other-svc A ->
+    # n-agent A，末页空游标；总数为未筛选的 3，追加样本被快照隔离）
+    expected_old_pages = [
+        ("other-svc", "sess-A", [_ts(3), "other-svc", "sess-A"]),
+        ("n-agent", "sess-A", None),
+    ]
+    seen: list[tuple[str, str]] = []
+    cursor = old_token
+    for service, session, expected_cur in expected_old_pages:
+        page = await store.query_composite_session_page(cursor=cursor, limit=1)
+        assert page["total_count"] == 3
+        assert page["total_pages"] == 3
+        assert page["snapshot_at"] == _SNAP
+        assert len(page["items"]) == 1
+        row = page["items"][0]
+        assert set(row) == _SESSION_PAGE_ITEM_KEYS
+        assert (row["target_service"], row["session_id"]) == (service, session)
+        seen.append((service, session))
+        if expected_cur is None:
+            assert page["next_cursor"] is None
+        else:
+            assert json.loads(
+                base64.urlsafe_b64decode(page["next_cursor"]))["cur"] \
+                == expected_cur
+        cursor = page["next_cursor"]
+    assert seen == [(s, c) for s, c, _ in expected_old_pages]
+
+    # 旧 token + 显式空串 session_id：同样准确返回后续页（空串归 None）
+    page_empty = await store.query_composite_session_page(
+        cursor=old_token, session_id="", limit=1)
+    assert [(r["target_service"], r["session_id"])
+            for r in page_empty["items"]] == [("other-svc", "sess-A")]
+
+    # 旧 token + session 过滤：指纹不匹配拒绝
+    with pytest.raises(EvaluationValidationError):
+        await store.query_composite_session_page(
+            cursor=old_token, session_id="sess-A", limit=1)
+
+    # 冻结新 A token：同值翻页准确，快照复用，末页空游标
+    with _fixed_store_now(_SNAP):
+        page_a2 = await store.query_composite_session_page(
+            session_id="sess-A", cursor=token_a, limit=1)
+    assert [(r["target_service"], r["session_id"])
+            for r in page_a2["items"]] == [("n-agent", "sess-A")]
+    assert page_a2["total_count"] == 2
+    assert page_a2["total_pages"] == 2
+    assert page_a2["snapshot_at"] == _SNAP
+    assert page_a2["next_cursor"] is None
+
+    # 新 A token 篡改：改 B、移除 session 键（退化为旧指纹）、传空串
+    # 均拒绝；query 侧会话值变更/置空同样拒绝
+    with pytest.raises(EvaluationValidationError):
+        await store.query_composite_session_page(
+            session_id="sess-A",
+            cursor=_frozen_session_scores_token(
+                fp_b, [_ts(3), "other-svc", "sess-A"]), limit=1)
+    with pytest.raises(EvaluationValidationError):
+        await store.query_composite_session_page(
+            session_id="sess-A",
+            cursor=_frozen_session_scores_token(
+                fp_old, [_ts(3), "other-svc", "sess-A"]), limit=1)
+    with pytest.raises(EvaluationValidationError):
+        await store.query_composite_session_page(
+            session_id="sess-A",
+            cursor=_frozen_session_scores_token(
+                fp_empty, [_ts(3), "other-svc", "sess-A"]), limit=1)
+    with pytest.raises(EvaluationValidationError):
+        await store.query_composite_session_page(
+            session_id="sess-B", cursor=token_a, limit=1)
+    with pytest.raises(EvaluationValidationError):
+        await store.query_composite_session_page(
+            session_id="", cursor=token_a, limit=1)

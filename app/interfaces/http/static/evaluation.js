@@ -1060,6 +1060,8 @@
             patch: patch,
             expected_version: resolved.version,
           });
+          // 白名单可能随本次保存变化：失效筛选目录缓存，下次回填重读
+          invalidateSessionEvalAllowlist();
           closeBackdrop(frame.backdrop);
           alertMessage('评估配置已保存');
           if (typeof onSaved === 'function') onSaved();
@@ -1155,6 +1157,8 @@
             patch: { evaluation_session_source_allowlist: selected },
             expected_version: version,
           });
+          // 本次保存即白名单变更：失效筛选目录缓存，下次回填重读
+          invalidateSessionEvalAllowlist();
           // 保存期间切页/重渲染：不关旧弹窗、不弹提示、不重绘旧视图
           if (tokenAtOpen !== renderToken || viewAtOpen !== currentView) return;
           closeBackdrop(frame.backdrop);
@@ -1960,13 +1964,16 @@
     definition_id: '',
     provenance: '',
     status: '',
+    // 会话筛选（spec-261213 2.4）：空值“全部会话”；experiment-results
+    // 复用默认形状但无对应控件，值恒空不发送
+    session_id: '',
   });
   // 专用视图固定 target_kind（spec-261119）：视图身份即类型，不计为用户
   // 筛选；普通 results/experiment-results 不应用锁定
   const resultFiltersByView = {
     results: defaultResultsFilters(),
     'experiment-results': { ...defaultResultsFilters(), experiment_id: '' },
-    'session-scores': { created_from: '', created_to: '' },
+    'session-scores': { created_from: '', created_to: '', session_id: '' },
     'run-scores': defaultResultsFilters(),
   };
   let resultsFilters = resultFiltersByView.results;
@@ -2069,6 +2076,19 @@
       filterControl('来源', provenanceSelect),
       filterControl('状态', statusSelect),
     );
+    // 会话筛选（spec-261213 2.4）：仅线上明细渲染；空值“全部会话”，目录
+    // 异步回填标题，值不裁剪（会话 ID 是不透明字符串）
+    let sessionSelect = null;
+    if (!experimentView) {
+      const sessionInitialOptions = [['', '全部会话']];
+      if (resultsFilters.session_id) {
+        sessionInitialOptions.push([resultsFilters.session_id, resultsFilters.session_id]);
+      }
+      sessionSelect = selectControl('results_session_id', sessionInitialOptions,
+        resultsFilters.session_id);
+      bindResultsFilter(sessionSelect, 'session_id', false);
+      filterRow.appendChild(filterControl('会话', sessionSelect));
+    }
     if (experimentView) {
       const options = [['', '全部实验'], ...experimentResultExperiments.map(item =>
         [item.experiment_id, item.experiment_id + ' · ' + item.dataset_id + '/' + item.dataset_version])];
@@ -2088,11 +2108,24 @@
 
     const params = resultsQueryParams();
     const hadCursor = !!params.cursor;
+    // 先保存列表 Promise，再挂目录回填回调，随后 await：目录迟到时空页与
+    // 错误提前返回路径也能完成选项填充。列表桩同步抛错归一为 rejected
+    // Promise，维持下方 catch 的统一错误处理
+    const callListApi = () => {
+      try {
+        return experimentView
+          ? api.evaluations.listExperimentResults(params)
+          : api.evaluations.listResults(params);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    const listPromise = callListApi();
+    fillSessionSelectOptions(sessionSelect,
+      () => token !== renderToken || seq !== viewRequestSeq[seqKey]);
     let data;
     try {
-      data = await (experimentView
-        ? api.evaluations.listExperimentResults(params)
-        : api.evaluations.listResults(params));
+      data = await listPromise;
     } catch (err) {
       if (token !== renderToken || seq !== viewRequestSeq[seqKey]) return;
       dataBody.textContent = '';
@@ -2173,25 +2206,83 @@
     // 状态口径备注收进"结果"标题 hover tips（views.results shellTip）
   }
 
-  // 会话标题映射：来源会话列/详情展示会话名称（fallback 会话ID），
-  // 链接仍按会话ID直达 observations 会话详情。api 无 listSessions（如
-  // harness 注入的最小 api 面）或加载失败时回落空映射，不阻塞结果渲染。
-  let sessionTitlesPromise = null;
-  function loadSessionTitles() {
-    if (!sessionTitlesPromise) {
+  // 会话列表缓存：来源会话列/详情展示与筛选目录共用同一次 listSessions
+  // 请求。api 无 listSessions（如 harness 注入的最小 api 面）或加载失败时
+  // 回落空数组，不阻塞结果渲染；标题映射与目录过滤各自派生，链接仍按
+  // 会话ID直达 observations 会话详情。
+  let sessionsPromise = null;
+  function loadSessions() {
+    if (!sessionsPromise) {
       const fetchSessions = typeof api.listSessions === 'function'
         ? api.listSessions() : Promise.resolve([]);
-      sessionTitlesPromise = Promise.resolve(fetchSessions)
-        .then((sessions) => {
-          const map = {};
-          (Array.isArray(sessions) ? sessions : []).forEach((s) => {
-            if (s && s.id) map[s.id] = s.title || '';
-          });
-          return map;
-        })
-        .catch(() => ({}));
+      sessionsPromise = Promise.resolve(fetchSessions)
+        .then((sessions) => (Array.isArray(sessions) ? sessions : []))
+        .catch(() => []);
     }
-    return sessionTitlesPromise;
+    return sessionsPromise;
+  }
+
+  function loadSessionTitles() {
+    return loadSessions().then((sessions) => {
+      const map = {};
+      sessions.forEach((s) => {
+        if (s && s.id) map[s.id] = s.title || '';
+      });
+      return map;
+    });
+  }
+
+  // 会话筛选目录准入白名单：线上评估仅允许 evaluation_session_source_
+  // allowlist 内的会话类型，下拉目录按其过滤，避免列出无法产生线上评估
+  // 数据的会话类型。读取复用既有 C 类配置端点（api.evaluations.getConfig）；
+  // 字段缺失/形状非法/请求失败回落领域默认 dashboard（与
+  // resolveSessionEvalAllowlist 既有回落语义一致）；[]（关闭会话评估）为
+  // 合法值，目录仅剩空值项与当前值兜底。管理端 PATCH 成功后失效缓存。
+  let evalAllowlistPromise = null;
+  function loadSessionEvalAllowlist() {
+    if (!evalAllowlistPromise) {
+      const fetchConfig = api.evaluations
+        && typeof api.evaluations.getConfig === 'function'
+        ? api.evaluations.getConfig() : Promise.resolve(null);
+      evalAllowlistPromise = Promise.resolve(fetchConfig)
+        .then((resolved) => {
+          const raw = resolved && resolved.config
+            ? resolved.config.evaluation_session_source_allowlist
+            : undefined;
+          return resolveSessionEvalAllowlist(raw) || ['dashboard'];
+        })
+        .catch(() => ['dashboard']);
+    }
+    return evalAllowlistPromise;
+  }
+
+  function invalidateSessionEvalAllowlist() {
+    evalAllowlistPromise = null;
+  }
+
+  // 会话筛选下拉的目录回填（spec-261213 2.4 + 会话类型准入）：目录异步
+  // 解析后仅更新原 select 的选项并恢复当前值（保留监听器，不触发
+  // change、不重绘分页）。过期渲染由 isStale（token/seq 守卫）丢弃，迟到
+  // 目录不得重置选择、页码或追加评分请求。目录仅收录 allowlist 内来源的
+  // 会话，缺项补当前值兜底（历史数据可能来自已收窄的白名单）。
+  function fillSessionSelectOptions(select, isStale) {
+    if (!select) return;
+    const currentId = String(select.value || '');
+    Promise.all([loadSessions(), loadSessionEvalAllowlist()]).then(
+      ([sessions, allowlist]) => {
+        if (isStale()) return;
+        const allowed = new Set(allowlist);
+        const options = [['', '全部会话']];
+        sessions.forEach((s) => {
+          if (s && s.id && allowed.has(s.source)) {
+            options.push([s.id, s.title || s.id]);
+          }
+        });
+        if (currentId && !options.some(([value]) => value === currentId)) {
+          options.push([currentId, currentId]);
+        }
+        setOptions(select, options, currentId);
+      });
   }
 
   function resultSessionCell(item, sessionTitles) {
@@ -2212,9 +2303,13 @@
   }
 
   // ------------------------------------------------------------------
+  // 评分页筛选键集（spec-261213 2.4）：会话评分 = 日期 + 会话；运行评分
+  // 展开会话键集再保留运行专用键。同一键集同时驱动请求构造与空态判定，
+  // 日期专用逻辑仍只处理日期
   const SCORE_DATE_FILTERS = ['created_from', 'created_to'];
+  const SESSION_SCORES_FILTER_KEYS = [...SCORE_DATE_FILTERS, 'session_id'];
   const RUN_SCORES_FILTER_KEYS = [
-    ...SCORE_DATE_FILTERS, 'definition_id', 'definition_version', 'provenance', 'status',
+    ...SESSION_SCORES_FILTER_KEYS, 'definition_id', 'definition_version', 'provenance', 'status',
   ];
 
   const SCORE_METRIC_LABELS = {
@@ -2266,7 +2361,7 @@
     const isCurrent = () => token === renderToken && seq === viewRequestSeq[view];
     const reload = () => renderOnlineScores(body, renderToken);
     const filters = resultFiltersByView[view];
-    const filterKeys = isSession ? SCORE_DATE_FILTERS : RUN_SCORES_FILTER_KEYS;
+    const filterKeys = isSession ? SESSION_SCORES_FILTER_KEYS : RUN_SCORES_FILTER_KEYS;
     if (isSession && body.evaluationsHeaderActions) {
       body.evaluationsHeaderActions.textContent = '';
       body.evaluationsHeaderActions.appendChild(actionButton('评估配置', () =>
@@ -2323,6 +2418,16 @@
         filterControl('状态', statusSelect),
       );
     }
+    // 会话筛选（spec-261213 2.4）：两分支键集均含 session_id，控件对齐
+    // 评分明细；空值“全部会话”，目录异步回填标题，值不裁剪
+    const sessionInitialOptions = [['', '全部会话']];
+    if (filters.session_id) {
+      sessionInitialOptions.push([filters.session_id, filters.session_id]);
+    }
+    const sessionSelect = selectControl('results_session_id', sessionInitialOptions,
+      filters.session_id);
+    bindScoreFilter(sessionSelect, 'session_id', false);
+    filterRow.appendChild(filterControl('会话', sessionSelect));
     wrap.appendChild(filterRow);
     // 数据容器独立于筛选区：Loading/错误/空态/重试只清 dataBody，
     // 不删除筛选控件与当前查询条件。
@@ -2337,11 +2442,23 @@
       if (filters[key]) params[key] = filters[key];
     });
     const hadCursor = !!params.cursor;
+    // 先保存列表 Promise，再挂目录回填回调，随后 await：目录迟到时空页与
+    // 错误提前返回路径也能完成选项填充。列表桩同步抛错归一为 rejected
+    // Promise，维持下方 catch 的统一错误处理
+    const callListApi = () => {
+      try {
+        return isSession
+          ? api.evaluations.listSessionScores(params)
+          : api.evaluations.listRunScores(params);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    const listPromise = callListApi();
+    fillSessionSelectOptions(sessionSelect, () => !isCurrent());
     let data;
     try {
-      data = await (isSession
-        ? api.evaluations.listSessionScores(params)
-        : api.evaluations.listRunScores(params));
+      data = await listPromise;
     } catch (err) {
       if (!isCurrent()) return;
       dataBody.textContent = '';
@@ -4473,17 +4590,39 @@
     await views[view].render(shellBody, token);
   }
 
+  // URL 预填状态（spec-261213 2.4）：记录上次应用 URL 的视图与查询串。
+  // 同视图同 URL 重入可复用 inflight 且不覆盖用户手选；查询串变化或
+  // deactivate 清除记录后的重入重新应用 URL。deactivate 保留 currentView。
+  let appliedUrlState = null;
+
   async function init(state) {
     const requestedView = state && state.route && state.route.scope;
     const view = views[requestedView] ? requestedView : (currentView || 'overview');
-    if (inflight && view === currentView) return inflight;
+    const urlSearch = global.location ? String(global.location.search || '') : '';
+    // 线上评分视图按 URL 状态去重；其余视图（含 experiment-results）保持
+    // 原有同视图 inflight 去重语义
+    const isOnlineScoreView = view === 'results' || view === 'session-scores'
+      || view === 'run-scores';
+    const sameUrlReentry = !isOnlineScoreView || (!!appliedUrlState
+      && appliedUrlState.view === view && appliedUrlState.search === urlSearch);
+    if (inflight && view === currentView && sameUrlReentry) return inflight;
     if (view !== currentView) deactivate();
     if (resultFiltersByView[view]) {
       resultsFilters = resultFiltersByView[view];
-      if (view !== currentView && view === 'experiment-results' && global.location && global.URLSearchParams) {
-        const query = new global.URLSearchParams(global.location.search || '');
-        if (query.has('experiment_id')) resultsFilters.experiment_id = query.get('experiment_id') || '';
+      if (view === 'experiment-results') {
+        // 实验明细沿用原有深链：只读 experiment_id，不读 session_id
+        if (view !== currentView && global.location && global.URLSearchParams) {
+          const query = new global.URLSearchParams(urlSearch);
+          if (query.has('experiment_id')) resultsFilters.experiment_id = query.get('experiment_id') || '';
+        }
+      } else if (isOnlineScoreView && !sameUrlReentry && global.location && global.URLSearchParams) {
+        // 线上评分视图 URL 预填：首次进入、重入及查询串变化时应用；同视图
+        // 同 URL 刷新保留手选。未带参数或空值显式清空旧会话筛选并复位分页
+        const query = new global.URLSearchParams(urlSearch);
+        resultsFilters.session_id = query.get('session_id') || '';
+        resetResultsPaging();
       }
+      appliedUrlState = { view: view, search: urlSearch };
     }
     currentView = view;
     const token = ++renderToken;
@@ -4501,6 +4640,8 @@
     if (executions) executions.deactivate();
     renderToken++;
     inflight = null;
+    // URL 应用记录一并清除（spec-261213 2.4）：重入同视图时重新应用 URL
+    appliedUrlState = null;
     floatingTips.length = 0;
     if (openBackdrop) {
       openBackdrop.remove();

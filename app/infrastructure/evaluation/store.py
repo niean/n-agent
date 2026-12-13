@@ -835,6 +835,7 @@ _RESULTS_FILTER_KEYS: tuple[str, ...] = (
     "provenance",
     "created_from",
     "created_to",
+    "session_id",
 )
 
 # 标注队列封闭集（复用 evaluation_review 的语义词汇）
@@ -896,6 +897,9 @@ def _results_filter_fingerprint(**filters: Any) -> str:
     # 未设置新增场景筛选时，保持既有 v2 游标的指纹兼容。
     if filters.get("evaluation_scene") is None:
         filters.pop("evaluation_scene", None)
+    # 未设置会话筛选时，保持既有 v2 游标的指纹兼容。
+    if filters.get("session_id") is None:
+        filters.pop("session_id", None)
     payload = json.dumps(
         filters, sort_keys=True, ensure_ascii=False, separators=(",", ":")
     )
@@ -979,9 +983,15 @@ def _run_scores_filter_fingerprint(filters: Mapping[str, Any]) -> str:
     """run-scores 游标指纹：绑定命名空间与全部规范化过滤（含固定
     scene/target_kind），与 results 游标互不通用。filters 须为
     _results_filters 形状的完整规范化 dict。"""
+    # 仅 session_id 需按是否设置剔除：未设置会话筛选时省略该键，保持既有
+    # run-scores v2 游标指纹兼容；evaluation_scene/target_kind 在此固定为
+    # online/agent_run，随指纹绑定，不做剔除。
+    payload_filters = {
+        key: filters.get(key) for key in _RESULTS_FILTER_KEYS
+        if not (key == "session_id" and filters.get(key) is None)
+    }
     payload = json.dumps(
-        {"ns": _RUN_SCORES_CURSOR_NS,
-         **{key: filters.get(key) for key in _RESULTS_FILTER_KEYS}},
+        {"ns": _RUN_SCORES_CURSOR_NS, **payload_filters},
         sort_keys=True, ensure_ascii=False, separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -4435,6 +4445,7 @@ class SQLiteEvaluationStore:
         experiment_id: str | None = None,
         status: str | None = None,
         provenance: str | None = None,
+        session_id: str | None = None,
         snapshot_at: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
@@ -4449,7 +4460,8 @@ class SQLiteEvaluationStore:
           jobs，human 经 feedback）；experiment 过滤仅命中 automatic；
         - 新增过滤：``created_from``/``created_to``（UTC ISO，半开区间
           ``[from, to)``）、``definition_version``、``provenance``
-          （automatic/human/calibration/self_judge），与既有过滤正交组合；
+          （automatic/human/calibration/self_judge）、``session_id``
+          （会话精确匹配），与既有过滤正交组合；
         - 游标：携带任一新增过滤或 v2 游标时启用游标 v2（不透明 token，
           内含过滤 fingerprint、快照上界与 keyset 边界；过滤变更后复用旧
           游标抛 EvaluationValidationError）。无新增过滤时保持旧行为：
@@ -4474,6 +4486,7 @@ class SQLiteEvaluationStore:
             experiment_id=experiment_id,
             status=status,
             provenance=provenance,
+            session_id=session_id,
         )
         rows, next_cursor, _ = await asyncio.to_thread(
             self._query_results_page_sync,
@@ -4499,6 +4512,7 @@ class SQLiteEvaluationStore:
         experiment_id: str | None = None,
         status: str | None = None,
         provenance: str | None = None,
+        session_id: str | None = None,
         snapshot_at: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
@@ -4526,6 +4540,7 @@ class SQLiteEvaluationStore:
             experiment_id=experiment_id,
             status=status,
             provenance=provenance,
+            session_id=session_id,
         )
         return await asyncio.to_thread(
             self._query_results_page_sync,
@@ -4569,10 +4584,13 @@ class SQLiteEvaluationStore:
         status: str | None = None,
         created_from: str | None = None,
         created_to: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """run 粒度聚合分页（线上评估固定 scene/target_kind，不可覆盖）。
 
         - 过滤复用结果列表完整过滤语义（current + 白名单过滤 + snap）；
+          ``session_id`` 谓词在分组前作用于成员行，组序/last_created_at/
+          计数/members 均按筛选后成员计算；
         - 按 (target_service, run_id) 分组，运行身份空（NULL/''）不进组；
         - 计数与当前页同一连接同一读事务；LIMIT limit+1 探测后续组，
           末组恰好页满且有后续组时才发 cursor（对齐既有 v2 语义）；
@@ -4586,6 +4604,7 @@ class SQLiteEvaluationStore:
             status=status,
             created_from=created_from,
             created_to=created_to,
+            session_id=session_id,
             limit=limit,
         )
         totals: dict[str, int] = {}
@@ -4606,6 +4625,7 @@ class SQLiteEvaluationStore:
         status: str | None = None,
         created_from: str | None = None,
         created_to: str | None = None,
+        session_id: str | None = None,
     ) -> tuple[list[Mapping[str, Any]], str | None, str | None]:
         """run 粒度聚合分页三元组入口（与 counted 同过滤/limit 规范化）。
 
@@ -4619,6 +4639,7 @@ class SQLiteEvaluationStore:
             status=status,
             created_from=created_from,
             created_to=created_to,
+            session_id=session_id,
             limit=limit,
         )
         return await asyncio.to_thread(
@@ -4628,7 +4649,8 @@ class SQLiteEvaluationStore:
     def _normalize_run_scores_page_inputs(
         self, *, definition_id: str | None, definition_version: str | None,
         provenance: str | None, status: str | None,
-        created_from: str | None, created_to: str | None, limit: int,
+        created_from: str | None, created_to: str | None,
+        session_id: str | None, limit: int,
     ) -> tuple[dict[str, Any], int]:
         """run-scores 分页共用的 limit 校验/封顶与过滤规范化入口。"""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -4651,6 +4673,7 @@ class SQLiteEvaluationStore:
             status=status,
             provenance=provenance,
             evaluation_scene=_RUN_SCORES_FIXED_SCENE,
+            session_id=session_id,
         )
         return filters, limit
 
@@ -4669,6 +4692,7 @@ class SQLiteEvaluationStore:
         status: str | None,
         provenance: str | None,
         evaluation_scene: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """结果分页过滤 dict（与 _RESULTS_FILTER_KEYS 对齐，
         query_results_page / query_results_page_snapshot 共用）。"""
@@ -4682,6 +4706,7 @@ class SQLiteEvaluationStore:
             "definition_id": definition_id,
             "created_from": created_from,
             "created_to": created_to,
+            "session_id": session_id or None,
             "definition_version": definition_version,
             "experiment_id": experiment_id,
             "evaluation_scene": evaluation_scene,
@@ -4706,6 +4731,7 @@ class SQLiteEvaluationStore:
             or filters["created_to"] is not None
             or filters["definition_version"] is not None
             or filters["provenance"] is not None
+            or filters["session_id"] is not None
             or snapshot_at is not None
         )
         parsed = (
@@ -4843,6 +4869,17 @@ class SQLiteEvaluationStore:
         if filters["created_to"] is not None:
             where.append("r.created_at < ?")
             params.append(filters["created_to"])
+        # 会话过滤双侧匹配：automatic 经 sample target_json（空串回退身份
+        # 旁表 si.session_id，与 _RESULTS_PAGE_FROM_SQL 投影一致），human 经
+        # feedback target_json。
+        if filters["session_id"] is not None:
+            where.append(
+                "((r.job_id IS NOT NULL AND COALESCE(NULLIF("
+                "json_extract(s.target_json, '$.session_id'), ''), si.session_id) = ?) "
+                "OR (r.feedback_id IS NOT NULL AND "
+                "json_extract(f.target_json, '$.session_id') = ?))"
+            )
+            params.extend([filters["session_id"]] * 2)
         return where, params
 
     # Shared by sample identity visibility and all deletion propagation gates.
@@ -4910,23 +4947,33 @@ class SQLiteEvaluationStore:
     async def query_composite_run_inputs(
         self, keys: Sequence[tuple[str, str]], *,
         by_session: bool = False, snapshot_at: str | None = None,
+        session_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Read all online inputs for the selected run or session identities."""
+        """Read all online inputs for the selected run or session identities.
+
+        ``session_id`` 仅在按 run 读取（by_run）时生效：把输入样本限定在
+        该会话内，再按既有 run 粒度聚合；按会话读取（by_session）时忽略
+        该参数，保持完整 run_groups 与 session 守卫语义。
+        """
         if not keys:
             return []
         return await asyncio.to_thread(
             self._query_composite_run_inputs_sync, keys, by_session,
-            snapshot_at or _iso(),
+            session_id or None, snapshot_at or _iso(),
         )
 
     def _query_composite_run_inputs_sync(
-        self, keys: Sequence[tuple[str, str]], by_session: bool, snap: str,
+        self, keys: Sequence[tuple[str, str]], by_session: bool,
+        session_id: str | None, snap: str,
     ) -> list[dict[str, Any]]:
         key_column = "session_id" if by_session else "run_id"
         key_values = ", ".join("(?, ?)" for _ in keys)
         metric_placeholders = ", ".join("?" for _ in SCORE_WEIGHTS)
         current_result = " AND ".join(self._results_current_view_conditions())
         session_guard = " AND g.session_count = 1" if by_session else ""
+        # by_session 路径不过滤会话样本（session_guard 仍生效）；
+        # by_run + 会话过滤时在样本 JOIN 后先收窄成员行，再进入聚合。
+        scope = None if by_session else session_id
         sql = (
             "WITH score_cutoff(snap) AS (VALUES (?)), "
             + self._COMPOSITE_ONLINE_SAMPLES_SQL +
@@ -4934,7 +4981,8 @@ class SQLiteEvaluationStore:
             " FROM online_samples"
             f" WHERE (target_service, {key_column}) IN (VALUES {key_values})),"
             " run_samples AS (SELECT s.* FROM online_samples s"
-            " JOIN wanted_runs USING (target_service, run_id)),"
+            " JOIN wanted_runs USING (target_service, run_id)"
+            " WHERE (? IS NULL OR s.session_id = ?)),"
             " sample_ranks AS (SELECT s.*, ROW_NUMBER() OVER ("
             " PARTITION BY target_service, run_id"
             " ORDER BY created_at DESC, sample_id DESC) AS rank"
@@ -4975,7 +5023,8 @@ class SQLiteEvaluationStore:
         )
         with self._connect() as conn:
             rows = conn.execute(
-                sql, (snap, *(value for key in keys for value in key), *SCORE_WEIGHTS)
+                sql, (snap, *(value for key in keys for value in key),
+                      scope, scope, *SCORE_WEIGHTS)
             ).fetchall()
         runs: dict[tuple[str, str], dict[str, Any]] = {}
         for row in rows:
@@ -5001,17 +5050,21 @@ class SQLiteEvaluationStore:
         self, *, cursor: str | None = None,
         limit: int = _RUN_SCORES_DEFAULT_LIMIT,
         created_from: str | None = None, created_to: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise EvaluationValidationError("limit 必须为正整数")
         return await asyncio.to_thread(
             self._query_composite_session_page_sync,
             cursor, min(limit, _RESULTS_PAGE_MAX_LIMIT), created_from, created_to,
+            # 空串归 None：与未筛选同语义（指纹旧 token 兼容）
+            session_id or None,
         )
 
     def _query_composite_session_page_sync(
         self, cursor: str | None, limit: int,
         created_from: str | None, created_to: str | None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         date_bounds: dict[str, str] = {}
         for name, bound in (("created_from", created_from), ("created_to", created_to)):
@@ -5024,6 +5077,9 @@ class SQLiteEvaluationStore:
             except (AttributeError, ValueError) as exc:
                 raise EvaluationValidationError(f"{name} 必须是包含时区的 ISO 时间") from exc
             date_bounds[name] = _iso(parsed_bound.astimezone(timezone.utc))
+        # 会话筛选并入指纹载荷（非空才加键，None 时省略保持旧 token 兼容）
+        if session_id:
+            date_bounds["session_id"] = session_id
         start, end = date_bounds.get("created_from"), date_bounds.get("created_to")
         if start and end and start >= end:
             raise EvaluationValidationError("created_from 必须早于 created_to")
@@ -5073,6 +5129,11 @@ class SQLiteEvaluationStore:
         )
         clauses = ["1"]
         params = [snap]
+        # 会话筛选作用在外层 sessions 查询：计数与当前页共用条件，
+        # 游标边界仅作用当前页（既有结构不动）
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
         if start is not None:
             clauses.append("last_created_at >= ?")
             params.append(start)

@@ -61,6 +61,7 @@ async def test_list_run_scores_page_forwards_all_allowed_params():
         status="value",
         created_from="2026-01-01T00:00:00Z",
         created_to="2026-01-31T23:59:59Z",
+        session_id="A",
         cursor="tok",
         limit=7,
     )
@@ -72,6 +73,7 @@ async def test_list_run_scores_page_forwards_all_allowed_params():
             "status": "value",
             "created_from": "2026-01-01T00:00:00Z",
             "created_to": "2026-01-31T23:59:59Z",
+            "session_id": "A",
             "cursor": "tok",
             "limit": 7,
         }

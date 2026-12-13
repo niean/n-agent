@@ -27,6 +27,7 @@ import json
 import httpx
 import pytest
 
+from app.application.evaluation_service import EvaluationService
 from app.domain.evaluation.models import EvaluatorDefinition, EvidenceSnapshot
 from app.domain.evaluation.state import SkipReason
 from app.infrastructure.evaluation.judge_provider import (
@@ -617,6 +618,38 @@ async def test_answer_relevance_factory_end_to_end():
     assert output["value"] == 1
     slots = _evidence_slots_of(recorder[0])
     assert {s["role"] for s in slots} == {"request", "answer", "rubric"}
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+async def test_answer_relevance_preset_sends_versioned_rubric(version):
+    metric = "agent.answer_relevance"
+    (definition,) = (
+        d for d in EvaluationService.preset_definitions("judge")
+        if d.definition_id == metric and d.version == version
+    )
+    content = {
+        "request": "我喜欢的水果是什么颜色",
+        "answer": "你最喜欢的水果是西瓜。西瓜皮通常是绿色的，带深绿色条纹，瓜瓤通常是红色的，也有黄瓤品种。",
+    }
+    recorder: list[httpx.Request] = []
+    judge = _make_judge(metric, recorder, lambda request: _chat_response(_score_payload(1)))
+    try:
+        await judge.evaluate(definition, _snapshot(content))
+    finally:
+        await judge.aclose()
+
+    (request,) = recorder
+    messages = _body_of(request)["messages"]
+    system = next(m["content"] for m in messages if m["role"] == "system")
+    assert {s["role"]: s["content"] for s in _evidence_slots_of(request)} == content
+    assert all(text not in system for text in content.values())
+    legacy = "0 偏题、0.5 部分相关、1 直接解决请求。"
+    if version == "v1":
+        assert legacy in system
+    else:
+        rubric = definition.judge_params["rubric"]
+        assert rubric.strip() and rubric in system
+        assert legacy not in system
 
 
 async def test_answer_relevance_rejects_non_tri_state_value():

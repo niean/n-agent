@@ -250,7 +250,8 @@ const state = view => ({ activeTab: 'evaluations-' + view, route: { scope: view 
   await moduleApi.activate(state('results'));
   finish({ enabled: true });
   await old;
-  assert.deepEqual(calls, ['status', 'status', 'listResults'], 'late route responses must not render previous view');
+  assert.deepEqual(calls, ['status', 'status', 'listResults', 'getConfig'],
+    'late route responses must not render previous view');
   assert.match(root.textContent, /暂无评估结果/);
   calls.length = 0;
   await moduleApi.refresh(state('datasets'));
@@ -311,6 +312,66 @@ const state = view => ({ activeTab: 'evaluations-' + view, route: { scope: view 
     'Provider 列表 Sector header 提供新增入口');
   assert.ok(!find(root, node => node.name === 'evaluation_judge_model'),
     '旧默认模型编辑输入已移除');
+
+  // plan-261213 T7：会话筛选 URL 预填 + 导航层 popstate 前进后退。
+  // 注入 location、URLSearchParams 与记录参数的列表桩；按 management-navigation.js
+  // 的 popstate 路径 applyRoute(resolveRoute(location.pathname)) ->
+  // NAGENT.app.onTabActivated -> moduleApi.activate(state) 推进。
+  context.location = { pathname: '/evaluations/results', search: '' };
+  context.URLSearchParams = URLSearchParams;
+  api.listSessions = async () => [];
+  const navFlush = () => new Promise(resolve => setImmediate(resolve));
+  const navScoreCalls = [];
+  for (const name of ['listResults', 'listSessionScores', 'listRunScores']) {
+    api[name] = async params => {
+      calls.push([name]);
+      navScoreCalls.push([name, JSON.parse(JSON.stringify(params || {}))]);
+      return name === 'listResults'
+        ? { items: [], next_cursor: 'tok-nav', total_pages: 2 }
+        : { items: [], next_cursor: null };
+    };
+  }
+  const lastScoreCall = (name) => {
+    const found = navScoreCalls.filter(entry => entry[0] === name);
+    assert.ok(found.length, '导航前置：' + name + ' 已调用');
+    return found[found.length - 1][1];
+  };
+  const scoreCallCount = name => navScoreCalls.filter(entry => entry[0] === name).length;
+  const popstateTo = async (pathname, search) => {
+    context.location.pathname = pathname;
+    context.location.search = search || '';
+    // popstate：applyRoute(resolveRoute(location.pathname)) 派发模块激活
+    await moduleApi.activate(nav.resolveRoute(context.location.pathname));
+  };
+  // 深链带参进入评分明细：首查仅一次、解码会话值、无游标
+  await popstateTo('/evaluations/results', '?session_id=A%20%2B%2FB');
+  assert.equal(scoreCallCount('listResults'), 1, '导航深链首查仅一次');
+  assert.equal(lastScoreCall('listResults').session_id, 'A +/B', '导航深链解码会话值');
+  assert.ok(!('cursor' in lastScoreCall('listResults')), '导航深链首查无游标');
+  // 同视图翻页后 URL 变更：新会话立即首查 + 分页复位
+  const navPagerNext = find(root, node => node.tag === 'button'
+    && node.textContent === '下一页' && node.handlers.click);
+  assert.ok(navPagerNext, '导航前置：下一页可用');
+  await navPagerNext.handlers.click();
+  await navFlush();
+  assert.equal(lastScoreCall('listResults').cursor, 'tok-nav', '导航前置：翻页携带游标');
+  await popstateTo('/evaluations/results', '?session_id=B%20C');
+  assert.equal(lastScoreCall('listResults').session_id, 'B C', '导航前进到新会话首查解码');
+  assert.ok(!('cursor' in lastScoreCall('listResults')), '导航 URL 变更分页复位');
+  // 移除参数：切到显式空值（请求不带会话键）
+  await popstateTo('/evaluations/results', '');
+  assert.ok(!('session_id' in lastScoreCall('listResults')), '导航移除参数切到显式空值');
+  assert.ok(!('cursor' in lastScoreCall('listResults')), '导航空参数首查无游标');
+  // 缺参切换到其它评分视图：各自首查
+  await popstateTo('/evaluations/session-scores', '?session_id=S1');
+  assert.equal(scoreCallCount('listSessionScores'), 1, '导航会话评分首查仅一次');
+  assert.equal(lastScoreCall('listSessionScores').session_id, 'S1', '导航会话评分预填');
+  await popstateTo('/evaluations/run-scores', '');
+  assert.ok(!('session_id' in lastScoreCall('listRunScores')), '导航运行评分缺参显式空值');
+  // 后退：回到会话 A 的评分明细，重新应用 URL 并复位分页
+  await popstateTo('/evaluations/results', '?session_id=A%20%2B%2FB');
+  assert.equal(lastScoreCall('listResults').session_id, 'A +/B', '导航后退重新应用 URL');
+  assert.ok(!('cursor' in lastScoreCall('listResults')), '导航后退分页复位');
   console.log('evaluation navigation and dataset management passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 

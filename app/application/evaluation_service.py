@@ -81,6 +81,20 @@ RESULTS_PAGE_LIMIT_CAP: int = 200
 PRODUCER_HEARTBEAT_STALE_SECONDS: float = 180.0
 
 
+ANSWER_RELEVANCE_V2_RUBRIC = (
+    "rubric：只评估回答（role=answer）与请求（role=request）的语义相关性和意图匹配程度。\n"
+    "1：直接回应用户的核心意图，内容切题。\n"
+    "0.5：主题相关，但仅回应部分核心意图或明显偏离用户所问的重点。\n"
+    "0：偏题或未回应用户的核心意图。\n"
+    "不评估事实正确性、证据充分性、信息来源可靠性或细节完整性。"
+    "用户可能依赖历史对话、长期记忆或工具结果。若有上下文，用它理解指代和意图。"
+    "若上下文未提供，不得推断助手缺少信息或凭空假设，不得仅因用户未在当前请求中"
+    "明示背景、助手直接使用隐含背景而未追问就扣分。"
+    "判断回答是否回应了所问的属性或任务，而非仅提及相同主题。"
+    "rubric（如存在）是判定标准的权威来源。"
+)
+
+
 # ---------------------------------------------------------------------------
 # 用例语义错误（存储契约错误见 app/domain/evaluation/errors.py）
 # ---------------------------------------------------------------------------
@@ -250,6 +264,7 @@ class EvaluationLedgerStore(Protocol):
         experiment_id: str | None = None,
         status: str | None = None,
         provenance: str | None = None,
+        session_id: str | None = None,
         snapshot_at: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
@@ -269,6 +284,7 @@ class EvaluationLedgerStore(Protocol):
         experiment_id: str | None = None,
         status: str | None = None,
         provenance: str | None = None,
+        session_id: str | None = None,
         snapshot_at: str | None = None,
         cursor: str | None = None,
         limit: int = 50,
@@ -284,6 +300,7 @@ class EvaluationLedgerStore(Protocol):
         definition_id: str | None = None, definition_version: str | None = None,
         provenance: str | None = None, status: str | None = None,
         created_from: str | None = None, created_to: str | None = None,
+        session_id: str | None = None,
     ) -> Mapping[str, Any]: ...
 
     async def list_annotation_queue_page(
@@ -939,7 +956,7 @@ class EvaluationService:
     def preset_definitions(
         cls, judge_model: str | None
     ) -> tuple[EvaluatorDefinition, ...]:
-        """spec 8 正式指标目录的预设定义（v1，不可变；启动期幂等注册）。
+        """spec 8 正式指标目录的预设定义（版本不可变；启动期幂等注册）。
 
         - deterministic：worker 内建 handler 执行；
         - llm_judge：judge_model 取组合根 Judge 供给（env 基线或
@@ -1001,6 +1018,16 @@ class EvaluationService:
                     ci_admissible=True,
                 )
             )
+            if preset["definition_id"] == "agent.answer_relevance":
+                # v1 继续使用适配器原始默认规则；v2 将新规则与定义一起冻结。
+                defs.append(replace(
+                    defs[-1],
+                    version="v2",
+                    judge_params={"temperature": 0, "rubric": ANSWER_RELEVANCE_V2_RUBRIC},
+                    material_hash={
+                        "rubric": hashlib.sha256(ANSWER_RELEVANCE_V2_RUBRIC.encode("utf-8")).hexdigest(),
+                    },
+                ))
         # Keep the immutable v1 preset available for existing requests/replays;
         # only v2 opts into observed execution evidence.
         scenario_v2 = next((d for d in defs if d.metric_name == "agent.scenario_quality"), None)
@@ -1069,6 +1096,9 @@ class EvaluationService:
             try:
                 await self.register_definition(definition)
             except EvaluationConflictError:
+                # 旧版仅供重放。切换模型时只从 v2 派生新版，避免重新发布旧规则。
+                if definition.definition_id == "agent.answer_relevance" and definition.version == "v1":
+                    continue
                 # 启用/更换 Judge 不覆盖既有不可变定义；正常冲突由顺序
                 # 版本兜住，不让一个旧预设阻断后续预设的注册（重试耗尽的
                 # 病态并发场景上抛，由启动装配记录并下次启动重试）。
@@ -1792,13 +1822,14 @@ class EvaluationService:
         self, *, definition_id: str | None = None,
         definition_version: str | None = None, provenance: str | None = None,
         status: str | None = None, created_from: str | None = None,
-        created_to: str | None = None, cursor: str | None = None,
-        limit: int = 50,
+        created_to: str | None = None, session_id: str | None = None,
+        cursor: str | None = None, limit: int = 50,
     ) -> dict[str, Any]:
         """运行评分 run 粒度分页（管理面 GET /chat/evaluations/run-scores）。
 
         scene=online 与 target_kind=agent_run 在 store 内固定，不作为
         入参暴露，调用方不可覆盖；仅接受 run-scores 专用 v2 游标。
+        session_id 为唯一会话筛选键。
         """
         return dict(await self._store.query_run_scores_page_counted(
             cursor=cursor, limit=limit,
@@ -1806,6 +1837,7 @@ class EvaluationService:
             definition_version=definition_version,
             provenance=provenance, status=status,
             created_from=created_from, created_to=created_to,
+            session_id=session_id,
         ))
 
     async def get_result_detail(self, result_id: str) -> ResultDetail:

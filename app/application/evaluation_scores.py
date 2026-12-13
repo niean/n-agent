@@ -24,12 +24,13 @@ LOCAL_SERVICE = "n-agent"
 class ScoreLedger(Protocol):
     async def query_composite_run_inputs(
         self, keys: Sequence[ScoreKey], *, by_session: bool = False,
-        snapshot_at: str | None = None,
+        snapshot_at: str | None = None, session_id: str | None = None,
     ) -> Sequence[Row]: ...
 
     async def query_composite_session_page(
         self, *, cursor: str | None = None, limit: int = 50,
         created_from: str | None = None, created_to: str | None = None,
+        session_id: str | None = None,
     ) -> Row: ...
 
 
@@ -50,11 +51,14 @@ class EvaluationScoreService:
         self._list_session_runs = list_session_runs
 
     async def list_run_scores_page(self, **filters: Any) -> dict[str, Any]:
+        session_id = filters.get("session_id") or None
+        # 归一后的值回写透传 dict，下游 service/store 不再依赖各自重复归一
+        filters["session_id"] = session_id
         page = await self._evaluations.list_run_scores_page(**filters)
         items = page["items"]
         inputs = await self._ledger.query_composite_run_inputs(
             [(item["target_service"], item["run_id"]) for item in items],
-            snapshot_at=page["snapshot_at"],
+            snapshot_at=page["snapshot_at"], session_id=session_id,
         )
         inputs_by_run = {(row["target_service"], row["run_id"]): row for row in inputs}
         semaphore = asyncio.Semaphore(8)
@@ -63,7 +67,7 @@ class EvaluationScoreService:
             key = (item["target_service"], item["run_id"])
             row = inputs_by_run.get(key, {})
             async with semaphore:
-                run = await self._get_local_run(*key)
+                run = await self._get_local_run(*key, session_id=session_id)
                 result = await self._score(row, run)
             return {**item, "composite": result}
 
@@ -76,9 +80,11 @@ class EvaluationScoreService:
     async def list_session_scores_page(
         self, *, cursor: str | None = None, limit: int = 50,
         created_from: str | None = None, created_to: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         page = await self._ledger.query_composite_session_page(
-            cursor=cursor, limit=limit, created_from=created_from, created_to=created_to,
+            cursor=cursor, limit=limit, created_from=created_from,
+            created_to=created_to, session_id=session_id,
         )
         items = page["items"]
         inputs = await self._ledger.query_composite_run_inputs(
@@ -122,14 +128,23 @@ class EvaluationScoreService:
                 logger.debug("Weighted score evidence unavailable (%s)", type(exc).__name__)
         return score_run(row.get("metrics", ()), snapshot.content if snapshot else None, run)
 
-    async def _get_local_run(self, service: str, run_id: str) -> Row | None:
+    async def _get_local_run(
+        self, service: str, run_id: str, session_id: str | None = None,
+    ) -> Row | None:
         if service != LOCAL_SERVICE or self._lookup_run is None:
             return None
         try:
-            return await self._lookup_run(run_id)
+            run = await self._lookup_run(run_id)
         except Exception as exc:
             logger.warning("Weighted score run lookup failed (%s)", type(exc).__name__)
             return None
+        # 会话筛选非空时，本地 run 证据仅在同会话内生效；缺失或不一致
+        # 视为无本地 run 证据计分
+        if session_id is not None and (
+            run is None or run.get("session_id") != session_id
+        ):
+            return None
+        return run
 
     async def _get_session_runs(self, service: str, session_id: str) -> Sequence[Row] | None:
         if service != LOCAL_SERVICE or self._list_session_runs is None:

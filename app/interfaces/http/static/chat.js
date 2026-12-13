@@ -237,7 +237,7 @@
     }
   }
 
-  // 飞书风格消息时间：Hover 时展示在气泡上方。服务端 created_at 为 UTC ISO 字符串，
+  // 飞书风格消息时间：Hover 时展示在气泡下方 footer。服务端 created_at 为 UTC ISO 字符串，
   // 统一按 UTC+8（Asia/Shanghai）渲染，不依赖浏览器本地时区；按 今天/昨天/今年/往年
   // 分级格式化。返回空串表示无时间。
   function formatMessageTime(iso) {
@@ -1547,6 +1547,8 @@
   function createMessageContainer(el, message) {
     if (!el || !el.classList.contains('msg')) return el;
     const container = document.createElement('div');
+    // 隐藏调试卡片时连同底部时间一起隐藏，避免时间单独出现在下一条消息上方。
+    if (el.dataset.debugKind) container.dataset.debugKind = el.dataset.debugKind;
     const rightAligned = el.classList.contains('user') || el.classList.contains('msg--process-card');
     const centered = el.classList.contains('error');
     container.className = 'chat-turn' + (rightAligned ? ' chat-turn--right' : '')
@@ -2603,10 +2605,14 @@
     const svg = createSvgElement('svg', {
       viewBox: '0 0 24 24', width: '16', height: '16', fill: 'none', 'aria-hidden': 'true',
     });
-    const paths = iconKind === 'detail'
-      ? ['M8 6h11M8 12h11M8 18h11', 'M4 6h.01M4 12h.01M4 18h.01']
-      : ['M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1',
-        'M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 20l1.1-1.1'];
+    const iconPaths = {
+      detail: ['M8 6h11M8 12h11M8 18h11', 'M4 6h.01M4 12h.01M4 18h.01'],
+      trace: ['M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1',
+        'M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 20l1.1-1.1'],
+      // 评分详情：量表图形（弧线 + 指针）
+      score: ['M12 14l4-4', 'M3.34 19a10 10 0 1 1 17.32 0'],
+    };
+    const paths = iconPaths[iconKind] || iconPaths.trace;
     paths.forEach((d) => svg.appendChild(createSvgElement('path', {
       d, stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
     })));
@@ -2633,6 +2639,12 @@
       traceLink.rel = 'noopener';
       actions.appendChild(traceLink);
     }
+    // 评分详情：恒渲染在既有 Run footer 内，不做评分存在探测
+    const scoreLink = createRunFooterAction('查看评分详情', '评分详情', 'score');
+    scoreLink.href = '/evaluations/results?session_id=' + encodeURIComponent(sessionId);
+    scoreLink.target = '_blank';
+    scoreLink.rel = 'noopener';
+    actions.appendChild(scoreLink);
     return footer;
   }
 

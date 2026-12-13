@@ -3600,10 +3600,11 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     assert.equal(secondTipIds.some(id => firstTipIds.includes(id)), false, 'tooltip id 跨刷新无交集');
     assert.equal(secondHelpIds.some(id => firstHelpIds.includes(id)), false, 'help id 跨刷新无交集');
 
-    // results 视图六个筛选项：无标题（aria-label 承载）、不带 HelpText，且无 tablist
+    // results 视图七个筛选项（plan-261213 T7 新增会话筛选）：无标题
+    //（aria-label 承载）、不带 HelpText，且无 tablist
     await moduleApi.refresh(state('results'));
     const resultsItems = findAll(root, node => hasClass(node, 'evaluations-filter__item'));
-    assert.equal(resultsItems.length, 6, '线上六个筛选项结构化为 filterItem');
+    assert.equal(resultsItems.length, 7, '线上七个筛选项结构化为 filterItem');
     const resultsHelps = findAll(root, node => hasClass(node, 'evaluations-filter__help'));
     assert.equal(resultsHelps.length, 0, 'results 筛选项不带 HelpText 备注');
     assert.equal(findAll(root, node => hasClass(node, 'evaluations-filter__label')).length, 0,
@@ -5594,6 +5595,564 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   }
 
   // -------------------------------------------------------------------------
+  // Part M（plan-261213 T7）：评分三视图会话筛选与 URL 预填。
+  // sessionTitlesPromise 与 URL 应用状态均为模块级缓存，目录行为需按场景
+  // 控制——按 J10/J16 先例建独立 VM（先 evaluation-executions.js 再
+  // evaluation.js），注入 location.search 与 URLSearchParams，避免目录
+  // 缓存污染。M1 三视图首查预填与 management-api 实际编码 + 实验页无
+  // 会话痕迹；M2 会话控件选项/游标重置/清除/空态提示/重新查询；M3 目录
+  // 延迟/拒绝/空数组/缺项；M4 挂起重入/手选保留/deactivate 重入。
+  // -------------------------------------------------------------------------
+  const encSessionId = encodeURIComponent('A +/B');
+  assert.equal(encSessionId, 'A%20%2B%2FB', 'M 前置：样例会话 ID 编码含空格/加号/斜杠');
+
+  // M0) management-api 实际编码：非空 session_id 原样 encodeURIComponent，空值跳过
+  await evaluationsApi.listResults({ limit: 20, session_id: 'A +/B' });
+  assert.equal(fetchCalls.at(-1).url,
+    '/chat/evaluations/results?limit=20&session_id=A%20%2B%2FB',
+    'M0 management-api listResults 对 session_id 做 encodeURIComponent');
+  await evaluationsApi.listRunScores({ limit: 20, session_id: 'A +/B' });
+  assert.equal(fetchCalls.at(-1).url,
+    '/chat/evaluations/run-scores?limit=20&session_id=A%20%2B%2FB',
+    'M0 management-api listRunScores 编码 session_id');
+  await evaluationsApi.listSessionScores({ limit: 20, session_id: 'A +/B' });
+  assert.equal(fetchCalls.at(-1).url,
+    '/chat/evaluations/session-scores?limit=20&session_id=A%20%2B%2FB',
+    'M0 management-api listSessionScores 编码 session_id');
+  await evaluationsApi.listResults({ limit: 20, session_id: '' });
+  assert.equal(fetchCalls.at(-1).url, '/chat/evaluations/results?limit=20',
+    'M0 空会话值不进查询串');
+
+  // 独立 VM 工厂：每场景全新模块实例（目录缓存/URL 应用状态互不污染）；
+  // 记录全部列表调用（JSON 归一到宿主 realm）与调用顺序
+  const makeFilterVm = (scenario) => {
+    const filterRoot = new Element();
+    const filterBody = new Element();
+    const impls = {
+      listResults: () => ({ items: [], next_cursor: null }),
+      listRunScores: () => ({ items: [], next_cursor: null }),
+      listSessionScores: () => ({ items: [], next_cursor: null }),
+      listExperimentResults: () => ({ items: [], next_cursor: null }),
+      listExperiments: () => ({ items: [], next_cursor: null }),
+      listSessions: () => [],
+      // 会话筛选目录准入白名单走 C 类配置端点；默认缺字段 -> dashboard 回落
+      getConfig: () => ({ config: {}, version: 1, updated_at: '', updated_by: '' }),
+    };
+    Object.keys(scenario || {}).forEach((key) => {
+      if (Object.prototype.hasOwnProperty.call(impls, key)
+        && typeof scenario[key] === 'function') {
+        impls[key] = scenario[key];
+      }
+    });
+    const filterCalls = {
+      listResults: [], listRunScores: [], listSessionScores: [],
+      listExperimentResults: [], listExperiments: [], listSessions: [],
+      getConfig: [],
+      order: [],
+    };
+    const record = name => (params) => {
+      filterCalls[name].push(JSON.parse(JSON.stringify(params || {})));
+      filterCalls.order.push(name);
+      return impls[name](params);
+    };
+    const filterContext = {
+      Node: Element,
+      document: {
+        getElementById: () => filterRoot,
+        createElement: tag => new Element(tag),
+        createTextNode: text => ({ textContent: String(text), children: [] }),
+        body: filterBody,
+      },
+      location: { pathname: '/evaluations', search: (scenario && scenario.search) || '' },
+      URLSearchParams,
+      NAGENT: {
+        api: {
+          evaluations: {
+            status: async () => ({ enabled: true }),
+            listResults: record('listResults'),
+            listRunScores: record('listRunScores'),
+            listSessionScores: record('listSessionScores'),
+            listExperimentResults: record('listExperimentResults'),
+            listExperiments: record('listExperiments'),
+            getConfig: record('getConfig'),
+          },
+          listSessions: () => {
+            filterCalls.listSessions.push(null);
+            filterCalls.order.push('listSessions');
+            return impls.listSessions();
+          },
+        },
+      },
+    };
+    filterContext.window = filterContext;
+    // 执行控制器在 evaluation.js 模块加载时即 createController，须先加载
+    vm.runInNewContext(
+      fs.readFileSync('app/interfaces/http/static/evaluation-executions.js', 'utf8'),
+      filterContext);
+    vm.runInNewContext(
+      fs.readFileSync('app/interfaces/http/static/evaluation.js', 'utf8'), filterContext);
+    return {
+      root: filterRoot,
+      body: filterBody,
+      calls: filterCalls,
+      api: filterContext.NAGENT.evaluations,
+      state: view => ({ activeTab: 'evaluations-' + view, route: { scope: view } }),
+      sessionSelect: () => find(filterRoot, node => node.name === 'results_session_id'),
+      pagerInfo: () => find(filterRoot, node => hasClassName(node, 'evaluations-pager__info')),
+      button: label => find(filterRoot, node => node.tag === 'button'
+        && node.textContent === label && node.handlers.click),
+      location: filterContext.location,
+    };
+  };
+
+  // M1) 三视图逐一：URL 深链首查仅一次且解码为未裁剪原始值；实验页只
+  // 预填 experiment_id，无会话控件与请求键
+  {
+    const m1 = makeFilterVm({ search: '?session_id=' + encSessionId });
+    await m1.api.init(m1.state('results'));
+    await flush();
+    assert.deepEqual(m1.calls.listResults, [{ limit: 20, session_id: 'A +/B' }],
+      'M1 results 首查仅一次且解码 ?session_id 为未裁剪原始值');
+    assert.equal(m1.sessionSelect().value, 'A +/B', 'M1 会话下拉当前值为预填值');
+    await m1.api.init(m1.state('run-scores'));
+    await flush();
+    assert.deepEqual(m1.calls.listRunScores, [{ limit: 20, session_id: 'A +/B' }],
+      'M1 run-scores 首查仅一次且预填同一会话值');
+    await m1.api.init(m1.state('session-scores'));
+    await flush();
+    assert.deepEqual(m1.calls.listSessionScores, [{ limit: 20, session_id: 'A +/B' }],
+      'M1 session-scores 首查仅一次且预填同一会话值');
+    assert.equal(m1.location.search, '?session_id=' + encSessionId,
+      'M1 URL 状态不被前端改写');
+    assert.ok(!m1.calls.order.includes('listExperimentResults'),
+      'M1 线上视图不发实验请求');
+  }
+  {
+    const m1e = makeFilterVm({ search: '?experiment_id=exp-m1&session_id=' + encSessionId });
+    await m1e.api.init(m1e.state('experiment-results'));
+    await flush();
+    await flush();
+    assert.deepEqual(m1e.calls.listExperimentResults,
+      [{ limit: 20, experiment_id: 'exp-m1' }],
+      'M1 实验页只预填 experiment_id，不发送 session_id');
+    assert.equal(m1e.sessionSelect(), undefined, 'M1 实验页无会话下拉');
+    assert.equal(find(m1e.root, node => node.name === 'results_experiment_id').value,
+      'exp-m1', 'M1 实验页实验下拉预填');
+    assert.ok(!m1e.calls.order.includes('listResults'), 'M1 实验页不发线上结果请求');
+    assert.ok(!m1e.calls.order.includes('listSessionScores'), 'M1 实验页不发会话评分请求');
+    assert.ok(!m1e.calls.order.includes('getConfig'), 'M1 实验页不发准入白名单配置请求');
+  }
+
+  // M2) 会话控件：空选项“全部会话”、目录标题或原 ID；第二页切换/清除均
+  // 移除游标、保留日期筛选、不改 URL、不污染其它视图
+  {
+    const m2Pages = {
+      p1: { items: [resultRow], next_cursor: 'tok-m2', total_pages: 3 },
+      p2: { items: [Object.assign({}, resultRow, { result_id: 'res-m2-p2' })],
+        next_cursor: 'tok-m2b', total_pages: 3 },
+    };
+    const m2 = makeFilterVm({
+      listSessions: async () => [
+        { id: 'sess-1', title: '会话一', source: 'dashboard' },
+        { id: 'sess-2', title: '', source: 'dashboard' },
+      ],
+      listResults: params => (params.cursor ? m2Pages.p2 : m2Pages.p1),
+    });
+    await m2.api.init(m2.state('results'));
+    await flush();
+    await flush();
+    const m2OptionOf = value => m2.sessionSelect().children.find(node => node.value === value);
+    assert.equal(m2.sessionSelect().value, '', 'M2 默认选中空值选项');
+    assert.ok(m2OptionOf('') && m2OptionOf('').textContent === '全部会话',
+      'M2 空选项文案为全部会话');
+    assert.ok(m2OptionOf('sess-1') && m2OptionOf('sess-1').textContent === '会话一',
+      'M2 目录标题作为选项文案');
+    assert.ok(m2OptionOf('sess-2') && m2OptionOf('sess-2').textContent === 'sess-2',
+      'M2 目录空标题回退原 ID');
+    const m2Date = () => find(m2.root,
+      node => node.name === 'results_created_from' && node.handlers.change);
+    const m2Session = () => find(m2.root,
+      node => node.name === 'results_session_id' && node.handlers.change);
+    m2Date().value = '2026-12-01T00:00:00Z';
+    await m2Date().handlers.change();
+    await flush();
+    assert.deepEqual(m2.calls.listResults.at(-1),
+      { limit: 20, created_from: '2026-12-01T00:00:00Z' }, 'M2 日期筛选进入查询');
+    await m2.button('下一页').handlers.click();
+    await flush();
+    assert.equal(m2.calls.listResults.at(-1).cursor, 'tok-m2', 'M2 前置：第二页带游标');
+    m2Session().value = 'sess-1';
+    await m2Session().handlers.change();
+    await flush();
+    assert.deepEqual(m2.calls.listResults.at(-1),
+      { limit: 20, created_from: '2026-12-01T00:00:00Z', session_id: 'sess-1' },
+      'M2 会话切换移除游标并保留日期筛选');
+    assert.equal(m2.location.search, '', 'M2 筛选交互不改写 URL');
+    m2Session().value = '';
+    await m2Session().handlers.change();
+    await flush();
+    assert.deepEqual(m2.calls.listResults.at(-1),
+      { limit: 20, created_from: '2026-12-01T00:00:00Z' }, 'M2 清除会话仅去掉会话键');
+    await m2.api.init(m2.state('run-scores'));
+    await flush();
+    assert.ok(!('session_id' in m2.calls.listRunScores.at(-1)),
+      'M2 results 会话筛选不污染 run-scores');
+    assert.ok(!('created_from' in m2.calls.listRunScores.at(-1)),
+      'M2 results 日期筛选不污染 run-scores');
+  }
+  {
+    // 仅会话筛选无匹配：显示可调整筛选提示；空态保留控件与清除入口
+    const m2s = makeFilterVm({
+      listSessionScores: () => ({ items: [], next_cursor: null }),
+    });
+    await m2s.api.init(m2s.state('session-scores'));
+    await flush();
+    const m2sSession = () => find(m2s.root,
+      node => node.name === 'results_session_id' && node.handlers.change);
+    m2sSession().value = 'sess-none';
+    await m2sSession().handlers.change();
+    await flush();
+    assert.match(m2s.root.textContent, /调整或清空筛选条件/,
+      'M2 仅会话筛选无匹配显示可调整筛选提示');
+    assert.ok(m2s.sessionSelect(), 'M2 空态保留会话控件');
+    const m2sSel2 = m2s.sessionSelect();
+    assert.equal(m2sSel2.value, 'sess-none', 'M2 空态保留当前选择');
+    m2sSel2.value = '';
+    await m2sSel2.handlers.change();
+    await flush();
+    assert.match(m2s.root.textContent, /暂无会话评分/, 'M2 清除后回到类型空态');
+  }
+  {
+    // 带游标错误：点击“重新查询”保留会话筛选并回首页
+    let m2cBehavior = 'ok';
+    const m2cPage = { items: [resultRow], next_cursor: 'tok-m2c', total_pages: 2 };
+    const m2c = makeFilterVm({
+      listResults: params => {
+        if (params.cursor && m2cBehavior === 'cursor_invalid') throw new Error('cursor_invalid');
+        return m2cPage;
+      },
+    });
+    await m2c.api.init(m2c.state('results'));
+    await flush();
+    const m2cSession = () => find(m2c.root,
+      node => node.name === 'results_session_id' && node.handlers.change);
+    m2cSession().value = 'sess-cursor';
+    await m2cSession().handlers.change();
+    await flush();
+    await m2c.button('下一页').handlers.click();
+    await flush();
+    assert.equal(m2c.calls.listResults.at(-1).cursor, 'tok-m2c', 'M2 前置：带会话筛选翻页');
+    m2cBehavior = 'cursor_invalid';
+    await m2c.button('下一页').handlers.click();
+    await flush();
+    m2cBehavior = 'ok';
+    assert.match(m2c.root.textContent, /游标已失效/, 'M2 带游标错误提示重新查询');
+    assert.ok(m2c.sessionSelect(), 'M2 错误态保留会话控件');
+    await m2c.button('重新查询').handlers.click();
+    await flush();
+    const m2cRetry = m2c.calls.listResults.at(-1);
+    assert.ok(!('cursor' in m2cRetry), 'M2 重新查询回首页不带游标');
+    assert.equal(m2cRetry.session_id, 'sess-cursor', 'M2 重新查询保留会话筛选');
+    assert.match(m2c.root.textContent, /source-session-1/, 'M2 重新查询恢复列表渲染');
+  }
+
+  // M3) 目录延迟/拒绝/空数组/缺项：评分调用先发生，成功、空态、错误均
+  // 保留控件和清除入口；迟到目录不重置选择、页码，不追加评分请求
+  {
+    // M3a 目录延迟：评分请求先于目录请求；空页/翻页路径提前返回也能填充；
+    // 迟到目录不重置选择/页码/不追加评分请求
+    let resolveSessionsM3;
+    const m3 = makeFilterVm({
+      listSessions: () => new Promise(resolve => { resolveSessionsM3 = resolve; }),
+      listResults: params => (params.cursor
+        ? { items: [Object.assign({}, resultRow, { result_id: 'res-m3-p2' })],
+          next_cursor: null, total_pages: 2 }
+        : { items: [], next_cursor: 'tok-m3', total_pages: 2 }),
+    });
+    const m3Init = m3.api.init(m3.state('results'));
+    await flush();
+    await flush();
+    assert.deepEqual(m3.calls.order, ['listResults', 'listSessions', 'getConfig'],
+      'M3 评分调用先于目录请求发生（目录含准入白名单配置）');
+    assert.match(m3.root.textContent, /暂无评估结果/,
+      'M3 空页提前返回后渲染空态');
+    const m3Session = () => find(m3.root,
+      node => node.name === 'results_session_id' && node.handlers.change);
+    assert.ok(m3Session(), 'M3 目录未解析时控件已渲染（全部会话兜底）');
+    assert.deepEqual(m3.sessionSelect().children.map(node => node.value), [''],
+      'M3 目录未解析时仅空值选项');
+    // 手选会话 -> 翻第二页（表格渲染停挂在目录 Promise；点击不 await，
+    // 等待会挂起整个 harness，由后续 flush 与目录解析推进）
+    m3Session().value = 'sess-late';
+    await m3Session().handlers.change();
+    await flush();
+    m3.button('下一页').handlers.click();
+    await flush();
+    await flush();
+    assert.equal(m3.calls.listResults.length, 3, 'M3 前置：手选与翻页各一次查询');
+    // 迟到目录解析：选项填充、选择/页码保留、不追加评分请求
+    resolveSessionsM3([{ id: 'source-session-1', title: 'M3 迟到会话', source: 'dashboard' }]);
+    await m3Init;
+    await flush();
+    await flush();
+    assert.equal(m3.pagerInfo().textContent, '第 2/2 页', 'M3 前置：已翻至第二页且迟到目录不重置页码');
+    const m3Late = m3.sessionSelect();
+    assert.equal(m3Late.value, 'sess-late', 'M3 迟到目录不重置选择');
+    assert.ok(m3Late.children.some(node => node.value === 'source-session-1'
+      && node.textContent === 'M3 迟到会话'), 'M3 迟到目录填充标题选项');
+    assert.match(m3.root.textContent, /M3 迟到会话/, 'M3 迟到目录解析后表格渲染标题');
+  }
+  {
+    // M3b 目录拒绝：评分错误态与结果渲染不受目录失败影响，控件与清除
+    // 入口保留，缺项兜底
+    let m3bBehavior = 'fail';
+    const m3b = makeFilterVm({
+      listSessions: async () => { throw new Error('directory-boom'); },
+      listResults: () => {
+        if (m3bBehavior === 'fail') throw new Error('boom');
+        return { items: [Object.assign({}, resultRow, { session_id: 'sess-reject' })],
+          next_cursor: null };
+      },
+    });
+    await m3b.api.init(m3b.state('results'));
+    await flush();
+    assert.match(m3b.root.textContent, /结果加载失败：boom/,
+      'M3 评分错误态独立于目录失败');
+    assert.ok(m3b.sessionSelect(), 'M3 错误态保留会话控件与清除入口');
+    m3bBehavior = 'ok';
+    await m3b.button('重试').handlers.click();
+    await flush();
+    assert.match(m3b.root.textContent, /sess-reject/, 'M3 目录失败后评分结果仍按原 ID 渲染');
+    const m3bSel = m3b.sessionSelect();
+    assert.ok(m3bSel.children.some(node => node.value === ''),
+      'M3 清除入口（全部会话）保留');
+    m3bSel.value = 'sess-missing';
+    await m3bSel.handlers.change();
+    await flush();
+    const m3bSel2 = m3b.sessionSelect();
+    assert.equal(m3bSel2.value, 'sess-missing', 'M3 目录缺项仍可选中当前值');
+    assert.ok(m3bSel2.children.some(node => node.value === 'sess-missing'
+      && node.textContent === 'sess-missing'), 'M3 目录缺项兜底当前 ID 选项');
+    m3bSel2.value = '';
+    await m3bSel2.handlers.change();
+    await flush();
+    assert.ok(!('session_id' in m3b.calls.listResults.at(-1)), 'M3 目录失败时清除入口可用');
+  }
+  {
+    // M3c 目录空数组：仅全部会话选项，评分渲染与清除入口不受影响
+    const m3c = makeFilterVm({
+      listSessions: async () => [],
+      listSessionScores: () => ({ items: [sessionRow('m3c.session')],
+        next_cursor: null, total_pages: 1 }),
+    });
+    await m3c.api.init(m3c.state('session-scores'));
+    await flush();
+    await flush();
+    assert.match(m3c.root.textContent, /m3c\.session/, 'M3 空目录不影响会话评分渲染');
+    const m3cSel = m3c.sessionSelect();
+    assert.deepEqual(m3cSel.children.map(node => node.value), [''],
+      'M3 空目录仅空值选项');
+    m3cSel.value = 'sess-any';
+    await m3cSel.handlers.change();
+    await flush();
+    const m3cSel2 = m3c.sessionSelect();
+    assert.equal(m3cSel2.value, 'sess-any', 'M3 空目录仍可选中（兜底选项）');
+    m3cSel2.value = '';
+    await m3cSel2.handlers.change();
+    await flush();
+    assert.ok(!('session_id' in m3c.calls.listSessionScores.at(-1)),
+      'M3 空目录清除入口可用');
+  }
+  {
+    // M3d 目录缺项：预填会话不在目录时兜底原 ID 选项，值不丢失
+    const m3d = makeFilterVm({
+      search: '?session_id=sess-zzz',
+      listSessions: async () => [{ id: 'sess-1', title: '会话一', source: 'dashboard' }],
+      listResults: () => ({ items: [], next_cursor: null }),
+    });
+    await m3d.api.init(m3d.state('results'));
+    await flush();
+    await flush();
+    assert.equal(m3d.calls.listResults[0].session_id, 'sess-zzz',
+      'M3 前置：URL 预填缺项会话');
+    const m3dSel = m3d.sessionSelect();
+    assert.equal(m3dSel.value, 'sess-zzz', 'M3 缺项时保留当前值');
+    assert.ok(m3dSel.children.some(node => node.value === 'sess-1'
+      && node.textContent === '会话一'), 'M3 目录正常项仍在');
+    assert.ok(m3dSel.children.some(node => node.value === 'sess-zzz'
+      && node.textContent === 'sess-zzz'), 'M3 缺项兜底原 ID 选项');
+  }
+
+  // M4) 挂起与重入：挂起 A 同 URL 重入只请求一次；变 B 立即发新请求，
+  // B 先完成后 A 成功/失败均不覆盖；手选 Y 同 URL refresh 保留；deactivate
+  // 后同视图重入恢复 URL
+  {
+    const m4Resolvers = [];
+    const m4 = makeFilterVm({
+      search: '?session_id=sess-A',
+      listResults: () => new Promise((resolve, reject) => m4Resolvers.push({ resolve, reject })),
+    });
+    const m4First = m4.api.init(m4.state('results'));
+    await flush();
+    assert.equal(m4Resolvers.length, 1, 'M4 首请求 A 已挂起');
+    const m4Reentry = m4.api.init(m4.state('results'));
+    await flush();
+    assert.equal(m4Resolvers.length, 1, 'M4 同 URL 重入只请求一次');
+    m4.location.search = '?session_id=sess-B';
+    const m4Second = m4.api.init(m4.state('results'));
+    await flush();
+    assert.equal(m4Resolvers.length, 2, 'M4 变 B 立即发新请求');
+    assert.equal(m4.calls.listResults[1].session_id, 'sess-B', 'M4 B 请求携带新会话');
+    assert.ok(!('cursor' in m4.calls.listResults[1]), 'M4 变 B 分页复位');
+    // B 先完成并渲染（列表不展示 result_id，用指标名区分来源请求）
+    m4Resolvers[1].resolve({ items: [Object.assign({}, resultRow,
+      { metric_name: 'm4.b.metric', session_id: 'sess-B' })], next_cursor: null });
+    await flush();
+    assert.match(m4.root.textContent, /m4\.b\.metric/, 'M4 B 先完成先渲染');
+    // A 迟到成功：不得覆盖
+    m4Resolvers[0].resolve({ items: [Object.assign({}, resultRow,
+      { metric_name: 'm4.a.metric' })], next_cursor: null });
+    await flush();
+    await m4First;
+    await m4Second;
+    await m4Reentry;
+    assert.match(m4.root.textContent, /m4\.b\.metric/, 'M4 A 迟到成功不覆盖 B');
+    assert.doesNotMatch(m4.root.textContent, /m4\.a\.metric/, 'M4 A 迟到成功不落 DOM');
+    // A 迟到失败：不产生错误态
+    m4.location.search = '?session_id=sess-A2';
+    const m4Third = m4.api.init(m4.state('results'));
+    await flush();
+    assert.equal(m4Resolvers.length, 3, 'M4 A2 请求已挂起');
+    m4.location.search = '?session_id=sess-C';
+    const m4Fourth = m4.api.init(m4.state('results'));
+    await flush();
+    assert.equal(m4Resolvers.length, 4, 'M4 C 请求已挂起');
+    m4Resolvers[3].resolve({ items: [Object.assign({}, resultRow,
+      { metric_name: 'm4.c.metric' })], next_cursor: null });
+    await flush();
+    assert.match(m4.root.textContent, /m4\.c\.metric/, 'M4 C 渲染');
+    m4Resolvers[2].reject(new Error('late-m4-boom'));
+    await flush();
+    await m4Third;
+    await m4Fourth;
+    assert.doesNotMatch(m4.root.textContent, /结果加载失败：late-m4-boom/,
+      'M4 A 迟到失败不产生错误态');
+    assert.match(m4.root.textContent, /m4\.c\.metric/, 'M4 迟到失败不覆盖 C 渲染');
+  }
+  {
+    // M4b 手选与重入：同 URL refresh 保留手选；deactivate 后同视图重入
+    // 恢复 URL 预填
+    const m4b = makeFilterVm({
+      search: '?session_id=sess-URL',
+      listSessions: async () => [{ id: 'sess-Y', title: '手选会话', source: 'dashboard' }],
+      listResults: () => ({ items: [resultRow], next_cursor: null }),
+    });
+    await m4b.api.init(m4b.state('results'));
+    await flush();
+    await flush();
+    assert.equal(m4b.calls.listResults[0].session_id, 'sess-URL', 'M4b URL 预填生效');
+    const m4bSession = () => find(m4b.root,
+      node => node.name === 'results_session_id' && node.handlers.change);
+    m4bSession().value = 'sess-Y';
+    await m4bSession().handlers.change();
+    await flush();
+    assert.equal(m4b.calls.listResults.at(-1).session_id, 'sess-Y', 'M4b 手选进入查询');
+    await m4b.api.refresh(m4b.state('results'));
+    await flush();
+    assert.equal(m4b.calls.listResults.at(-1).session_id, 'sess-Y',
+      'M4b 同 URL 刷新保留手选');
+    assert.equal(m4b.calls.listResults.length, 3, 'M4b 刷新恰好一次新查询');
+    m4b.api.deactivate();
+    await m4b.api.init(m4b.state('results'));
+    await flush();
+    assert.equal(m4b.calls.listResults.at(-1).session_id, 'sess-URL',
+      'M4b deactivate 后同视图重入恢复 URL');
+  }
+
+  // -------------------------------------------------------------------------
+  // M5（会话类型准入）：下拉目录仅收录 evaluation_session_source_allowlist
+  // 内来源的会话（线上评估准入同源配置），避免列出无法产生线上评估数据的
+  // 会话类型。白名单读取走 getConfig（C 类配置），缺字段/形状非法/请求失败
+  // 回落领域默认 dashboard；[]（关闭会话评估）合法，目录仅剩空值项；当前
+  // 手选值不在目录时仍兜底保留。标题展示映射保持全量不受影响。
+  // -------------------------------------------------------------------------
+  const m5Sessions = [
+    { id: 's-dash', title: 'D 会话', source: 'dashboard' },
+    { id: 's-api', title: 'A 会话', source: 'api' },
+  ];
+  {
+    // M5a 窄白名单：仅 dashboard 来源进入目录
+    const m5a = makeFilterVm({
+      listSessions: async () => m5Sessions,
+      getConfig: async () => ({ config: { evaluation_session_source_allowlist: ['dashboard'] },
+        version: 2, updated_at: '', updated_by: '' }),
+      listResults: () => ({ items: [], next_cursor: null }),
+    });
+    await m5a.api.init(m5a.state('results'));
+    await flush();
+    await flush();
+    assert.deepEqual(m5a.sessionSelect().children.map(node => node.value), ['', 's-dash'],
+      'M5a 窄白名单下目录仅 dashboard 来源');
+    assert.ok(m5a.calls.getConfig.length === 1, 'M5a 白名单读取一次并缓存');
+    await m5a.api.refresh(m5a.state('results'));
+    await flush();
+    assert.equal(m5a.calls.getConfig.length, 1, 'M5a 缓存生效：重绘不重复读取白名单');
+  }
+  {
+    // M5b 宽白名单：dashboard 与 api 均进入目录
+    const m5b = makeFilterVm({
+      listSessions: async () => m5Sessions,
+      getConfig: async () => ({ config: { evaluation_session_source_allowlist: ['dashboard', 'api'] },
+        version: 2, updated_at: '', updated_by: '' }),
+      listResults: () => ({ items: [], next_cursor: null }),
+    });
+    await m5b.api.init(m5b.state('results'));
+    await flush();
+    await flush();
+    assert.deepEqual(m5b.sessionSelect().children.map(node => node.value),
+      ['', 's-dash', 's-api'], 'M5b 宽白名单下目录含全部准入来源');
+  }
+  {
+    // M5c 空白名单（关闭会话评估）：目录仅空值项，当前手选值仍兜底保留
+    const m5c = makeFilterVm({
+      search: '?session_id=s-dash',
+      listSessions: async () => m5Sessions,
+      getConfig: async () => ({ config: { evaluation_session_source_allowlist: [] },
+        version: 2, updated_at: '', updated_by: '' }),
+      listResults: () => ({ items: [], next_cursor: null }),
+    });
+    await m5c.api.init(m5c.state('results'));
+    await flush();
+    await flush();
+    assert.deepEqual(m5c.sessionSelect().children.map(node => node.value), ['', 's-dash'],
+      'M5c 空白名单目录仅空值项 + 当前值兜底');
+    assert.equal(m5c.sessionSelect().value, 's-dash', 'M5c 预填值不被空白名单丢弃');
+  }
+  {
+    // M5d 配置读取失败/无 getConfig/字段缺失：均回落领域默认 dashboard
+    const m5dFail = makeFilterVm({
+      listSessions: async () => m5Sessions,
+      getConfig: async () => { throw new Error('config-boom'); },
+      listResults: () => ({ items: [], next_cursor: null }),
+    });
+    await m5dFail.api.init(m5dFail.state('results'));
+    await flush();
+    await flush();
+    assert.deepEqual(m5dFail.sessionSelect().children.map(node => node.value), ['', 's-dash'],
+      'M5d 配置请求失败回落 dashboard 默认');
+    const m5dNoApi = makeFilterVm({
+      listSessions: async () => m5Sessions,
+      listResults: () => ({ items: [], next_cursor: null }),
+    });
+    delete m5dNoApi.api.getConfig;
+    await m5dNoApi.api.init(m5dNoApi.state('results'));
+    await flush();
+    await flush();
+    assert.deepEqual(m5dNoApi.sessionSelect().children.map(node => node.value), ['', 's-dash'],
+      'M5d 无 getConfig 最小 api 面回落 dashboard 默认');
+  }
+
+  // -------------------------------------------------------------------------
   // Part K（plan-261124 T4）：会话评分视图「评估配置」弹窗 + 概览页
   // 会话类型白名单复选框。两入口共用 SESSION_EVAL_SOURCE_OPTIONS；
   // K1 按钮视图门控；K2 弹窗渲染（12 复选框/resolved 默认/两列/共享
@@ -5712,8 +6271,10 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     'checkbox 必须固定不伸缩且 width:auto 覆盖全局 input width:100%');
 
   // K3) 保存：发出 patchConfig({patch:{...allowlist}, expected_version})，
-  // 成功后关弹窗 + alertMessage + onSaved 重绘当前视图
+  // 成功后关弹窗 + alertMessage + onSaved 重绘当前视图；白名单缓存随保存
+  // 失效，重绘回填重新 GET 配置
   kCheck(kForm, 'cli', true);
+  const kGetConfigBeforeSave = calls.filter(c => c[0] === 'getConfig').length;
   await kSubmit(kForm);
   assert.deepEqual(JSON.parse(JSON.stringify(configSaveCalls.at(-1))),
     { patch: { evaluation_session_source_allowlist: ['dashboard', 'cli'] }, expected_version: 3 },
@@ -5723,6 +6284,8 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   await flush();
   assert.match(root.textContent, /k1\.session\.metric/, 'onSaved 重绘会话评分视图');
   assert.ok(findButton('评估配置'), '重绘后入口按钮仍在');
+  assert.ok(calls.filter(c => c[0] === 'getConfig').length > kGetConfigBeforeSave,
+    'K3 保存成功后白名单缓存失效：重绘回填重新 GET 配置');
 
   // K4) 取消与 ESC（全局 ESC 走 .modal-close 同一关闭路径）不发 PATCH
   configSaveCalls.length = 0;
@@ -5898,11 +6461,14 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   sessionScoresPage = { items: [sessionRow('k12.session.metric')], next_cursor: null };
   await moduleApi.refresh(state('session-scores'));
   await flush();
+  // 目录回填可能因前序保存失效缓存而挂起一次 GET；记录基线后仅断言
+  // 弹窗打开新增一次挂起
+  const kPendingAfterFill = kStaleGetResolvers.length;
   // click() 返回弹窗打开 Promise（内部 await GET）：GET 桩挂起时不得
   // await（等待会挂起整个 harness），打开流程由后续 flush 推进
   findButton('评估配置').handlers.click();
   await flush();
-  assert.equal(kStaleGetResolvers.length, 1, 'GET 已挂起');
+  assert.equal(kStaleGetResolvers.length, kPendingAfterFill + 1, 'GET 已挂起');
   await moduleApi.refresh(state('datasets'));
   await flush();
   kStaleGetResolvers[0]({
