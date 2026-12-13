@@ -627,3 +627,75 @@ async def test_chat_name_cache_expires_with_shorter_failure_ttl(monkeypatch):
         now[0] += 2
         assert await subject.get_chat_name('oc_chat') == '群名'
         assert len(calls) == 3
+
+
+@pytest.mark.parametrize("content", [
+    "## 结果\n\n**成功**\n- 第一项\n- 第二项",
+    "```python\nprint(1)\n```",
+    "| A | B |\n| --- | --- |\n| a | b |",
+    "**参考** [文档](https://example.com/doc)",
+])
+def test_markdown_reply_preserves_formatting_in_card(content):
+    requests = []
+
+    def extra(request):
+        requests.append(request)
+        return httpx.Response(200, json={"code": 0, "data": {"message_id": "om_1"}})
+
+    feishu = _mock_client(_token_handler(extra))
+    asyncio.run(feishu.send_markdown_reply("ou_1", content, "open_id"))
+    request, = requests
+    assert request.url.params["receive_id_type"] == "open_id"
+    body = json.loads(request.content)
+    assert body["msg_type"] == "interactive"
+    card = json.loads(body["content"])
+    assert card["schema"] == "2.0"
+    assert card["body"]["elements"] == [{"tag": "markdown", "content": content}]
+
+
+@pytest.mark.parametrize("status", [200, 400, 413])
+def test_markdown_card_rejection_falls_back_to_original_text(status):
+    messages = []
+
+    def extra(request):
+        messages.append(json.loads(request.content))
+        if messages[-1]["msg_type"] == "interactive":
+            return httpx.Response(status, json={"code": 230099})
+        return httpx.Response(200, json={"code": 0})
+
+    feishu = _mock_client(_token_handler(extra))
+    asyncio.run(feishu.send_markdown_reply("oc_1", "**结果**"))
+    assert [msg["msg_type"] for msg in messages] == ["interactive", "text"]
+    assert json.loads(messages[-1]["content"]) == {"text": "**结果**"}
+
+
+@pytest.mark.asyncio
+async def test_markdown_card_reuses_uploaded_image_and_keeps_link(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    feishu = _mock_client(_token_handler(lambda request: None))
+    fetch = AsyncMock(return_value="img_v3_photo")
+    send = AsyncMock(return_value="om_1")
+    monkeypatch.setattr(feishu, "_fetch_image_key", fetch)
+    monkeypatch.setattr(feishu, "send_interactive_card", send)
+    url = "https://example.com/photo"
+    content = f"**结果**\n![图]({url}) ![图]({url}) [原图]({url})"
+    await feishu.send_markdown_reply("oc_1", content)
+    fetch.assert_awaited_once_with(url)
+    card = send.await_args.args[1]
+    assert card["body"]["elements"][0]["content"] == (
+        f"**结果**\n![图](img_v3_photo) ![图](img_v3_photo) [原图]({url})"
+    )
+
+
+def test_markdown_card_server_error_does_not_duplicate_delivery():
+    requests = []
+
+    def extra(request):
+        requests.append(request)
+        return httpx.Response(500)
+
+    feishu = _mock_client(_token_handler(extra))
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(feishu.send_markdown_reply("oc_1", "**结果**"))
+    assert len(requests) == 1

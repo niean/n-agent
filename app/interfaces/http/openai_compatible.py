@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 from uuid import uuid4
 
@@ -54,12 +54,20 @@ def create_openai_compatible_router(
     chat_service: ChatCompletionService,
     model_service: ModelService,
     memory_store: MemoryStore | None = None,
+    *,
+    scheduler_status: Callable[[], str] | None = None,
 ) -> APIRouter:
     router = APIRouter()
     bootstrap_reader = SessionBootstrapReader(memory_store) if memory_store is not None else None
 
     @router.get("/health")
     async def health():
+        if scheduler_status is not None:
+            status = scheduler_status()
+            if status not in ("ok", "disabled"):
+                return JSONResponse(
+                    {"status": "degraded", "scheduler": status}, status_code=503
+                )
         return {"status": "ok"}
 
     @router.get("/v1/models")

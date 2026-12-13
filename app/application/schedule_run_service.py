@@ -117,7 +117,16 @@ class ScheduleRunService:
                 if callable(linked_executor) else self.executor.run(task)
             )
             return await asyncio.wait_for(
-                invocation, timeout=self.execution_timeout_seconds
+                asyncio.ensure_future(invocation), timeout=self.execution_timeout_seconds
+            )
+        except asyncio.CancelledError:
+            # A fenced agent cancels its executor task. Shutdown cancels the
+            # caller and leaves the claim for lease recovery.
+            if asyncio.current_task().cancelling():
+                raise
+            return ScheduledAgentResult(
+                ScheduledTaskExecutionStatus.CANCELLED,
+                error="scheduled agent execution interrupted",
             )
         except asyncio.TimeoutError:
             logger.warning(

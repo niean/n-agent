@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -135,15 +136,52 @@ async def test_explicit_agent_cancel_completes_schedule_without_delivery():
 
 @pytest.mark.asyncio
 async def test_shutdown_cancellation_keeps_schedule_result_unknown():
+    started = asyncio.Event()
+
     class ShutdownExecutor:
         async def run(self, task):
-            raise asyncio.CancelledError()
+            started.set()
+            await asyncio.Future()
 
     registry = FakeRegistry(_claim())
     service = ScheduleRunService(registry, ShutdownExecutor(), FakeDelivery())
+    running = asyncio.create_task(service.run_claim(_claim(), now=NOW))
+    await started.wait()
+    running.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await service.run_claim(_claim(), now=NOW)
+        await running
     assert registry.completed == []
+
+
+@pytest.mark.asyncio
+async def test_executor_cancellation_completes_claim_and_runs_next_claim():
+    class BatchRegistry(FakeRegistry):
+        async def claim_due_tasks(self, now, limit, lease_seconds):
+            next_task = replace(_task(), id="task-2")
+            return [_claim(), replace(_claim(task=next_task), claim_id="claim-2")]
+
+    class FencedExecutor(FakeExecutor):
+        async def run(self, task):
+            if not self.calls:
+                self.calls.append(task)
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+            return await super().run(task)
+
+    registry = BatchRegistry()
+    delivery = FakeDelivery()
+    service = ScheduleRunService(
+        registry,
+        FencedExecutor(ScheduledAgentResult(ScheduledTaskExecutionStatus.SUCCEEDED, output="done")),
+        delivery,
+    )
+
+    assert [result["status"] for result in await service.run_due_claims(NOW)] == [
+        "cancelled", "succeeded",
+    ]
+    assert [execution.status.value for execution in registry.completed] == ["cancelled", "succeeded"]
+    assert [execution.task_id for execution in registry.completed] == ["task-1", "task-2"]
+    assert delivery.contents == ["done"]
 
 
 @pytest.mark.asyncio

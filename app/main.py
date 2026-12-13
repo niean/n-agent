@@ -3351,7 +3351,9 @@ def build_application_services(
             "mcp": {"status": mcp_status, "error": mcp_error},
             "gateway": {"status": "ok" if settings.gateway_enabled else "disabled"},
             "scheduler": {
-                "status": "ok" if settings.scheduler_enabled else "disabled",
+                "status": scheduler_runner.status
+                if settings.scheduler_enabled and not settings.migration_maintenance else "disabled",
+                "last_successful_tick_at": scheduler_runner.last_successful_tick_at,
                 "tick_seconds": settings.scheduler_tick_seconds,
                 "timezone": settings.scheduler_timezone,
             },
@@ -4726,11 +4728,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await skill_refresh_task
                 except asyncio.CancelledError:
                     pass
-            if services.agent_run_service is not None:
-                try:
-                    await services.agent_run_service.close()
-                except Exception:
-                    logger.exception("AgentRun service shutdown failed")
             if scheduler_task is not None:
                 services.scheduler_runner.stop()
                 scheduler_task.cancel()
@@ -4738,6 +4735,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await scheduler_task
                 except asyncio.CancelledError:
                     pass
+            if services.agent_run_service is not None:
+                try:
+                    await services.agent_run_service.close()
+                except Exception:
+                    logger.exception("AgentRun service shutdown failed")
             if (
                 services.task_runner is not None
                 and services.task_runner._started
@@ -4999,7 +5001,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
         )
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-    app.include_router(create_openai_compatible_router(services.chat_service, services.model_service, services.memory_store))
+    app.include_router(create_openai_compatible_router(
+        services.chat_service,
+        services.model_service,
+        services.memory_store,
+        scheduler_status=lambda: services.scheduler_runner.status
+        if services.settings.scheduler_enabled and not services.settings.migration_maintenance else "disabled",
+    ))
     app.include_router(create_platforms_router(services.platform_service))
     # T3: One DashboardToolApprovalBridge shared with the same
     # GatewayToolApprovalService instance that GatewayService holds.

@@ -124,6 +124,19 @@ def test_health_and_models(tmp_path):
     assert models["data"][0]["owned_by"] == "n-agent"
 
 
+def test_health_reports_scheduler_recovery():
+    status = "recovering"
+    app = FastAPI()
+    app.include_router(create_openai_compatible_router(None, None, scheduler_status=lambda: status))
+
+    with TestClient(app) as client:
+        response = client.get("/health")
+        assert response.status_code == 503
+        assert response.json() == {"status": "degraded", "scheduler": "recovering"}
+        status = "ok"
+        assert client.get("/health").status_code == 200
+
+
 def test_non_streaming_chat_completion_and_session_header(tmp_path):
     client, store = build_client(tmp_path)
 

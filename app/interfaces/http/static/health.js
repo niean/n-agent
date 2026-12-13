@@ -154,6 +154,7 @@
       total_count: '总数',
       error: '错误',
       tick_seconds: '轮询(秒)',
+      last_successful_tick_at: '最近成功轮询',
       timezone: '时区',
       type: '类型',
       docker_available: 'Docker 可用',
@@ -195,7 +196,10 @@
     renderLoading(root);
     try {
       const [service, dependencies] = await Promise.all([
-        api.getHealth(),
+        api.getHealth().catch((error) => {
+          if (error.data && error.data.status === 'degraded') return error.data;
+          throw error;
+        }),
         api.getDependencyHealth(),
       ]);
       if (myToken !== state.token) return;

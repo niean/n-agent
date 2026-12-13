@@ -243,20 +243,9 @@ class FeishuClient:
         response.raise_for_status()
 
     async def send_markdown_reply(self, receive_id: str, content: str, receive_id_type: str = "chat_id") -> None:
-        """Render markdown content as a Feishu message.
-
-        Plain text (no markdown image/link) is sent as a text message, matching
-        prior behavior. Content carrying ``![alt](url)`` or ``[label](url)`` is
-        rendered as a post rich-text message: images are downloaded from their
-        url, uploaded to Feishu for an image_key, then embedded; links become
-        friendly ``a`` elements so the raw url is not shown. Any failure during
-        image fetch/upload degrades that image to a placeholder row; if post
-        delivery itself fails, the whole content falls back to a text message.
-        """
+        """Use Card 2.0 for formatted replies, retaining post/text as fallbacks."""
         segments = _parse_markdown_segments(content)
-        if not any(segment[0] in ("image", "link") for segment in segments):
-            await self.send_text(receive_id, content, receive_id_type)
-            return
+        has_media = any(segment[0] in ("image", "link") for segment in segments)
         image_keys: dict[str, str | None] = {}
         for segment in segments:
             if segment[0] != "image":
@@ -264,6 +253,27 @@ class FeishuClient:
             url = segment[2]
             if url not in image_keys:
                 image_keys[url] = await self._fetch_image_key(url)
+        if any(part[0] == "text" and _MARKDOWN_FORMAT_RE.search(part[1]) for part in segments):
+            def replace_image(match: re.Match[str]) -> str:
+                key = image_keys.get(match[2])
+                return f"![{match[1]}]({key})" if key else "[图片加载失败]"
+
+            markdown = _MARKDOWN_IMAGE_RE.sub(replace_image, content)
+            card = {
+                "schema": "2.0",
+                "body": {"elements": [{"tag": "markdown", "content": markdown}]},
+            }
+            try:
+                # A rejected card may return HTTP 200 without a message ID.
+                if await self.send_interactive_card(receive_id, card, receive_id_type):
+                    return
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (400, 413):
+                    raise
+
+        if not has_media:
+            await self.send_text(receive_id, content, receive_id_type)
+            return
         try:
             post_content = _build_post_content(segments, image_keys)
             await self.send_post(receive_id, post_content, receive_id_type)
@@ -353,6 +363,11 @@ def _to_plain(value: Any) -> Any:
 
 
 _HTTP_URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+_MARKDOWN_FORMAT_RE = re.compile(
+    r"^[ \t]*(?:#{1,6}\s|>|[-+*]\s|\d+[.)]\s|---+\s*$|~~~|\|?[ \t]*:?-+:?[ \t]*\|)"
+    r"|`|__|\*\*|~~|(?<!\w)_[^_\n]+_|\*[^*\n]+\*",
+    re.MULTILINE,
+)
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 
