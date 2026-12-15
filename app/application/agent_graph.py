@@ -6,8 +6,9 @@ from datetime import datetime, timezone
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import suppress
+from dataclasses import dataclass, field, replace
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
 
@@ -33,6 +34,15 @@ from app.application.policy_snapshot import (
     RunPolicySnapshot,
 )
 from app.application.runtime_memory_service import RuntimeMemoryService
+from app.application.run_context_projection import (
+    ProjectedToolField,
+    RunContextCandidate,
+    RunContextCandidateCollector,
+    RunContextCandidateSnapshot,
+    _provider_candidate_text,
+    project_tool_result,
+    redact_candidate_text,
+)
 from app.application.telemetry_semantics import NoopTelemetry, capture_trace_context, clear_run_context
 from app.domain.agent_run import RunBinding, RunCancelledError, bind_run, check_current_run, current_run
 from app.application.tool_service import (
@@ -119,6 +129,128 @@ _ARTIFACT_WRITE_TOOLS = frozenset({
 })
 
 
+# ---------------------------------------------------------------------------
+# run_context 采集（T5，spec-261214）
+# ---------------------------------------------------------------------------
+
+# 位置编码步长（镜像 run_context_projection 的记忆注入编码：
+# position = (消息下标 + 1) * 步长 + 消息内容内偏移）
+_RUN_CONTEXT_POSITION_STRIDE = 1_000_000
+# 采集窗口（spec：前 8 记忆、最近 4 历史、最近 4 工具字段）
+_RUN_CONTEXT_MEMORY_WINDOW = 8
+_RUN_CONTEXT_HISTORY_WINDOW = 4
+_RUN_CONTEXT_TOOL_WINDOW = 4
+# 核验失败标记候选的占位正文（T2 unverified 口径，不猜测标题）
+_RUN_CONTEXT_UNVERIFIED_TEXT = "[unverified]"
+
+
+def _hook_prefix_shift(old_content: str, new_content: str) -> int | None:
+    """计算 hook 注入后消息内容的前缀平移（码点）。
+
+    纯追加（当前 pre_llm_call 注入形态）平移为 0；前缀注入按实际注入
+    长度平移；无法追踪的变换返回 None（调用方拒收该消息内的记忆候选）。
+    """
+    if new_content.startswith(old_content):
+        return 0
+    if new_content.endswith(old_content):
+        return len(new_content) - len(old_content)
+    return None
+
+
+def _message_json_spans(payload: Any) -> dict[tuple[str, ...], tuple[int, str, Any]]:
+    """按 json.dumps(payload, ensure_ascii=False, default=str) 的实际布局
+    遍历叶子，返回 {点路径元组: (起始码点偏移, 转义 token, 原值)}。
+
+    与工具消息 content 的实际编码（默认分隔符、插入序键、default=str）
+    逐字节对齐，供工具候选按实际编码定位；非字符串键等无法对齐的载荷
+    抛 ValueError 由调用方整体拒收。
+    """
+
+    def _token_len(value: Any) -> int:
+        return len(json.dumps(value, ensure_ascii=False, default=str))
+
+    spans: dict[tuple[str, ...], tuple[int, str, Any]] = {}
+
+    def _walk(node: Any, prefix: tuple[str, ...], offset: int) -> None:
+        if isinstance(node, Mapping):
+            keys = list(node.keys())
+            if any(not isinstance(key, str) for key in keys):
+                raise ValueError(f"载荷含非字符串键: {keys!r}")
+            pos = offset + 1  # '{'
+            for index, key in enumerate(keys):
+                child = node[key]
+                # 键 token 后跟 ': '（json.dumps 默认分隔符）
+                start = (
+                    pos
+                    + len(json.dumps(key, ensure_ascii=False))
+                    + 2
+                )
+                _walk(child, prefix + (key,), start)
+                pos = start + _token_len(child)
+                if index < len(keys) - 1:
+                    pos += 2  # ', '
+        elif isinstance(node, (list, tuple)):
+            pos = offset + 1  # '['
+            for index, item in enumerate(node):
+                start = pos
+                _walk(item, prefix + (str(index),), start)
+                pos = start + _token_len(item)
+                if index < len(node) - 1:
+                    pos += 2  # ', '
+        else:
+            spans[prefix] = (
+                offset,
+                json.dumps(node, ensure_ascii=False, default=str),
+                node,
+            )
+
+    _walk(payload, (), 0)
+    return spans
+
+
+@dataclass
+class _RunContextToolRecord:
+    """工具字段的待核验登记（post_tool_call 前登记，调用边界核对）。"""
+
+    tool_call_id: str
+    tool_name: str
+    field_path: str
+    text: str  # 批准字段原文（登记时与结果载荷逐字比对）
+    token: str  # JSON 转义形态（工具消息 content 中的定位窗口）
+    offset: int  # token 起始码点偏移（工具消息 content 内）
+    message_index: int  # 工具消息在 working_messages 中的下标
+    # 登记后在 transform_tool_result/编码定位环节已确认漂移（被替换、
+    # 无法按实际编码定位）：核验时无条件拒收（unverified）
+    rejected: bool = False
+
+
+@dataclass
+class _RunContextCallRecord:
+    """单次 provider 调用的已核验候选投影（窗口内、已脱敏）。"""
+
+    call_index: int
+    memory: list[RunContextCandidate] = field(default_factory=list)
+    memory_total: int | None = None
+    history: list[RunContextCandidate] = field(default_factory=list)
+    history_total: int = 0
+    tool: list[RunContextCandidate] = field(default_factory=list)
+    tool_total: int = 0
+    degraded: bool = False  # 核验环节故障降级（按取证失败处理）
+
+
+@dataclass
+class _RunContextScope:
+    """单 run 的调用计数与绑定状态（per-run dict，并发/重试/换模型隔离）。"""
+
+    call_counter: int = 0
+    pending_shifts: dict[int, int | None] = field(default_factory=dict)
+    pending: _RunContextCallRecord | None = None
+    bound: _RunContextCallRecord | None = None
+    # 绑定：成功最终调用返回的 message 对象（按对象身份核对，非文本相等）
+    binding: tuple[Any, int] | None = None
+    tool_records: list[_RunContextToolRecord] = field(default_factory=list)
+
+
 # Mapping from Domain EndReason to OpenAI-compatible finish_reason strings.
 # Used by finalize to set state.finish_reason from TurnPolicy's end_reason.
 _END_REASON_TO_FINISH_REASON: dict[EndReason, str] = {
@@ -191,6 +323,9 @@ class AgentGraphRunner:
         telemetry: "SemanticsTelemetry | None" = None,
         agent_run_service: AgentRunService | None = None,
         evaluation_capture: Any = None,
+        run_context_enabled: bool = False,
+        run_context_collector: "RunContextCandidateCollector | None" = None,
+        run_context_redactor: Callable[[str], str] | None = None,
     ):
         self.llm_provider = llm_provider
         self.tool_service = tool_service
@@ -219,6 +354,12 @@ class AgentGraphRunner:
         self._budget_service = budget_service or BudgetService(BudgetPolicyConfig())
         self._llm_policy = llm_policy or LLMPolicy()
         self._llm_config = llm_config or LLMConfig()
+        # T5（spec-261214）：run_context 采集开关（B 类语义，T9 组合根接线
+        # 真实 evaluation_run_context_enabled；默认 False 零开销）。开关关闭
+        # 时不建 per-run 作用域、不计数、不核验，provider 消息与主分支一致。
+        self._run_context_enabled = run_context_enabled
+        self._run_context_scopes: dict[str, _RunContextScope] = {}
+        self._run_context_redactor = run_context_redactor or redact_candidate_text
         self.context_service = context_service or ContextService(
             memory_store,
             tool_service=tool_service,
@@ -231,7 +372,16 @@ class AgentGraphRunner:
             browser_guidance=browser_guidance,
             artifact_guidance=artifact_guidance,
             telemetry=telemetry,
+            run_context_collector=run_context_collector,
         )
+        # 与 ContextService 共享 T4 收集器：显式参数优先，否则复用注入
+        # ContextService 上的同一实例（保证登记与核验读写同一来源）
+        if run_context_collector is not None:
+            self._run_context_collector = run_context_collector
+        else:
+            self._run_context_collector = getattr(
+                self.context_service, "run_context_collector", None,
+            )
         self._telemetry = telemetry if telemetry is not None else NoopTelemetry()
         self.agent_run_service = agent_run_service
         # Telemetry end reason per run_id, set by finalize from the Domain
@@ -477,6 +627,9 @@ class AgentGraphRunner:
                     run_handle.details.update(project_details(user_message=last_user))
             except Exception:
                 pass
+            # T5: run 入口建立独立作用域（子任务/委派不继承父绑定）；
+            # 最外层 finally（本 try 的 finally）清理。
+            self._run_context_begin_scope(state)
             try:
                 cfg: dict[str, Any] = {
                     "configurable": {
@@ -529,6 +682,8 @@ class AgentGraphRunner:
                 # distinguishes LENGTH/DEADLINE/BUDGET_EXHAUSTED/TOOL_CALLS)
                 # > budget_exhausted flag > cancel flag > error > completed.
                 self._pending_tool_iterations.pop(state.run_id, None)
+                # T5: 最外层 finally 清理 run 局部候选（取消/异常/finalize 均覆盖）
+                self._run_context_end_scope(state)
                 try:
                     end_reason = self._run_end_reasons.pop(state.run_id, None)
                     if end_reason is None:
@@ -926,6 +1081,17 @@ class AgentGraphRunner:
         return ""
 
     @staticmethod
+    def _find_injectable_user_index(messages: list[dict[str, Any]]) -> int | None:
+        """Find the last user message with string or list content (injection target)."""
+        for i in range(len(messages) - 1, -1, -1):
+            msg = messages[i]
+            if msg.get("role") == "user":
+                content = msg.get("content")
+                if isinstance(content, (str, list)):
+                    return i
+        return None
+
+    @staticmethod
     def _inject_context_into_last_user_message(
         messages: list[dict[str, Any]], context: str,
     ) -> bool:
@@ -935,18 +1101,17 @@ class AgentGraphRunner:
         Multimodal list content -> append a text part.
         Returns True if injected, False if no user message found.
         """
-        for i in range(len(messages) - 1, -1, -1):
-            msg = messages[i]
-            if msg.get("role") == "user":
-                content = msg.get("content")
-                if isinstance(content, str):
-                    msg["content"] = content + "\n\n" + context
-                    return True
-                if isinstance(content, list):
-                    msg["content"] = content + [{"type": "text", "text": context}]
-                    return True
-                # Unknown content type; keep searching for a user message
-                # with string or list content.
+        index = AgentGraphRunner._find_injectable_user_index(messages)
+        if index is None:
+            return False
+        msg = messages[index]
+        content = msg.get("content")
+        if isinstance(content, str):
+            msg["content"] = content + "\n\n" + context
+            return True
+        if isinstance(content, list):
+            msg["content"] = content + [{"type": "text", "text": context}]
+            return True
         return False
 
     async def call_llm(self, state: AgentState, config: Optional[RunnableConfig] = None) -> AgentState:
@@ -959,6 +1124,8 @@ class AgentGraphRunner:
         provider = provider_override if provider_override is not None else self.llm_provider
         options = configurable.get("options") or state.run_options
         call_start = time.monotonic()
+        # T5: 每次模型调用重置 hook 前缀平移记录（仅本调用的 CALL COPY 有效）
+        self._run_context_begin_call(state)
         try:
             # 1. Build provider context (messages + tools)
             provider_context = self.context_service.build_provider_context(state, options)
@@ -1067,10 +1234,20 @@ class AgentGraphRunner:
                 merged_context = pre_llm_results[0]
                 # Shallow-copy so injection does not mutate state.working_messages.
                 working_messages_for_call = [dict(m) for m in working_messages_for_call]
+                inject_index = self._find_injectable_user_index(working_messages_for_call)
+                before_content = (
+                    working_messages_for_call[inject_index].get("content")
+                    if inject_index is not None else None
+                )
                 injected = self._inject_context_into_last_user_message(
                     working_messages_for_call, merged_context,
                 )
-                if not injected:
+                if injected:
+                    # T5: 记录本调用的实际注入平移（记忆候选核验按此对齐）
+                    self._run_context_note_hook_injection(
+                        state, working_messages_for_call, inject_index, before_content,
+                    )
+                else:
                     logger.warning(
                         "pre_llm_call context injection skipped: "
                         "no user message in working_messages for session=%s",
@@ -1081,6 +1258,9 @@ class AgentGraphRunner:
             try:
                 chat_iteration = state.iteration_count
                 with self._telemetry.iteration(chat_iteration, message_count=len(working_messages_for_call)):
+                    # T5: 紧邻 provider.chat，按 release/脱敏/选模/预算/
+                    # pre_llm_call 后的入口实参核验候选并递增序号
+                    self._run_context_enter_chat(state, working_messages_for_call)
                     result = await provider.chat(
                         working_messages_for_call,
                         tools,
@@ -1089,11 +1269,14 @@ class AgentGraphRunner:
                         options,
                     )
             except Exception:
+                # T5: 调用失败也占号（序号不回收），仅释放该次投影候选
+                self._run_context_abort_chat(state)
                 # Release budget reservation on provider failure
                 await self._budget_service.release(state.run_id, reservation)
                 raise
 
             if not isinstance(result, LLMResult):
+                self._run_context_abort_chat(state)
                 await self._budget_service.release(state.run_id, reservation)
                 state.error = "streaming provider result is not supported inside graph"
                 state.finish_reason = "error"
@@ -1126,6 +1309,10 @@ class AgentGraphRunner:
 
             state.finish_reason = result.finish_reason
             state.pending_tool_calls = result.message.get("tool_calls") or []
+            # T5: 成功调用提交投影；含工具调用的中间答案及时释放，不绑定
+            self._run_context_commit_chat(
+                state, result.message, bool(state.pending_tool_calls),
+            )
             if state.pending_tool_calls:
                 state.assistant_tool_messages.append(result.message)
                 # Thread the requesting chat's iteration to execute_tools so
@@ -1392,6 +1579,12 @@ class AgentGraphRunner:
                 "duration_ms": result.duration_ms,
             }
 
+            # T5: post_tool_call 前对成功结果登记批准字段摘要（按白名单
+            # 路径提取，登记原文+摘要；失败/未授权结果不登记）
+            pending_tool_fields = self._run_context_register_tool_fields(
+                state, result, result_payload,
+            )
+
             # T10: post_tool_call -- after final ToolResult (success/denied/error/
             # timeout). Observer hook. result is a JSON-compatible snapshot;
             # args/metadata are shallow-copied by invoke_hook. Does not expose
@@ -1422,6 +1615,13 @@ class AgentGraphRunner:
             )
             if transform_results and transform_results[0] is not None:
                 result_payload["content"] = transform_results[0]
+
+            # T5: transform_tool_result 后按实际 json.dumps(result_payload,
+            # ensure_ascii=False, default=str) 编码定位；被替换、无法定位
+            # 均拒收（不登记待核验记录）
+            self._run_context_locate_tool_fields(
+                state, result_payload, pending_tool_fields,
+            )
 
             state.tool_results.append(result_payload)
             state.working_messages.append(
@@ -1845,6 +2045,391 @@ class AgentGraphRunner:
         """Extract assistant content from final_message."""
         return extract_text(final_message.get("content", ""))
 
+    # ------------------------------------------------------------------
+    # run_context 采集（T5，spec-261214）：调用计数、候选核验、最终调用
+    # 绑定与作用域管理。所有采集点局部隔离故障（只捕 Exception），不吞
+    # 业务异常或取消（CancelledError 为 BaseException 天然穿透）。
+    # ------------------------------------------------------------------
+
+    def _run_context_begin_scope(self, state: AgentState) -> None:
+        """run 入口建立独立作用域；开关关闭或收集器缺失时零开销跳过。"""
+        if not self._run_context_enabled or self._run_context_collector is None:
+            return
+        self._run_context_collector.begin_run(state.run_id)
+        self._run_context_scopes[state.run_id] = _RunContextScope()
+
+    def _run_context_end_scope(self, state: AgentState) -> None:
+        """最外层 finally 清理 run 局部候选（取消/异常/finalize 均覆盖）。"""
+        if not self._run_context_enabled or self._run_context_collector is None:
+            return
+        self._run_context_collector.end_run(state.run_id)
+        self._run_context_scopes.pop(state.run_id, None)
+
+    def _run_context_begin_call(self, state: AgentState) -> None:
+        """每次模型调用开始：重置本调用的 hook 前缀平移记录。
+
+        平移只对本次调用的 CALL COPY 有效（注入是临时副本，不落回
+        working_messages），跨调用残留会错误平移核验窗口。
+        """
+        if not self._run_context_enabled:
+            return
+        scope = self._run_context_scopes.get(state.run_id)
+        if scope is not None:
+            scope.pending_shifts = {}
+
+    def _run_context_note_hook_injection(
+        self,
+        state: AgentState,
+        messages: list[dict[str, Any]],
+        inject_index: int | None,
+        before_content: Any,
+    ) -> None:
+        """记录本调用 pre_llm_call 注入的实际前缀平移（按注入前后内容推导）。
+
+        无法追踪的变换（多模态注入、内容替换）记为 None，核验时拒收该
+        消息内的记忆候选，禁止猜测恢复。
+        """
+        if not self._run_context_enabled or inject_index is None:
+            return
+        scope = self._run_context_scopes.get(state.run_id)
+        if scope is None:
+            return
+        try:
+            after_content = messages[inject_index].get("content")
+            if isinstance(before_content, str) and isinstance(after_content, str):
+                scope.pending_shifts[inject_index] = _hook_prefix_shift(
+                    before_content, after_content,
+                )
+            else:
+                scope.pending_shifts[inject_index] = None
+        except Exception:
+            scope.pending_shifts[inject_index] = None
+
+    def _run_context_enter_chat(
+        self, state: AgentState, messages: list[dict[str, Any]],
+    ) -> _RunContextCallRecord | None:
+        """紧邻 provider.chat：核验候选并递增调用序号（失败也占号）。
+
+        预算拒绝等路径在调用本方法前已返回，不占号。核验按入口实参
+        进行（provider 原地修改入参不影响已核验结果）。
+        """
+        if not self._run_context_enabled:
+            return None
+        scope = self._run_context_scopes.get(state.run_id)
+        if scope is None:
+            return None
+        record = _RunContextCallRecord(call_index=scope.call_counter + 1)
+        scope.call_counter = record.call_index
+        try:
+            self._verify_call_candidates(scope, state, messages, record)
+        except Exception:
+            # 采集点局部隔离：核验故障降级为该次取证失败，不影响业务调用
+            logger.warning(
+                "run_context candidate verification degraded; call=%d",
+                record.call_index,
+                exc_info=True,
+            )
+            record.degraded = True
+            record.memory = []
+            record.memory_total = None
+            record.history = []
+            record.history_total = 0
+            record.tool = []
+            record.tool_total = 0
+        scope.pending = record
+        return record
+
+    def _run_context_abort_chat(self, state: AgentState) -> None:
+        """调用失败：释放该次投影候选，序号不回收（失败也占号）。"""
+        if not self._run_context_enabled:
+            return
+        scope = self._run_context_scopes.get(state.run_id)
+        if scope is None:
+            return
+        scope.pending = None
+
+    def _run_context_commit_chat(
+        self, state: AgentState, message: Any, intermediate: bool,
+    ) -> None:
+        """成功调用提交投影；含工具调用的中间答案及时释放，不绑定。"""
+        if not self._run_context_enabled:
+            return
+        scope = self._run_context_scopes.get(state.run_id)
+        if scope is None:
+            return
+        record = scope.pending
+        scope.pending = None
+        if record is None or intermediate:
+            return
+        scope.bound = record
+        scope.binding = (message, record.call_index)
+
+    def _run_context_capture_kwargs(self, state: AgentState) -> dict[str, Any]:
+        """组装 finalize 捕获的 run_context 绑定参数。
+
+        开关关闭返回空 dict（保持原调用形状）。绑定按 state.final_message
+        与成功调用返回 message 的对象身份核对；finalize 清空、独立替换或
+        合成的对象身份不匹配，撤销绑定，不能仅凭文本相等恢复
+        （call_index=None，T6 侧转 unavailable）。作用域缺失（恢复后丢失
+        映射）按取证失败处理（run_context_evidence_failed=True）。
+        """
+        if not self._run_context_enabled:
+            return {}
+        scope = self._run_context_scopes.get(state.run_id)
+        call_index: int | None = None
+        evidence_failed = False
+        record: _RunContextCallRecord | None = None
+        if scope is None:
+            # 恢复后丢失映射：作用域缺失按取证失败处理
+            evidence_failed = True
+        else:
+            binding = scope.binding
+            if (
+                binding is not None
+                and scope.bound is not None
+                and state.final_message is not None
+                and binding[0] is state.final_message
+            ):
+                record = scope.bound
+                call_index = binding[1]
+        kwargs: dict[str, Any] = {
+            "run_context_call_index": call_index,
+            "run_context_evidence_failed": evidence_failed,
+        }
+        if record is not None:
+            if record.degraded:
+                kwargs["run_context_evidence_failed"] = True
+            else:
+                kwargs["run_context_candidates"] = RunContextCandidateSnapshot(
+                    memory=tuple(record.memory),
+                    memory_total=record.memory_total,
+                    history=tuple(record.history),
+                    history_total=record.history_total,
+                    tool=tuple(record.tool),
+                    tool_total=record.tool_total,
+                )
+        return kwargs
+
+    def _verify_call_candidates(
+        self,
+        scope: _RunContextScope,
+        state: AgentState,
+        messages: list[dict[str, Any]],
+        record: _RunContextCallRecord,
+    ) -> None:
+        """按最终调用副本核验记忆/历史/工具候选（位置锚定，禁止子串恢复）。"""
+        collector = self._run_context_collector
+        snapshot = (
+            collector.snapshot(state.run_id) if collector is not None else None
+        )
+        if snapshot is not None:
+            self._verify_memory_candidates(scope, messages, snapshot, record)
+            self._verify_history_candidates(messages, snapshot, record)
+        self._verify_tool_candidates(scope, messages, record)
+
+    def _finalize_candidate(
+        self, candidate: RunContextCandidate, matches: bool,
+    ) -> RunContextCandidate:
+        """核验通过立即脱敏；失败或脱敏异常退为 unverified 标记（拒收）。"""
+        if not matches:
+            return replace(candidate, text=_RUN_CONTEXT_UNVERIFIED_TEXT, verified=False)
+        try:
+            redacted = self._run_context_redactor(candidate.text)
+        except Exception:
+            # 脱敏失败不得回退原文：整项退为 unverified
+            return replace(candidate, text=_RUN_CONTEXT_UNVERIFIED_TEXT, verified=False)
+        return replace(candidate, text=redacted)
+
+    def _memory_segment_matches(
+        self,
+        scope: _RunContextScope,
+        messages: list[dict[str, Any]],
+        candidate: RunContextCandidate,
+    ) -> bool:
+        """按登记区间（消息下标 + 段偏移）在最终副本核对长度与文本。
+
+        已知 hook 前缀按实际注入长度平移；位置对不上即拒收（伪造同文
+        不得替代原段）。
+        """
+        idx, offset = divmod(candidate.position, _RUN_CONTEXT_POSITION_STRIDE)
+        msg_index = idx - 1
+        if not (0 <= msg_index < len(messages)):
+            return False
+        msg = messages[msg_index]
+        if not isinstance(msg, Mapping) or msg.get("role") != "user":
+            return False
+        content = msg.get("content")
+        if not isinstance(content, str):
+            return False
+        shift = scope.pending_shifts.get(msg_index, 0)
+        if shift is None:
+            return False  # 无法追踪的注入变换：拒收
+        start = offset + shift
+        return content[start : start + len(candidate.text)] == candidate.text
+
+    def _verify_memory_candidates(
+        self,
+        scope: _RunContextScope,
+        messages: list[dict[str, Any]],
+        snapshot: RunContextCandidateSnapshot,
+        record: _RunContextCallRecord,
+    ) -> None:
+        record.memory_total = snapshot.memory_total
+        for candidate in snapshot.memory:
+            if not candidate.verified:
+                # T4 缺映射标记：直接保留（选择器计 unverified，总数未知）
+                record.memory.append(candidate)
+                continue
+            if (record.memory_total is not None
+                    and len(record.memory) >= _RUN_CONTEXT_MEMORY_WINDOW):
+                continue  # 窗口外：计入 total 的遗漏，不采集不核验
+            matches = self._memory_segment_matches(scope, messages, candidate)
+            record.memory.append(self._finalize_candidate(candidate, matches))
+
+    def _verify_history_candidates(
+        self,
+        messages: list[dict[str, Any]],
+        snapshot: RunContextCandidateSnapshot,
+        record: _RunContextCallRecord,
+    ) -> None:
+        """按登记的消息序号在最终副本对应位置核验文本一致。"""
+        record.history_total = snapshot.history_total
+        for candidate in snapshot.history:
+            if candidate.source_rank >= _RUN_CONTEXT_HISTORY_WINDOW:
+                continue  # 窗口外：计入 total 的遗漏，不采集不核验
+            matches = False
+            index = candidate.position
+            if 0 <= index < len(messages):
+                matches = (
+                    _provider_candidate_text(messages[index]) == candidate.text
+                )
+            record.history.append(self._finalize_candidate(candidate, matches))
+
+    def _verify_tool_candidates(
+        self,
+        scope: _RunContextScope,
+        messages: list[dict[str, Any]],
+        record: _RunContextCallRecord,
+    ) -> None:
+        """按 run_id、tool_call_id、工具名和路径核验工具候选。
+
+        在工具消息 content 的登记偏移处核对转义 token；消息缺失（未回
+        送）、身份不符、被替换或压缩移除均拒收（unverified）；登记后已
+        确认漂移的 rejected 记录无条件拒收，禁止凭 token 碰撞恢复。
+        """
+        record.tool_total = len(scope.tool_records)
+        recent = scope.tool_records[-_RUN_CONTEXT_TOOL_WINDOW:]
+        for rank, rec in enumerate(reversed(recent)):
+            matches = False
+            if not rec.rejected:
+                index = rec.message_index
+                if 0 <= index < len(messages):
+                    msg = messages[index]
+                    if isinstance(msg, Mapping):
+                        content = msg.get("content")
+                        matches = (
+                            msg.get("role") == "tool"
+                            and msg.get("tool_call_id") == rec.tool_call_id
+                            and msg.get("name") == rec.tool_name
+                            and isinstance(content, str)
+                            and content[rec.offset : rec.offset + len(rec.token)] == rec.token
+                        )
+            candidate = RunContextCandidate(
+                kind="tool",
+                position=(rec.message_index + 1) * _RUN_CONTEXT_POSITION_STRIDE + rec.offset,
+                text=rec.text,
+                source_rank=rank,  # 从近到远：0 最近
+                tool_name=rec.tool_name,
+                field_path=rec.field_path,
+            )
+            record.tool.append(self._finalize_candidate(candidate, matches))
+
+    def _run_context_register_tool_fields(
+        self,
+        state: AgentState,
+        result: ToolResult,
+        result_payload: dict[str, Any],
+    ) -> list[ProjectedToolField]:
+        """post_tool_call 前登记成功结果的批准字段摘要（按白名单路径）。"""
+        if not self._run_context_enabled or result.status is not ToolResultStatus.SUCCESS:
+            return []
+        scope = self._run_context_scopes.get(state.run_id)
+        if scope is None:
+            return []
+        content = result_payload.get("content")
+        if not isinstance(content, Mapping):
+            return []
+        try:
+            return list(project_tool_result(result.tool_name, content))
+        except Exception:
+            return []  # 投影失败按无字段处理（默认无字段可采）
+
+    def _run_context_locate_tool_fields(
+        self,
+        state: AgentState,
+        result_payload: dict[str, Any],
+        pending_fields: list[Any],
+    ) -> None:
+        """transform_tool_result 后按实际编码定位批准字段。
+
+        以 json.dumps(result_payload, ensure_ascii=False, default=str) 的
+        实际布局定位字段 token；字段缺失（被替换）、原文漂移或定位失败
+        均拒收——仍按登记数保留 rejected 记录（total 反映登记数，该片段
+        在调用边界计 unverified），不静默丢弃登记项。
+        """
+        if not pending_fields:
+            return
+        scope = self._run_context_scopes.get(state.run_id)
+        if scope is None:
+            return
+        message_index = len(state.working_messages)  # 追加后的工具消息下标
+        try:
+            content_str = json.dumps(result_payload, ensure_ascii=False, default=str)
+            spans = _message_json_spans(result_payload)
+        except Exception:
+            # 无法按实际编码定位：全部登记项拒收
+            for field_proj in pending_fields:
+                scope.tool_records.append(_RunContextToolRecord(
+                    tool_call_id=result_payload.get("tool_call_id", ""),
+                    tool_name=field_proj.tool_name,
+                    field_path=field_proj.field_path,
+                    text=field_proj.text,
+                    token="",
+                    offset=0,
+                    message_index=message_index,
+                    rejected=True,
+                ))
+            return
+        for field_proj in pending_fields:
+            record = _RunContextToolRecord(
+                tool_call_id=result_payload.get("tool_call_id", ""),
+                tool_name=field_proj.tool_name,
+                field_path=field_proj.field_path,
+                text=field_proj.text,
+                token="",
+                offset=0,
+                message_index=message_index,
+                rejected=True,  # 缺省拒收：仅定位成功且正文一致才保留可核验
+            )
+            hit = spans.get(("content",) + tuple(field_proj.field_path.split(".")))
+            if hit is not None:
+                offset, token, value = hit
+                if (
+                    isinstance(value, str)
+                    and value == field_proj.text
+                    and content_str[offset : offset + len(token)] == token
+                ):
+                    record = _RunContextToolRecord(
+                        tool_call_id=result_payload.get("tool_call_id", ""),
+                        tool_name=field_proj.tool_name,
+                        field_path=field_proj.field_path,
+                        text=value,
+                        token=token,
+                        offset=offset,
+                        message_index=message_index,
+                    )
+            scope.tool_records.append(record)
+
     async def finalize(self, state: AgentState) -> AgentState:
         await check_current_run()
         # T10: pre_finalize -- at finalize node entry, before persisting final
@@ -2036,25 +2621,31 @@ class AgentGraphRunner:
         if self.evaluation_capture is not None:
             try:
                 snapshot = self._policy_snapshot(state)
-                self.evaluation_capture.capture_agent_run(
-                    subject_id=derive_agent_run_subject(
+                capture_kwargs: dict[str, Any] = {
+                    "subject_id": derive_agent_run_subject(
                         state.session_id, state.input_messages,
                     ),
-                    session_id=state.session_id,
-                    run_id=state.run_id,
-                    source=(snapshot.run_context.source if snapshot is not None
-                            else state.message_source),
-                    query=self._extract_user_content(state.input_messages),
-                    final_answer=(
+                    "session_id": state.session_id,
+                    "run_id": state.run_id,
+                    "source": (snapshot.run_context.source if snapshot is not None
+                               else state.message_source),
+                    "query": self._extract_user_content(state.input_messages),
+                    "final_answer": (
                         extract_text(state.final_message.get("content", ""))
                         if state.final_message else ""
                     ),
-                    model=self._run_models.pop(state.run_id, None),
-                    failed=state.error is not None,
-                    error=state.error,
-                    finish_reason=state.finish_reason,
-                    trace_carrier=capture_trace_context(),
-                )
+                    "model": self._run_models.pop(state.run_id, None),
+                    "failed": state.error is not None,
+                    "error": state.error,
+                    "finish_reason": state.finish_reason,
+                    "trace_carrier": capture_trace_context(),
+                }
+                # T5: 开关开启才附加 run_context 投影参数；关闭保持原调用
+                # 形状（零开销）。作用域缺失按取证失败交付（T6 侧转
+                # unavailable）。任何投影异常由外层捕获隔离，不吞业务异常
+                # 或取消。
+                capture_kwargs.update(self._run_context_capture_kwargs(state))
+                self.evaluation_capture.capture_agent_run(**capture_kwargs)
             except Exception:
                 logger.warning(
                     "evaluation capture hook failed for session=%s",

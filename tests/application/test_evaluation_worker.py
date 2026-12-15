@@ -32,6 +32,8 @@ from uuid import uuid4
 
 import pytest
 
+import httpx as _http
+
 from app.application.evaluation_service import (
     DefinitionKey,
     EvaluationService,
@@ -42,6 +44,7 @@ from app.domain.evaluation.models import (
     EvaluatorDefinition,
     EvaluationTarget,
     EvidenceSnapshot,
+    canonical_json_bytes,
 )
 from app.application.evaluation_worker import MAX_TOTAL_ATTEMPTS
 from app.infrastructure.evaluation.store import SQLiteEvaluationStore
@@ -258,10 +261,14 @@ async def create_job(
     evidence: FakeEvidenceStore | None = None,
     service_name: str = "n-agent",
     target_kind: str = "agent_run",
+    snapshot_hash: str | None = None,
+    experiment_id: str | None = None,
+    mode: str = "execute",
 ) -> str:
     """注册定义并提交一个展开 job 的样本（总是附带证据快照；llm_judge
     无快照会被 worker 跳过为 evidence_missing，因此测试一律有快照），
-    返回 job_id。"""
+    返回 job_id。snapshot_hash 缺省沿用历史假值；run_context 判分测试
+    必须传入真实 content_sha256（worker 发送前核实样本哈希）。"""
     await service.register_definition(definition)
     target_evidence = evidence if evidence is not None else _FALLBACK_EVIDENCE
     snapshot = EvidenceSnapshot(
@@ -283,10 +290,15 @@ async def create_job(
             service=service_name,
             target=target,
             snapshot_ref=snapshot_ref,
-            snapshot_hash="a" * 64 if snapshot_ref else "",
+            snapshot_hash=(
+                snapshot_hash if snapshot_hash is not None
+                else ("a" * 64 if snapshot_ref else "")
+            ),
             definitions=(
                 DefinitionKey(definition.definition_id, definition.version),
             ),
+            experiment_id=experiment_id,
+            mode=mode,
         )
     )
     assert len(outcome.job_ids) == 1
@@ -1642,3 +1654,462 @@ async def test_tool_contract_without_evidence_slots_is_skipped(
     # 有 tool_calls 槽位（即使为空）：既有空契约语义不变
     ok_value = _tool_contract_value({"tool_calls": [], "allowed_tools": []})
     assert ok_value.status == "value"
+
+
+# ---------------------------------------------------------------------------
+# T7：run_context 判分（visible.v1）——worker 真实重试循环配模拟 transport
+# ---------------------------------------------------------------------------
+
+
+def make_v3_relevance_definition(**overrides) -> EvaluatorDefinition:
+    """visible.v1 + v3 冻结 rubric 的新版相关性定义（材料摘要一致）。"""
+    from app.domain.evaluation.models import (
+        ANSWER_RELEVANCE_V3_RUBRIC,
+        RUN_CONTEXT_POLICY_VISIBLE_V1,
+        material_digest,
+    )
+
+    defaults: dict[str, Any] = dict(
+        definition_id="agent.answer_relevance",
+        version="v3",
+        metric_name="agent.answer_relevance",
+        target_kind=("agent_run",),
+        method="llm_judge",
+        required_fields=("request", "answer"),
+        evidence_policy="snapshot",
+        output_type="number",
+        range_or_categories=(0, 1),
+        direction="higher_is_better",
+        material_hash={
+            "rubric": material_digest(ANSWER_RELEVANCE_V3_RUBRIC),
+            "context_policy": material_digest(RUN_CONTEXT_POLICY_VISIBLE_V1),
+        },
+        judge_model="judge-model-x",
+        judge_params={
+            "context_policy": RUN_CONTEXT_POLICY_VISIBLE_V1,
+            "rubric": ANSWER_RELEVANCE_V3_RUBRIC,
+        },
+        timeout_seconds=60,
+        budget=None,
+        ci_admissible=False,
+    )
+    defaults.update(overrides)
+    return EvaluatorDefinition(**defaults)
+
+
+def make_rc_content(**overrides) -> dict[str, Any]:
+    """带 complete run_context 扩展（memory + tool 条目）的快照正文。"""
+    from app.domain.evaluation.run_context import RunContext, RunContextItem
+
+    content: dict[str, Any] = {
+        "request": "我最喜欢的水果是什么颜色",
+        "answer": "你最喜欢的是西瓜，瓜瓤通常是红色",
+    }
+    rc = RunContext(
+        status="complete",
+        call_index=2,
+        items=(
+            RunContextItem(
+                kind="memory",
+                position=0,
+                text="用户目前喜欢西瓜",
+                observed_at="2026-11-14T02:56:00Z",
+            ),
+            RunContextItem(
+                kind="tool",
+                position=5,
+                text="瓜瓤颜色是红色",
+                tool_name="fruit_db",
+                field_path="color",
+            ),
+        ),
+    )
+    content["run_context"] = rc.to_content()["run_context"]
+    content.update(overrides)
+    return content
+
+
+class MutableSwitch:
+    """可变授权开关（模拟部署级撤开关，多次发送间可翻转）。"""
+
+    def __init__(self, allowed: bool = True):
+        self.allowed = allowed
+
+    async def __call__(self) -> bool:
+        return self.allowed
+
+
+class MutableToolAllow:
+    """可变工具路径许可谓词（模拟撤任一工具路径）。"""
+
+    def __init__(self, paths=()):
+        self.paths = set(paths)
+
+    async def __call__(self, tool_name: str, field_path: str) -> bool:
+        return (tool_name, field_path) in self.paths
+
+
+class RevocableEvidenceStore(FakeEvidenceStore):
+    """证据库 fake：可模拟删除/过期（读取失败）与正文篡改（哈希失配）。"""
+
+    def __init__(self):
+        super().__init__()
+        self.revoked = False
+        self.tamper = False
+
+    async def load_snapshot(self, snapshot_ref: str) -> EvidenceSnapshot:
+        if self.revoked:
+            raise EvaluationNotFoundError(
+                f"snapshot not found: {snapshot_ref}"
+            )
+        snapshot = await super().load_snapshot(snapshot_ref)
+        if self.tamper:
+            return EvidenceSnapshot(
+                content={**snapshot.content, "answer": "tampered answer"},
+                redaction_version="redaction.v1",
+            )
+        return snapshot
+
+
+class RevocableSampleStore:
+    """store 代理：可模拟样本停用（load_sample 失败），其余委托内部。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.revoked = False
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def load_sample(self, sample_id: str) -> Mapping[str, Any]:
+        if self.revoked:
+            raise EvaluationNotFoundError(f"sample not found: {sample_id}")
+        return await self._inner.load_sample(sample_id)
+
+
+def make_rc_judge(responder, *, recorder: list, **overrides):
+    """真实 LLMJudgeEvaluator + 模拟 transport（transport_factory 逐次构建，
+    多次发送共用 recorder 观察字节级一致性）。"""
+    import httpx as _httpx
+
+    from app.infrastructure.evaluation.judge_provider import LLMJudgeEvaluator
+
+    def make_transport():
+        async def handler(request):
+            recorder.append(request)
+            result = responder(request)
+            if isinstance(result, _httpx.Response):
+                return result
+            return await result
+
+        return _httpx.MockTransport(handler)
+
+    kwargs: dict[str, Any] = {
+        "base_url": "http://judge.test/v1",
+        "api_key": "judge-secret",
+        "model": "judge-model-x",
+        "transport_factory": make_transport,
+    }
+    kwargs.update(overrides)
+    return LLMJudgeEvaluator(metric_name="agent.answer_relevance", **kwargs)
+
+
+def _judge_score_response(value=1, reason="判定理由", refs=()):
+    import json as _json
+
+    return _http.Response(
+        200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "judge-actual-model-2",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": _json.dumps(
+                            {
+                                "value": value,
+                                "reason": reason,
+                                "evidence_refs": list(refs),
+                            },
+                            ensure_ascii=False,
+                        ),
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 11,
+                "completion_tokens": 7,
+                "total_tokens": 18,
+            },
+        },
+    )
+
+
+# worker 测试文件内共享的 httpx 别名（顶部统一导入）
+
+
+class TestRunContextJudge:
+    """T7 决策表第 7 条：worker 真实重试循环 + 发送前检查。"""
+
+    async def _make_job(
+        self,
+        sample_store,
+        service,
+        evidence,
+        *,
+        content=None,
+        target_kind="agent_run",
+        experiment_id=None,
+        definition=None,
+    ):
+        definition = definition or make_v3_relevance_definition()
+        content = content if content is not None else make_rc_content()
+        snapshot_hash = EvidenceSnapshot(
+            content=dict(content), redaction_version="redaction.v1"
+        ).content_sha256
+        job_id = await create_job(
+            sample_store,
+            service,
+            definition,
+            content=content,
+            evidence=evidence,
+            target_kind=target_kind,
+            snapshot_hash=snapshot_hash,
+            experiment_id=experiment_id,
+        )
+        return job_id, definition
+
+    async def test_run_context_job_scores_with_fixed_explanation(
+        self, store, service
+    ):
+        """仍获准时正常判分：自由 reason 不回显（固定解释），结果/attempt/
+        delivery 无模型字符串，引用合法保留。"""
+        from app.domain.evaluation.run_context import (
+            RunContext as _RC,
+            RunContextItem as _Item,
+        )
+        from app.infrastructure.evaluation.judge_provider import (
+            _evidence_slot,
+        )
+        import json as _json
+
+        evidence = RevocableEvidenceStore()
+        content = make_rc_content()
+        memory_slot = _evidence_slot(
+            "run_context",
+            canonical_json_bytes(
+                {
+                    "status": "complete",
+                    "kind": "memory",
+                    "position": 0,
+                    "observed_at": "2026-11-14T02:56:00Z",
+                    "text": "用户目前喜欢西瓜",
+                }
+            ).decode("utf-8"),
+            2,
+        )["evidence_id"]
+        marker = "MARKER-free-reason-unique"
+        recorder: list = []
+        judge = make_rc_judge(
+            lambda request: _judge_score_response(1, reason=marker, refs=[memory_slot]),
+            recorder=recorder,
+            run_context_authorized=MutableSwitch(allowed=True),
+            tool_path_allowed=MutableToolAllow({("fruit_db", "color")}),
+        )
+        worker = make_worker(
+            store,
+            judge,
+            evidence_store=evidence,
+            sinks=[{"sink": "langfuse", "projection_version": "v1"}],
+        )
+        job_id, _ = await self._make_job(store, service, evidence)
+        await worker.run_once()
+
+        result = await result_for_job(store, job_id)
+        assert result["status"] == "value"
+        assert result["typed_value"] == 1.0
+        # 自由 reason 替换为本地固定解释（结果行无模型字符串回显）
+        assert marker not in result["explanation"]
+        assert "上下文状态: complete" in result["explanation"]
+        # attempt 行 judge_request / delivery payload 无回显
+        rows = await call_rows(store, job_id)
+        assert len(rows) == 1
+        assert marker not in _json.dumps(rows[0]["judge_request"], ensure_ascii=False)
+        # delivery payload 无回显
+        deliveries = await store.list_deliveries(result["result_id"])
+        assert deliveries
+        for delivery in deliveries:
+            assert marker not in _json.dumps(delivery, ensure_ascii=False)
+
+    @pytest.mark.parametrize(
+        "revocation",
+        ["switch", "tool_path", "sample_stopped", "evidence_deleted", "evidence_tampered"],
+    )
+    async def test_revocation_after_transient_failure_no_second_send(
+        self, store, service, revocation
+    ):
+        """首发瞬时失败后撤开关/撤工具路径/停用样本/删除或篡改证据 →
+        没有第二次发送，job skipped(redacted_evidence)。"""
+        evidence = RevocableEvidenceStore()
+        sample_store = RevocableSampleStore(store)
+        switch = MutableSwitch(allowed=True)
+        tools = MutableToolAllow({("fruit_db", "color")})
+        recorder: list = []
+        state = {"sent": 0}
+
+        async def responder(request):
+            state["sent"] += 1
+            if state["sent"] == 1:
+                if revocation == "switch":
+                    switch.allowed = False
+                elif revocation == "tool_path":
+                    tools.paths.clear()
+                elif revocation == "sample_stopped":
+                    sample_store.revoked = True
+                elif revocation == "evidence_deleted":
+                    evidence.revoked = True
+                elif revocation == "evidence_tampered":
+                    evidence.tamper = True
+                raise _http.ConnectError("boom")
+            return _judge_score_response(1)
+
+        judge = make_rc_judge(
+            responder,
+            recorder=recorder,
+            run_context_authorized=switch,
+            tool_path_allowed=tools,
+        )
+        worker = make_worker(sample_store, judge, evidence_store=evidence)
+        job_id, _ = await self._make_job(sample_store, service, evidence)
+        await worker.run_once()
+
+        # 没有第二次发送
+        assert len(recorder) == 1
+        result = await result_for_job(sample_store, job_id)
+        assert result is not None
+        assert result["status"] == "skipped"
+        assert result["skip_reason"] == "redacted_evidence"
+        job = await sample_store.get_job(job_id)
+        assert job["status"] == "skipped"
+
+    async def test_retry_when_still_authorized_resends_identical_bytes(
+        self, store, service
+    ):
+        """仍获准时重试：重试正文与槽 ID 逐字节相同，最终成功提交。"""
+        evidence = RevocableEvidenceStore()
+        recorder: list = []
+        state = {"sent": 0}
+
+        async def responder(request):
+            state["sent"] += 1
+            if state["sent"] == 1:
+                raise _http.ConnectError("boom")
+            return _judge_score_response(1)
+
+        judge = make_rc_judge(
+            responder,
+            recorder=recorder,
+            run_context_authorized=MutableSwitch(allowed=True),
+            tool_path_allowed=MutableToolAllow({("fruit_db", "color")}),
+        )
+        worker = make_worker(store, judge, evidence_store=evidence)
+        job_id, _ = await self._make_job(store, service, evidence)
+        await worker.run_once()
+
+        assert len(recorder) == 2
+        # 重试正文与槽 ID 逐字节相同（重用同一内容，不从其他来源补全）
+        assert recorder[0].content == recorder[1].content
+        result = await result_for_job(store, job_id)
+        assert result["status"] == "value"
+        assert result["typed_value"] == 1.0
+
+    async def test_experiment_target_does_not_consume_run_context(
+        self, store, service
+    ):
+        """实验目标不消费扩展，即使伪造快照 kind：worker 用可信样本 target
+        核实目标，实验作业发送前检查固定拒绝。"""
+        evidence = RevocableEvidenceStore()
+        recorder: list = []
+        switch = MutableSwitch(allowed=True)
+        judge = make_rc_judge(
+            lambda request: _judge_score_response(1),
+            recorder=recorder,
+            run_context_authorized=switch,
+        )
+        worker = make_worker(store, judge, evidence_store=evidence)
+        # 快照内伪造 agent_run 来源标记（不可信），样本 target 为实验目标；
+        # 定义需声明 experiment_item 适配（实验样本的合法目标种类）
+        job_id, _ = await self._make_job(
+            store,
+            service,
+            evidence,
+            content=make_rc_content(target={"kind": "agent_run"}),
+            target_kind="experiment_item",
+            experiment_id="exp-1",
+            definition=make_v3_relevance_definition(
+                target_kind=("agent_run", "experiment_item")
+            ),
+        )
+        await worker.run_once()
+
+        assert recorder == []  # 未发起任何模型调用
+        result = await result_for_job(store, job_id)
+        assert result["status"] == "skipped"
+        assert result["skip_reason"] == "redacted_evidence"
+
+    async def test_experiment_target_with_online_kind_still_denied(
+        self, store, service
+    ):
+        """实验作业即使样本 target kind 为 agent_run（experiment_id 非空）
+        也不消费扩展。"""
+        evidence = RevocableEvidenceStore()
+        recorder: list = []
+        judge = make_rc_judge(
+            lambda request: _judge_score_response(1),
+            recorder=recorder,
+            run_context_authorized=MutableSwitch(allowed=True),
+        )
+        worker = make_worker(store, judge, evidence_store=evidence)
+        job_id, _ = await self._make_job(
+            store,
+            service,
+            evidence,
+            experiment_id="exp-2",
+            definition=make_v3_relevance_definition(
+                target_kind=("agent_run", "experiment_item")
+            ),
+        )
+        await worker.run_once()
+
+        assert recorder == []
+        result = await result_for_job(store, job_id)
+        assert result["skip_reason"] == "redacted_evidence"
+
+    async def test_old_definition_job_skips_send_checks_and_scores(
+        self, store, service, evidence
+    ):
+        """旧定义（无 context_policy）：worker 不提供发送前检查，旧路径
+        两参数调用照常判分，扩展完全忽略。"""
+        definition = make_v3_relevance_definition(
+            judge_params={},
+            material_hash={"rubric": "b" * 64},
+            version="v2",
+            definition_id="agent.answer_relevance-v2",
+        )
+        recorder: list = []
+        judge = make_rc_judge(lambda request: _judge_score_response(1), recorder=recorder)
+        worker = make_worker(store, judge, evidence_store=evidence)
+        # 旧定义 + 带 run_context 的快照：正常走两参数调用，扩展被忽略
+        job_id = await create_job(
+            store, service, definition, content=make_rc_content(), evidence=evidence
+        )
+        await worker.run_once()
+
+        result = await result_for_job(store, job_id)
+        assert result["status"] == "value"
+        assert len(recorder) == 1

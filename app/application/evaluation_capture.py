@@ -22,13 +22,19 @@
 - 有界后台队列：asyncio.Queue(maxsize) 满时拒绝并计 queue_full，禁止
   每次捕获创建无界 task；消费者为单一生命周期任务（start/stop）。
 - 覆盖率：eligible/selected/captured/capture_error/queue_full 累计计数
-  （字段集与 T10 ``PRODUCER_MEASURES`` 对齐，经组合根喂给
-  EvaluationSnapshotHolder 的 producer Gauge；T20 接线）。
+  （字段集与 ``PRODUCER_MEASURES`` 对齐，经组合根喂给
+  EvaluationSnapshotHolder 的 producer Gauge；T20 接线）。T6 起并入
+  run_context 扩展观测维度（状态四态、遗漏原因合计、未知遗漏、降级/
+  省略/失败计数，spec-261214），同步登记 ``PRODUCER_MEASURES``。
 - 证据缓冲淘汰不入 producer gauge 口径：buffer 淘汰（每键记录数/键数
   上限）只递增 buffer 自身的 ``dropped_total`` 并反映在快照
   ``capture_completeness.evidence_drops``，不计入 capture_error——
-  capture_error 仅表示"本应捕获却失败"，与抽样率解耦；producer 五字段
-  集合锁定为 T10 契约，不扩字段。
+  capture_error 仅表示"本应捕获却失败"，与抽样率解耦。
+- run_context 扩展（T6，spec-261214）：开关关闭（默认）时快照字节与
+  主分支完全一致；开启时仅通过 policy/来源/cohort 检查后才经 T2
+  select_run_context 生成 run_context.v1 嵌入快照顶层，候选不经
+  buffer.record_* 登记（新证据不进按 session_id drain 的工具缓冲）；
+  投影/选择/嵌入失败局部隔离，不回退原文、不丢合法基础快照。
 
 真实消费的检索上下文来自 KnowledgeService 在真实检索结果返回处的就地
 登记（KnowledgeSearchResult 可选 evaluation_context / 稳定版本字段，
@@ -57,11 +63,23 @@ from fractions import Fraction
 from typing import Any, Callable, Mapping
 
 from app.application.evaluation_service import SubmitSampleRequest
+from app.application.run_context_projection import (
+    RunContextCandidateSnapshot,
+    redact_candidate_text,
+)
+from app.application.run_context_selection import (
+    RunContextProjection,
+    RunContextSourceDescriptor,
+    degrade_run_context_for_snapshot,
+    select_run_context,
+)
 from app.domain.evaluation.models import (
     EvaluationTarget,
     EvaluationValidationError,
     EvidenceSnapshot,
+    EvidenceSnapshotOversizedError,
 )
+from app.domain.evaluation.run_context import RunContext
 from app.domain.agent_run import current_run
 from app.domain.knowledge import KnowledgeSearchResult
 from app.domain.tool import ToolResultStatus
@@ -94,9 +112,17 @@ MAX_SNAPSHOT_DEPTH = 8
 _COHORT_RANDOM = "random"
 _COHORT_FAILURE = "failure"
 
-# 覆盖率计数字段集（与 T10 PRODUCER_MEASURES 对齐）
+# 覆盖率计数字段集（与 PRODUCER_MEASURES 对齐）。T6 起并入 run_context
+# 扩展观测维度（spec-261214）：状态四态、遗漏原因合计、未知遗漏计数、
+# 2MiB 降级/省略与选择失败计数。全部为部署级无标签低基数计数，不含
+# 用户或运行 ID 标签。
 CAPTURE_COUNTERS: tuple[str, ...] = (
     "eligible", "selected", "captured", "capture_error", "queue_full",
+    "run_context_complete", "run_context_empty", "run_context_partial",
+    "run_context_unavailable",
+    "run_context_omitted_budget", "run_context_omitted_policy",
+    "run_context_omitted_unverified", "run_context_unverified_unknown",
+    "run_context_degraded", "run_context_snapshot_omitted", "run_context_failed",
 )
 
 # 快照禁含键（大小写不敏感的片段匹配；防御性排除，正文按允许字段构造）
@@ -275,10 +301,12 @@ def derive_agent_run_subject(session_id: str, input_messages: Any) -> str:
 
 
 class EvaluationCaptureCounters:
-    """累计捕获计数（eligible/selected/captured/capture_error/queue_full）。
+    """累计捕获计数（16 字段，字段集见模块级 ``CAPTURE_COUNTERS``）。
 
-    字段集与 T10 ``PRODUCER_MEASURES`` 一致；组合根经
-    ``snapshot()`` 喂给 EvaluationSnapshotHolder 的 producer Gauge
+    与 ``PRODUCER_MEASURES`` 保持一致：T10 基础五字段之外，T6 起并入
+    run_context 扩展观测维度（状态四态、遗漏原因合计、未知遗漏计数、
+    2MiB 降级/省略与选择失败，spec-261214）；组合根经 ``snapshot()``
+    喂给 EvaluationSnapshotHolder 的 producer Gauge
     （nagent.evaluation.producer.*，spec 12.3）。
     """
 
@@ -287,10 +315,18 @@ class EvaluationCaptureCounters:
         self._values: dict[str, int] = {name: 0 for name in CAPTURE_COUNTERS}
 
     def bump(self, name: str) -> None:
+        self.add(name, 1)
+
+    def add(self, name: str, count: int) -> None:
+        """按增量累计计数（遗漏条数等合计维度；0 为无操作）。"""
         if name not in CAPTURE_COUNTERS:
             raise ValueError(f"未知捕获计数字段: {name}")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError(f"计数增量必须是非负整数: {count!r}")
+        if count == 0:
+            return
         with self._lock:
-            self._values[name] += 1
+            self._values[name] += count
 
     def set_values(self, values: Mapping[str, int]) -> None:
         """恢复持久化计数（#28：重启不归零；仅接受已知字段，单调取大）。"""
@@ -346,10 +382,11 @@ class PersistingCaptureCounters(EvaluationCaptureCounters):
         if self._epoch is None:
             self._epoch = uuid.uuid4().hex
 
-    def bump(self, name: str) -> None:
-        super().bump(name)
-        self._dirty = True
-        self._schedule_flush()
+    def add(self, name: str, count: int) -> None:
+        super().add(name, count)
+        if count:
+            self._dirty = True
+            self._schedule_flush()
 
     def _schedule_flush(self) -> None:
         try:
@@ -723,6 +760,8 @@ class EvaluationCaptureService:
         redactor: Callable[[str], str] | None = None,
         queue_maxsize: int = DEFAULT_QUEUE_MAXSIZE,
         clock: Callable[[], datetime] | None = None,
+        run_context_enabled: bool = False,
+        run_context_selector: Callable[..., RunContext] | None = None,
     ) -> None:
         self._policy = (
             EvaluationSamplingPolicy() if policy is None else policy
@@ -747,6 +786,12 @@ class EvaluationCaptureService:
         self._redaction_version = redaction_version
         self._redactor = redactor or _default_redact
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        # T6（spec-261214）：run_context 扩展开关（B 类
+        # evaluation_run_context_enabled 由 T9 组合根接线，默认 False）。
+        # 关闭时快照字节与主分支完全一致（不新增任何键）。选择器可注入
+        # 以便测试打桩；未注入时使用 T2 select_run_context 纯函数。
+        self._run_context_enabled = run_context_enabled
+        self._run_context_selector = run_context_selector or select_run_context
 
     # -- 生命周期 -----------------------------------------------------------
 
@@ -803,12 +848,22 @@ class EvaluationCaptureService:
         failed: bool = False,
         error: str | None = None,
         finish_reason: str | None = None,
+        run_context_candidates: RunContextCandidateSnapshot | None = None,
+        run_context_call_index: int | None = None,
+        run_context_evidence_failed: bool = False,
     ) -> None:
         """AgentRun 业务完成后的 best-effort 捕获。
 
         同步返回、绝不抛错、绝不等待网络或 Judge：抽样不命中直接返回；
         命中则构建脱敏快照并 put_nowait 入队；任何异常隔离为
         capture_error 计数 + warning 日志，不回滚业务成功。
+
+        run_context 扩展（T6，spec-261214）：``run_context_candidates``
+        是 T4/T5 产出的只读候选投影（RunContextCandidateSnapshot），
+        ``run_context_call_index`` / ``run_context_evidence_failed`` 是
+        T5 的调用绑定信息（本任务先定义参数形状，T5 后续接线）。开关
+        关闭时不选择、不嵌入；开关开启时仅在通过既有 policy、来源与
+        cohort 检查后才调用选择器；候选不经 buffer.record_* 登记。
         """
         try:
             self.counters.bump("eligible")
@@ -828,22 +883,55 @@ class EvaluationCaptureService:
                 return
             self.counters.bump("selected")
             evidence = self.buffer.drain(session_id)
-            content = self._build_snapshot_content(
-                subject_id=subject_id,
-                query=query,
-                final_answer=final_answer,
-                model=model,
-                target_versions=target_versions,
-                truth_refs=truth_refs,
-                failed=failed,
-                error=error,
-                finish_reason=finish_reason,
-                evidence=evidence,
-                cohort=cohort,
-            )
-            snapshot = EvidenceSnapshot(
-                content=content, redaction_version=self._redaction_version,
-            )
+
+            def _content(run_context: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                return self._build_snapshot_content(
+                    subject_id=subject_id,
+                    query=query,
+                    final_answer=final_answer,
+                    model=model,
+                    target_versions=target_versions,
+                    truth_refs=truth_refs,
+                    failed=failed,
+                    error=error,
+                    finish_reason=finish_reason,
+                    evidence=evidence,
+                    cohort=cohort,
+                    run_context=run_context,
+                )
+
+            snapshot: EvidenceSnapshot | None = None
+            embedded_rc: RunContext | None = None
+            if self._run_context_enabled:
+                try:
+                    rc = self._select_run_context(
+                        self._build_run_context_projection(
+                            candidates=run_context_candidates,
+                            call_index=run_context_call_index,
+                            evidence_failed=run_context_evidence_failed,
+                        )
+                    )
+                    embedded = self._embed_run_context(_content, rc)
+                    if embedded is not None:
+                        snapshot, embedded_rc = embedded
+                except Exception:
+                    # 局部隔离（spec-261214）：投影/选择/嵌入失败省略扩展
+                    # 并计数，不回退原文，不丢合法基础快照
+                    self.counters.bump("run_context_failed")
+                    logger.warning(
+                        "evaluation run_context projection failed; "
+                        "extension omitted",
+                        exc_info=True,
+                    )
+            if embedded_rc is not None:
+                self._bump_run_context_counters(embedded_rc)
+            if snapshot is None:
+                # 回退基础快照：扩展嵌入成功（含降级）时不重复构建；
+                # 扩展省略的计数已在 _embed_run_context 完成
+                snapshot = EvidenceSnapshot(
+                    content=_content(),
+                    redaction_version=self._redaction_version,
+                )
             trace_id, span_id = _identity_from_trace_carrier(trace_carrier)
             target = EvaluationTarget(
                 service=self._service,
@@ -896,6 +984,128 @@ class EvaluationCaptureService:
         except Exception:
             pass
 
+    # -- run_context 扩展（T6，spec-261214） ----------------------------------
+
+    def _build_run_context_projection(
+        self,
+        *,
+        candidates: RunContextCandidateSnapshot | None,
+        call_index: int | None,
+        evidence_failed: bool,
+    ) -> RunContextProjection:
+        """把 T4/T5 候选快照组装为选择器输入投影（只读、无状态变更）。
+
+        记忆来源的 total 可能无法确知（None，如存在无法核验标记），
+        直接透传给描述符——未知遗漏由选择器记为 unverified=null（禁止
+        当零）。未收到候选投影时按取证失败处理：无法核验"无候选"，
+        绝不声明 empty。
+        """
+        if candidates is None:
+            return RunContextProjection(
+                call_index=None, sources=(), evidence_failed=True,
+            )
+        sources = (
+            RunContextSourceDescriptor(
+                candidates=candidates.memory, total=candidates.memory_total,
+            ),
+            RunContextSourceDescriptor(
+                candidates=candidates.history, total=candidates.history_total,
+            ),
+            RunContextSourceDescriptor(
+                candidates=candidates.tool, total=candidates.tool_total,
+            ),
+        )
+        return RunContextProjection(
+            call_index=call_index, sources=sources,
+            evidence_failed=evidence_failed,
+        )
+
+    def _select_run_context(self, projection: RunContextProjection) -> RunContext:
+        """调用（可注入的）选择器；候选正文先经共用脱敏再选择。
+
+        脱敏次序（plan 决策 5）：组合根注入的精确值规则最先，再
+        run_context_projection 内建规则（凭据/鉴权链接/邮箱/电话/账户
+        标识）。该脱敏是快照期 _redact_capture_value 兜底的超集且幂等，
+        因此嵌入后正文长度不变，无需重新归因拟合；整份快照字节增长
+        由 _embed_run_context 的 2MiB 决策表处理。
+        """
+
+        def _redact(text: str) -> str:
+            return redact_candidate_text(text, precise_redactor=self._redactor)
+
+        return self._run_context_selector(projection, redact=_redact)
+
+    def _embed_run_context(
+        self,
+        build_content: Callable[..., dict[str, Any]],
+        rc: RunContext,
+    ) -> tuple[EvidenceSnapshot, RunContext] | None:
+        """把 run_context 扩展嵌入快照并做 2MiB 构造校验（决策表）。
+
+        返回 (快照, 最终嵌入的 RunContext)；扩展被省略时返回 None。
+        - 整份恰达 2MiB 可收：直接嵌入；
+        - 整份超限：先实测基础内容自身能否通过 EvidenceSnapshot 构造
+          校验，区分两种归因——基础快照自身就放不下（回退构造同样
+          失败，走原 capture_error 路径，不计 run_context_snapshot_
+          omitted）与基础可收而扩展导致超限（见下）；
+        - 仅因扩展超限：degrade_run_context_for_snapshot 降级（items=[]、
+          原保留项数并入 budget、保留 call_index）重试；降级仍超限或
+          本来无保留项 -> 省略扩展并计 run_context_snapshot_omitted；
+        - 基础内容自身超限的 EvidenceSnapshotOversizedError 不在此捕获，
+          向上传播沿用原失败路径（capture_error，不回退原文）。
+        基础内容实测仅发生在整份超限路径，正常路径不增加构建开销。
+        """
+        extension = rc.to_content()["run_context"]
+        try:
+            snapshot = EvidenceSnapshot(
+                content=build_content(extension),
+                redaction_version=self._redaction_version,
+            )
+            return snapshot, rc
+        except EvidenceSnapshotOversizedError:
+            pass
+        try:
+            EvidenceSnapshot(
+                content=build_content(),
+                redaction_version=self._redaction_version,
+            )
+        except EvidenceSnapshotOversizedError:
+            # 基础快照自身放不下：不计扩展省略，回退构造将走原
+            # capture_error 失败路径
+            return None
+        degraded = degrade_run_context_for_snapshot(rc)
+        if degraded is None:
+            # 本来无保留项：直接省略扩展并计数
+            self.counters.bump("run_context_snapshot_omitted")
+            return None
+        try:
+            snapshot = EvidenceSnapshot(
+                content=build_content(degraded.to_content()["run_context"]),
+                redaction_version=self._redaction_version,
+            )
+        except EvidenceSnapshotOversizedError:
+            # 连降级状态都放不下：省略扩展并计数
+            self.counters.bump("run_context_snapshot_omitted")
+            return None
+        self.counters.bump("run_context_degraded")
+        return snapshot, degraded
+
+    def _bump_run_context_counters(self, rc: RunContext) -> None:
+        """按最终嵌入的 run_context 累计观测计数（无用户/运行 ID 标签）。
+
+        状态四态各一计数；遗漏原因按条数合计；omitted.unverified 为
+        null（未知）时计 run_context_unverified_unknown，不当零。
+        """
+        self.counters.bump(f"run_context_{rc.status}")
+        self.counters.add("run_context_omitted_budget", rc.omitted_budget)
+        self.counters.add("run_context_omitted_policy", rc.omitted_policy)
+        if rc.omitted_unverified is None:
+            self.counters.bump("run_context_unverified_unknown")
+        else:
+            self.counters.add(
+                "run_context_omitted_unverified", rc.omitted_unverified,
+            )
+
     # -- 快照构建 ------------------------------------------------------------
 
     def _build_snapshot_content(
@@ -912,6 +1122,7 @@ class EvaluationCaptureService:
         finish_reason: str | None,
         evidence: Mapping[str, Any],
         cohort: str,
+        run_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         # 只按允许字段构造正文（spec 6.3：不含 SDK 对象/凭据/完整 system
         # prompt/受禁截图）；再经统一脱敏遍历兜底
@@ -994,6 +1205,12 @@ class EvaluationCaptureService:
                 "probability": self._policy.probability_for(cohort),
             },
         }
+        # T6（spec-261214）：可选 run_context.v1 扩展嵌入 raw 顶层。为
+        # None 时不新增键——开关关闭时快照字节与主分支完全一致。扩展
+        # 参与既有递归脱敏（兜底）、规范编码、SHA-256 与
+        # producer_event_id 派生（用最终 content_sha256 派生）
+        if run_context is not None:
+            raw["run_context"] = run_context
         # 快照期脱敏双层（m5 回归修复）：先注入 redactor（组合根注入的
         # LogSanitizer——已知 secrets 目录精确值匹配 + 固定敏感规则），
         # 后内建 _default_redact 兜底——精确值匹配必须先于通配形态规则，

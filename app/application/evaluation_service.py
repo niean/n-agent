@@ -53,6 +53,8 @@ from app.domain.evaluation.errors import (
     EvaluationStaleSequenceError,
 )
 from app.domain.evaluation.models import (
+    ANSWER_RELEVANCE_V3_RUBRIC,
+    RUN_CONTEXT_POLICY_VISIBLE_V1,
     DefinitionUsage,
     EvaluatorDefinition,
     EvaluationTarget,
@@ -60,6 +62,7 @@ from app.domain.evaluation.models import (
     Experiment,
     PRODUCER_STATE_COUNT_KEYS,
     canonical_json_bytes,
+    material_digest,
     require_non_negative_int,
     validate_evaluation_value,
 )
@@ -1024,8 +1027,22 @@ class EvaluationService:
                     defs[-1],
                     version="v2",
                     judge_params={"temperature": 0, "rubric": ANSWER_RELEVANCE_V2_RUBRIC},
+                    material_hash={"rubric": material_digest(ANSWER_RELEVANCE_V2_RUBRIC)},
+                ))
+                # T8：v3 冻结新版规则与运行上下文策略；材料摘要按两份原文
+                # 独立计算（领域单一权威公式 material_digest），required_fields
+                # 与目标正本沿用 v2/v1。
+                defs.append(replace(
+                    defs[-1],
+                    version="v3",
+                    judge_params={
+                        "temperature": 0,
+                        "rubric": ANSWER_RELEVANCE_V3_RUBRIC,
+                        "context_policy": RUN_CONTEXT_POLICY_VISIBLE_V1,
+                    },
                     material_hash={
-                        "rubric": hashlib.sha256(ANSWER_RELEVANCE_V2_RUBRIC.encode("utf-8")).hexdigest(),
+                        "rubric": material_digest(ANSWER_RELEVANCE_V3_RUBRIC),
+                        "context_policy": material_digest(RUN_CONTEXT_POLICY_VISIBLE_V1),
                     },
                 ))
         # Keep the immutable v1 preset available for existing requests/replays;
@@ -1096,8 +1113,12 @@ class EvaluationService:
             try:
                 await self.register_definition(definition)
             except EvaluationConflictError:
-                # 旧版仅供重放。切换模型时只从 v2 派生新版，避免重新发布旧规则。
-                if definition.definition_id == "agent.answer_relevance" and definition.version == "v1":
+                # 旧版仅供重放。T8：冲突豁免从 v1 扩至 v2——切换模型时旧
+                # 规则版本（v1/v2）均不派生新版，只从新版预设（v3 起）派生。
+                if (
+                    definition.definition_id == "agent.answer_relevance"
+                    and definition.version in ("v1", "v2")
+                ):
                     continue
                 # 启用/更换 Judge 不覆盖既有不可变定义；正常冲突由顺序
                 # 版本兜住，不让一个旧预设阻断后续预设的注册（重试耗尽的

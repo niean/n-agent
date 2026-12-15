@@ -43,6 +43,8 @@ from app.domain.evaluation.config import (
     validate_model_name_string,
 )
 from app.domain.evaluation.models import (
+    ANSWER_RELEVANCE_V3_RUBRIC,
+    RUN_CONTEXT_POLICY_VISIBLE_V1,
     EVALUATOR_DIRECTIONS,
     EVALUATOR_METHODS,
     EvaluatorDefinition,
@@ -50,6 +52,8 @@ from app.domain.evaluation.models import (
     TARGET_KINDS,
     EvaluationValidationError,
     UnsupportedCapabilityError,
+    material_digest,
+    validate_judge_material_consistency,
     version_natural_key,
 )
 
@@ -87,8 +91,14 @@ _HUMAN_OUTPUT_TYPES: tuple[str, ...] = OUTPUT_TYPES
 _HUMAN_TARGET_KINDS: tuple[str, ...] = ("agent_run", "retrieval")
 
 # llm_judge judge_params 白名单（judge_provider 适配器实际消费的键：
-# temperature 采样温度 [0,2]、rubric 自定义评审标准、self_judge 自评声明）
-_JUDGE_PARAM_KEYS: tuple[str, ...] = ("temperature", "rubric", "self_judge")
+# temperature 采样温度 [0,2]、rubric 自定义评审标准、self_judge 自评声明、
+# context_policy 运行上下文判分策略——T8 管理准入仅放行特定组合）
+_JUDGE_PARAM_KEYS: tuple[str, ...] = (
+    "temperature",
+    "rubric",
+    "self_judge",
+    "context_policy",
+)
 
 # create_definition 载荷白名单（其余键一律拒绝，含 material_hash/code/
 # prompt——材料 hash 由服务端按既有公式生成，客户端不能伪造）
@@ -481,9 +491,24 @@ class EvaluationAdminService:
         rubric = judge_params.get("rubric")
         material_hash: dict[str, str] = {}
         if isinstance(rubric, str) and rubric.strip():
-            material_hash["rubric"] = hashlib.sha256(
-                rubric.encode("utf-8")
-            ).hexdigest()
+            material_hash["rubric"] = material_digest(rubric)
+        if "context_policy" in judge_params:
+            # T8 管理准入：组合白名单 + 值域校验；材料摘要按原文独立计算
+            self._admit_context_policy(
+                metric=payload["metric_name"],
+                targets=targets,
+                rubric=rubric,
+                context_policy=judge_params["context_policy"],
+            )
+            material_hash["context_policy"] = material_digest(
+                judge_params["context_policy"]
+            )
+        elif isinstance(rubric, str) and rubric == ANSWER_RELEVANCE_V3_RUBRIC:
+            # 新版 rubric 必须与显式策略一同提交（启用由定义的显式策略决定，
+            # 禁止依据版本数字猜测）
+            raise EvaluationValidationError(
+                "新版 rubric 必须与 judge_params.context_policy 一同提交"
+            )
         return EvaluatorDefinition(
             definition_id=payload["definition_id"],
             version=payload["version"],
@@ -667,7 +692,47 @@ class EvaluationAdminService:
             raise EvaluationValidationError(
                 f"judge_params.self_judge 必须是 bool: {self_judge!r}"
             )
+        context_policy = params.get("context_policy")
+        if context_policy is not None and (
+            not isinstance(context_policy, str) or not context_policy.strip()
+        ):
+            raise EvaluationValidationError(
+                f"judge_params.context_policy 必须是非空字符串: {context_policy!r}"
+            )
         return params
+
+    @staticmethod
+    def _admit_context_policy(
+        *,
+        metric: str,
+        targets: tuple[str, ...],
+        rubric: Any,
+        context_policy: Any,
+    ) -> None:
+        """context_policy 管理准入（T8）：组合白名单与值域校验。
+
+        仅 agent.answer_relevance + llm_judge（方法分发已保证）+ 目标含
+        agent_run 允许声明 visible.v1，且必须搭配冻结新版 rubric；其余
+        组合沿用既定 EvaluationValidationError 拒绝。"""
+        if context_policy != RUN_CONTEXT_POLICY_VISIBLE_V1:
+            raise EvaluationValidationError(
+                f"judge_params.context_policy 仅允许 "
+                f"{RUN_CONTEXT_POLICY_VISIBLE_V1!r}: {context_policy!r}"
+            )
+        if metric != "agent.answer_relevance":
+            raise EvaluationValidationError(
+                "context_policy 仅支持 agent.answer_relevance 指标: "
+                f"metric={metric}"
+            )
+        if "agent_run" not in targets:
+            raise EvaluationValidationError(
+                "context_policy 仅支持目标含 agent_run 的组合"
+                f"（线上运行）: targets={list(targets)}"
+            )
+        if not isinstance(rubric, str) or rubric != ANSWER_RELEVANCE_V3_RUBRIC:
+            raise EvaluationValidationError(
+                "携带 context_policy 时 judge_params.rubric 必须是冻结的新版规则"
+            )
 
     # ------------------------------------------------------------------
     # 列表 / 详情

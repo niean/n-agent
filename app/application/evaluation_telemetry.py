@@ -38,7 +38,7 @@ span 属性脱敏注入），不 import infrastructure/interfaces；存储访问
   metric_profile / mode / status；metric_profile 来自最多
   ``MAX_METRIC_PROFILES`` 个活跃定义版本注册表，未注册（或显式停用）的
   分组不导出，不自动产生无限时间序列。
-- ``nagent.evaluation.producer.*`` 五个累计高水位 Gauge 无标签（跨
+- ``nagent.evaluation.producer.*`` 累计高水位 Gauge 无标签（跨
   producer/counter epoch 汇总，覆盖率口径为"自当前 counter epoch 起"），
   与 24h 评分分子分列，不混算。
 - dataset_id/case_id/result_id/run_id/session_id/trace_id/模型任意名称/
@@ -180,8 +180,16 @@ _WINDOW_VALUE_MEASURES: tuple[str, ...] = (
     "numeric_sum", "numeric_count", "boolean_pass", "boolean_count",
 )
 WINDOW_MEASURES: tuple[str, ...] = _WINDOW_COUNT_MEASURES + _WINDOW_VALUE_MEASURES
+# 覆盖率计数字段集：T10 五字段 + T6 run_context 扩展观测维度
+# （spec-261214：状态四态、遗漏原因合计、未知遗漏计数、降级/省略/失败；
+# 与 evaluation_capture.CAPTURE_COUNTERS 对齐，无用户/运行 ID 标签）
 PRODUCER_MEASURES: tuple[str, ...] = (
     "eligible", "selected", "captured", "capture_error", "queue_full",
+    "run_context_complete", "run_context_empty", "run_context_partial",
+    "run_context_unavailable",
+    "run_context_omitted_budget", "run_context_omitted_policy",
+    "run_context_omitted_unverified", "run_context_unverified_unknown",
+    "run_context_degraded", "run_context_snapshot_omitted", "run_context_failed",
 )
 
 INSTRUMENT_WINDOW: dict[str, str] = {

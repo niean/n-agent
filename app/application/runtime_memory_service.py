@@ -503,6 +503,7 @@ class RuntimeMemoryService:
         session_id: str,
         enabled_override: list[str] | None = None,
         provider_slot: str | None = None,
+        segments_out: list | None = None,
     ) -> str:
         slots = tuple(enabled_override) if enabled_override is not None else self._enabled_slots
         decision = self._evaluate(
@@ -511,11 +512,24 @@ class RuntimeMemoryService:
             enabled_slots=slots,
         )
         if decision.verdict is not PolicyOutcome.ALLOW:
+            # deny 时不触达 provider，分段清空（无可靠分段 -> 上层整段舍弃）
+            if segments_out is not None:
+                segments_out.clear()
             return ""
         if self._external is None:
+            if segments_out is not None:
+                segments_out.clear()
             return ""
+        if segments_out is None:
+            # 关闭时沿用原调用，不传新增关键字
+            return self._external.prefetch_all(
+                query,
+                session_id=session_id,
+                enabled_override=enabled_override,
+            )
         return self._external.prefetch_all(
             query,
             session_id=session_id,
             enabled_override=enabled_override,
+            segments_out=segments_out,
         )

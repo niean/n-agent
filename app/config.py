@@ -384,6 +384,14 @@ class Settings(BaseSettings):
     # 默认 "dashboard"，显式空串 = 关闭会话评估；解析归一单一来源在
     # application evaluation_config，非法值启动 fail-fast）
     evaluation_session_source_allowlist: str = Field(default="dashboard")
+    # 线上评估 run_context 扩展总开关（B 类启动期 env-only，Dashboard 无
+    # 写入口；任务安全策略 A/B/C 三类中的 B 类）。同时约束采集端
+    # （ContextService/AgentGraph 候选收集与 capture 快照嵌入）与 Judge
+    # 外发（部署级授权读取函数）；关闭时不建立来源副本，快照维持原形，
+    # 已冻结 run_context 的快照外发按 redacted_evidence 跳过。按部署生效
+    # （重启后），不假定环境变量热加载。默认开启（2026-12-15 产品决策），
+    # 部署可用 N_AGENT_EVALUATION_RUN_CONTEXT_ENABLED=false 显式关闭。
+    evaluation_run_context_enabled: bool = Field(default=True)
 
     model_config = SettingsConfigDict(env_file=".env", env_prefix="N_AGENT_", extra="ignore")
 

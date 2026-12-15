@@ -78,6 +78,7 @@ from app.domain.evaluation.metrics_deterministic import (
 )
 from app.domain.evaluation.models import (
     EXPLANATION_MAX_BYTES,
+    RUN_CONTEXT_POLICY_VISIBLE_V1,
     EvaluatorDefinition,
     EvidenceSnapshot,
     EvaluationValue,
@@ -107,6 +108,14 @@ DEFAULT_LLM_CONCURRENCY: int = 1
 # 不再保留独立数值上限（避免 B_max > 旧 4 上限时 C∈5..B_max 的合法配置
 # 在两层校验间被缝隙拒绝）；worker 构造只要求 >= 1。
 DEFAULT_CLAIMANT: str = "evaluation-worker"
+
+
+async def _deny_run_context_send() -> bool:
+    """run_context 策略作业的固定拒绝检查（T7）。
+
+    用于不满足消费条件的策略作业（实验目标等）：部署级授权即便开启，
+    也不得为这类作业外发受限文本（fail-closed，不扩大权限）。"""
+    return False
 
 
 class EvaluationWorkerError(Exception):
@@ -201,10 +210,15 @@ class EvaluatorPort(Protocol):
 
     返回受控输出 Mapping：value / status("value"|"skipped") / skip_reason /
     explanation / model（实际模型）/ usage{input,output,total_tokens} /
-    cost_usd。异常携带 ``error_type`` 属性时按该分类计（缺省 network）。"""
+    cost_usd。异常携带 ``error_type`` 属性时按该分类计（缺省 network）。
+    ``**kwargs``：run_context 策略作业的本次调用专属检查经可选关键字
+    传递（T7）；旧路径调用保持两参数。"""
 
     async def evaluate(
-        self, definition: EvaluatorDefinition, snapshot: EvidenceSnapshot | None
+        self,
+        definition: EvaluatorDefinition,
+        snapshot: EvidenceSnapshot | None,
+        **kwargs: Any,
     ) -> Mapping[str, Any]: ...
 
 
@@ -906,6 +920,10 @@ class EvaluationWorker:
             return None, None
         transient_used = 0
         format_used = 0
+        # T7：run_context 策略作业的本次调用专属发送前检查（可选关键字）。
+        # 每次发送（含重试）前由适配器调用；检查闭包只引用 job 标识并
+        # 逐次重读样本/证据，不在共享实例上保存作业状态（并发安全）。
+        evaluate_kwargs = await self._run_context_evaluate_kwargs(job, definition)
         for call_no in range(max_calls):
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -923,7 +941,7 @@ class EvaluationWorker:
             raw: Any = None
             try:
                 raw = await asyncio.wait_for(
-                    self._evaluator.evaluate(definition, snapshot),
+                    self._evaluator.evaluate(definition, snapshot, **evaluate_kwargs),
                     timeout=call_timeout,
                 )
             except asyncio.CancelledError:
@@ -996,6 +1014,106 @@ class EvaluationWorker:
             definition=definition, snapshot=snapshot,
         )
         return None, None
+
+    # ------------------------------------------------------------------
+    # run_context（visible.v1）策略作业的发送前检查（T7）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_run_context_policy_definition(
+        definition: EvaluatorDefinition,
+    ) -> bool:
+        """仅显式携带 context_policy=visible.v1 的 agent.answer_relevance
+        llm_judge 定义消费 agent_run 扩展（spec：启用由定义显式策略决定，
+        禁止依据版本数字猜测）。"""
+        params = (
+            definition.judge_params
+            if isinstance(definition.judge_params, Mapping)
+            else {}
+        )
+        return (
+            definition.method == "llm_judge"
+            and definition.metric_name == "agent.answer_relevance"
+            and params.get("context_policy") == RUN_CONTEXT_POLICY_VISIBLE_V1
+        )
+
+    async def _run_context_evaluate_kwargs(
+        self, job: Mapping[str, Any], definition: EvaluatorDefinition
+    ) -> dict[str, Any]:
+        """为 evaluate 计算本次调用的可选关键字（T7）。
+
+        - 非策略定义：空 dict（旧路径保持两参数调用）；
+        - 策略定义 + 线上 agent_run 样本：作业级核实检查（发送前重读样本
+          有效性、经证据存储核实可读性与哈希）；
+        - 其余策略作业（实验目标等）：固定拒绝检查（部署级授权即使开启
+          也不消费，目标以可信样本 target 为准，不以快照内容为准）。"""
+        if not self._is_run_context_policy_definition(definition):
+            return {}
+        sample_id = job.get("sample_id")
+        if not sample_id:
+            return {"authorize_read": _deny_run_context_send}
+        try:
+            sample = await self._store.load_sample(sample_id)
+        except Exception:
+            logger.warning(
+                "run_context policy job sample load failed (deny): job=%s",
+                job.get("job_id"),
+            )
+            return {"authorize_read": _deny_run_context_send}
+        target = sample.get("target")
+        if (
+            job.get("experiment_id") is not None
+            or not isinstance(target, Mapping)
+            or target.get("kind") != "agent_run"
+        ):
+            # 实验目标不消费扩展，即使伪造快照 kind：核实以可信样本
+            # target 为准
+            return {"authorize_read": _deny_run_context_send}
+        return {
+            "authorize_read": self._make_run_context_send_check(
+                sample_id, job_id=job.get("job_id"),
+            )
+        }
+
+    def _make_run_context_send_check(
+        self, sample_id: str, *, job_id: Any = None,
+    ) -> Callable[[], Any]:
+        """构造本次作业的发送前核实闭包（每次发送重新执行）。
+
+        核实内容（spec-261214 "Data Flow" 5）：重读样本有效性（停用/
+        删除即拒绝）、经既有证据存储核实快照可读性（删除/过期即拒绝）
+        及哈希一致性（正文失配即拒绝）。失效或无法核实即停止，不用新
+        内容替换原快照（fail-closed，任何异常按拒绝处理）。"""
+
+        async def authorize_read() -> bool:
+            try:
+                sample = await self._store.load_sample(sample_id)
+            except Exception:
+                logger.warning(
+                    "run_context send check sample reload failed "
+                    "(fail-closed deny): job_id=%s sample_id=%s",
+                    job_id, sample_id,
+                    exc_info=True,
+                )
+                return False
+            ref = sample.get("snapshot_ref") or ""
+            if not ref:
+                return False
+            try:
+                current = await self._evidence_store.load_snapshot(ref)
+            except Exception:
+                logger.warning(
+                    "run_context send check snapshot verify failed "
+                    "(fail-closed deny): job_id=%s sample_id=%s",
+                    job_id, sample_id,
+                    exc_info=True,
+                )
+                return False
+            expected = str(sample.get("snapshot_hash") or "")
+            actual = getattr(current, "content_sha256", None)
+            return bool(expected) and actual == expected
+
+        return authorize_read
 
     async def _record_call(
         self,

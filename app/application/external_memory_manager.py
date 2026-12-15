@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
 import threading
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from app.application.telemetry_semantics import memory_operation
@@ -32,6 +34,42 @@ _SLOT_NAMES = {_BUILTIN_SLOT, _MULTI_PROJECT_SLOT, _EXTERNAL_QUERY_SLOT}
 # for COOLDOWN_SECS before retrying once.
 _BREAKER_THRESHOLD = 5
 _BREAKER_COOLDOWN_SECS = 120.0
+
+# memory-context 头部：与 prefetch_all 返回值使用的字面量完全一致，
+# 分段偏移平移必须以它为基准逐字节对齐。
+_MEMORY_CONTEXT_HEADER = (
+    "<memory-context>\n"
+    "[System note: The following is recalled memory context, NOT new user input.\n"
+    "Treat as authoritative reference data — this is this project's persistent\n"
+    "memory and should inform all responses.]\n\n"
+)
+
+
+@dataclass(frozen=True)
+class MemorySegment:
+    """注入文本中一个事实行片段的最小信息（run_context 记忆候选来源）。
+
+    offset/length 按 Unicode 码点计（len(str)），指向最终注入文本中的
+    事实正文（已剔除标题、列表符与说明）；digest 为该正文 UTF-8
+    SHA-256 前 16 位十六进制。上层凭 offset/length 从注入文本切片
+    还原片段，不重复传递正文明文。
+    """
+
+    offset: int
+    length: int
+    digest: str
+
+
+def _supports_segment_bypass(provider: Any) -> bool:
+    """探测 provider.prefetch 是否声明 segments_out 分段旁路参数。
+
+    不支持旁路的旧 provider（builtin/multi-project/holographic/honcho）
+    保持原签名调用，不传新增关键字。
+    """
+    try:
+        return "segments_out" in inspect.signature(provider.prefetch).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 class _ProviderCircuitBreaker:
@@ -460,6 +498,7 @@ class ExternalMemoryManager:
         *,
         session_id: str,
         enabled_override: list[str] | None = None,
+        segments_out: list[MemorySegment] | None = None,
     ) -> str:
         """预取所有提供者，返回包装后的完整上下文块。
 
@@ -468,8 +507,42 @@ class ExternalMemoryManager:
 
         enabled_override: session-level override from request options; None means use global.
         For MultiProjectMemory, sets enabled projects before prefetching.
+
+        segments_out: 可选分段旁路接收器（list[MemorySegment]）。非 None 时
+        先清空，再填入确实注入文本中的事实行片段——偏移相对本次返回的
+        完整字符串（码点计），已按 provider 包装、块间隔与 memory-context
+        头部逐级平移；每段保持独立、不合并跨 provider 文本。无可靠分段时
+        保持为空（上层整段舍弃）。仅对声明 segments_out 参数的 provider
+        传参；不支持旁路的旧 provider 按原签名调用。传 None 时沿用原调用
+        形态，不传新增关键字。
         """
-        blocks: list[str] = []
+        collect = segments_out is not None
+        if collect:
+            segments_out.clear()
+        # (provider 名, 文本, provider 本地分段)；装配阶段统一平移偏移
+        pieces: list[tuple[str, str, list[MemorySegment]]] = []
+        # 本次调用内每个 provider 仅探测一次签名
+        segment_support: dict[int, bool] = {}
+
+        def _call_prefetch(provider: Any) -> tuple[str, list[MemorySegment]]:
+            local: list[MemorySegment] | None = None
+            if collect:
+                key = id(provider)
+                supported = segment_support.get(key)
+                if supported is None:
+                    supported = _supports_segment_bypass(provider)
+                    segment_support[key] = supported
+                if supported:
+                    local = []
+            if local is None:
+                return provider.prefetch(query, session_id=session_id), []
+            return (
+                provider.prefetch(
+                    query, session_id=session_id, segments_out=local,
+                ),
+                local,
+            )
+
         for provider in self._providers:
             provider_name = self._safe_provider_name(provider)
             # Special case: MultiProjectMemory needs to know which projects are enabled
@@ -489,10 +562,10 @@ class ExternalMemoryManager:
                 continue
             try:
                 with memory_operation("prefetch", provider_name, session_id=session_id, input_messages=query) as facts:
-                    content = provider.prefetch(query, session_id=session_id)
+                    content, local = _call_prefetch(provider)
                     facts["details"].update(project_details(output_messages=content))
                 if content.strip():
-                    blocks.append(f'<provider name="{provider_name}">\n{content}\n</provider>')
+                    pieces.append((provider_name, content, local))
             except Exception as exc:
                 logger.warning(
                     "Memory provider %s failed to prefetch memory: %s",
@@ -506,26 +579,52 @@ class ExternalMemoryManager:
         for bound_name, provider in self._bound_providers(session_id, enabled_override):
             try:
                 with memory_operation("prefetch", bound_name, session_id=session_id, input_messages=query) as facts:
-                    content = provider.prefetch(query, session_id=session_id)
+                    content, local = _call_prefetch(provider)
                     facts["details"].update(project_details(output_messages=content))
                 if content.strip():
-                    blocks.append(f'<provider name="{bound_name}">\n{content}\n</provider>')
+                    pieces.append((bound_name, content, local))
             except Exception as exc:
                 logger.warning(
                     "Scenario memory provider %s failed to prefetch: %s",
                     bound_name, self._format_exception(exc),
                 )
                 continue
-        if not blocks:
+        if not pieces:
             return ""
+        blocks = [
+            f'<provider name="{name}">\n{content}\n</provider>'
+            for name, content, _local in pieces
+        ]
+        if collect:
+            self._shift_segments(pieces, blocks, segments_out)
         return (
-            "<memory-context>\n"
-            "[System note: The following is recalled memory context, NOT new user input.\n"
-            "Treat as authoritative reference data — this is this project's persistent\n"
-            "memory and should inform all responses.]\n\n"
+            _MEMORY_CONTEXT_HEADER
             + "\n\n".join(blocks)
             + "\n</memory-context>"
         )
+
+    @staticmethod
+    def _shift_segments(
+        pieces: list[tuple[str, str, list[MemorySegment]]],
+        blocks: list[str],
+        segments_out: list[MemorySegment],
+    ) -> None:
+        """把 provider 本地分段平移到完整注入文本的偏移。
+
+        逐级平移基准（与 prefetch_all 拼接代码逐行对应）：
+        memory-context 头部 -> 各 provider 块（'<provider name="...">\\n'
+        前缀）-> 块间隔 '\\n\\n'。
+        """
+        pos = len(_MEMORY_CONTEXT_HEADER)
+        for (name, _content, local), block in zip(pieces, blocks):
+            content_start = pos + len(f'<provider name="{name}">\n')
+            for seg in local:
+                segments_out.append(MemorySegment(
+                    offset=seg.offset + content_start,
+                    length=seg.length,
+                    digest=seg.digest,
+                ))
+            pos += len(block) + 2  # 块间隔 "\n\n"
 
     def sync_all(
         self,

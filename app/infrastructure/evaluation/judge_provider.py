@@ -72,7 +72,9 @@ EvaluationWorker 透传落库到结果行（self_judge → provenance=self_judge
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import logging
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -81,11 +83,19 @@ from typing import Any, Awaitable, Callable, Mapping
 import httpx
 
 from app.domain.evaluation.models import (
+    RUN_CONTEXT_POLICY_VISIBLE_V1,
     EvidenceSnapshot,
     EvaluatorDefinition,
     canonical_json_bytes,
 )
+from app.domain.evaluation.run_context import (
+    RunContextItem,
+    RunContextValidationError,
+    run_context_from_content,
+)
 from app.domain.evaluation.state import SkipReason
+
+logger = logging.getLogger(__name__)
 
 # token 上限（plan T7）：输入 12000 / 默认输出 1000（忠实度逐声明输出 256000）
 INPUT_TOKEN_LIMIT: int = 12000
@@ -328,6 +338,60 @@ def _skip(skip_reason: SkipReason, explanation: str) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# run_context（visible.v1）消费（plan T7 / spec-261214"评分契约与兼容性"）
+# ---------------------------------------------------------------------------
+
+# 异常封口（spec-261214 "Error Handling 与隐私"）：上下文参与判分时，
+# 解析/引用校验/传输异常消息可能携带模型生成字符串（悬空引用回显、
+# 非法字段 repr 等），一律转换为固定错误码向外抛出；新异常在 except
+# 块外 raise，不带 cause/context 原链。分类、退避与 usage/model 附加
+# 行为保持不变。
+_SEALED_FORMAT_MESSAGE = "judge 输出未通过契约校验（固定码: judge_output_invalid）"
+_SEALED_TRANSPORT_MESSAGES: dict[str, str] = {
+    "network": "judge 传输失败（固定码: judge_transport_error）",
+    "timeout": "judge 请求超时（固定码: judge_timeout）",
+    "rate_limit": "judge 触发限流（固定码: judge_rate_limited）",
+}
+_SEALED_TRANSPORT_DEFAULT = "judge 传输失败（固定码: judge_transport_error）"
+
+# 上下文参与时的本地固定解释（按分值生成，不持久化模型自由解释）
+_RUN_CONTEXT_VALUE_EXPLANATIONS: dict[float, str] = {
+    1: "回答明确回应了请求所指的对象与属性（结合可见运行上下文判定）",
+    0.5: "回答涉及所问属性，但对象或完整性存疑（结合可见运行上下文判定）",
+    0: "回答与请求无关（结合可见运行上下文判定）",
+}
+_RUN_CONTEXT_EXPLANATION_FALLBACK = (
+    "Judge 已按三态分值返回（结合可见运行上下文判定）"
+)
+
+
+def _run_context_item_payload(item: RunContextItem, status: str) -> dict[str, Any]:
+    """单条目槽 content 载荷：状态、来源、序号、可选时间、正文；tool 条目
+    另带 tool_name/field_path（spec-261214：工具项同时带名称与路径）。"""
+    payload: dict[str, Any] = {
+        "status": status,
+        "kind": item.kind,
+        "position": item.position,
+        "text": item.text,
+    }
+    if item.observed_at is not None:
+        payload["observed_at"] = item.observed_at
+    if item.kind == "tool":
+        payload["tool_name"] = item.tool_name
+        payload["field_path"] = item.field_path
+    return payload
+
+
+def _run_context_fixed_explanation(
+    value: float, status: str, items: tuple[RunContextItem, ...]
+) -> str:
+    """本地按分值生成的固定解释 + 受控来源类型（低基数枚举）。"""
+    base = _RUN_CONTEXT_VALUE_EXPLANATIONS.get(value, _RUN_CONTEXT_EXPLANATION_FALLBACK)
+    kinds = ",".join(sorted({item.kind for item in items}))
+    return f"{base}；上下文状态: {status}；来源类型: {kinds}"
+
+
 class LLMJudgeEvaluator:
     """单指标 LLM Judge 适配器（Domain ``Evaluator`` 端口实现）。
 
@@ -350,6 +414,12 @@ class LLMJudgeEvaluator:
         default_supply_resolver: Callable[
             [], Awaitable[JudgeSupplyOverride | None]
         ] | None = None,
+        run_context_authorized: (
+            Callable[[], Awaitable[bool]] | None
+        ) = None,
+        tool_path_allowed: (
+            Callable[[str, str], Any]  # 同步或异步谓词（bool / awaitable bool）
+        ) | None = None,
     ) -> None:
         if metric_name not in _RUBRICS:
             raise ValueError(
@@ -383,6 +453,16 @@ class LLMJudgeEvaluator:
         # 构造 env 基线）。解析结果只存局部变量，不写实例状态（并发
         # evaluate 间隔离）；resolver 异常不在此捕获，由组合根统一包装。
         self._default_supply_resolver = default_supply_resolver
+        # run_context（visible.v1）授权来源（组合根注入，plan T7/T9）：
+        # - run_context_authorized：部署级授权读取（异步），None = 默认拒绝
+        #   （fail-closed，未接线时不外发受限文本）；
+        # - tool_path_allowed：(tool_name, field_path) 许可谓词，None = 默认
+        #   拒绝（工具字段白名单，初始集为空）。
+        # 两者为部署级静态来源；作业级检查（样本/证据核实）由 worker 经
+        # evaluate 的可选关键字逐次传递，与部署级授权按 AND 组合（作业级
+        # 检查不得越过部署级授权）；实例不保存任何作业状态（并发安全）。
+        self._run_context_authorized = run_context_authorized
+        self._tool_path_allowed = tool_path_allowed
 
     @property
     def _rubric(self) -> str:
@@ -403,7 +483,12 @@ class LLMJudgeEvaluator:
     # ------------------------------------------------------------------
 
     async def evaluate(
-        self, definition: EvaluatorDefinition, snapshot: EvidenceSnapshot | None
+        self,
+        definition: EvaluatorDefinition,
+        snapshot: EvidenceSnapshot | None,
+        *,
+        authorize_read: Callable[[], Awaitable[bool]] | None = None,
+        tool_path_allowed: Callable[[str, str], Any] | None = None,
     ) -> Mapping[str, Any]:
         if definition.method != "llm_judge":
             raise JudgePermanentError(
@@ -476,6 +561,129 @@ class LLMJudgeEvaluator:
                 self_judge=self_judge,
                 resolved_model=resolved_model,
             )
+        # ------------------------------------------------------------------
+        # run_context（visible.v1）消费（plan T7，spec-261214 决策表）。
+        # 仅显式携带 context_policy=visible.v1 的 agent.answer_relevance
+        # 消费扩展；旧定义/其他指标完全忽略（含格式错误的扩展）。供方层
+        # 与 worker 侧 _is_run_context_policy_definition 同条件收口：非法
+        # 构造定义（其他指标 + visible.v1）即使绕过 admin 白名单到达此
+        # 处，扩展也完全忽略，不进入任何消费路径。决策
+        # 次序：旧准入与基础槽短路（上方）→ 扩展解析（非法 →
+        # evidence_missing）→ complete/partial 追加槽 → 授权与工具路径
+        # 检查（撤权 → redacted_evidence）→ token 估算（超 →
+        # evidence_oversized）→ 发送。
+        # ------------------------------------------------------------------
+        run_context_items: tuple[RunContextItem, ...] | None = None
+        run_context_status: str | None = None
+        judge_params = (
+            definition.judge_params
+            if isinstance(definition.judge_params, Mapping)
+            else {}
+        )
+        if (
+            self.metric_name == "agent.answer_relevance"
+            and judge_params.get("context_policy") == RUN_CONTEXT_POLICY_VISIBLE_V1
+        ):
+            if "run_context" not in content:
+                # 旧快照缺键合法：沿用原用户槽，不补默认值
+                pass
+            else:
+                try:
+                    run_context = run_context_from_content(content)
+                except RunContextValidationError:
+                    # 未知格式/非法计数/重复序号/标记矛盾：不调用模型，
+                    # 只记原因码（固定解释，不回显畸形数据原文）
+                    return _skip(
+                        SkipReason.evidence_missing,
+                        "快照 run_context 校验未通过（固定码: run_context_invalid）",
+                    )
+                if run_context is not None and run_context.items:
+                    # complete/partial：在既有槽后按条目追加；empty/
+                    # unavailable 无条目，自然沿用原用户槽
+                    for item in run_context.items:
+                        slots.append(
+                            _evidence_slot(
+                                "run_context",
+                                canonical_json_bytes(
+                                    _run_context_item_payload(
+                                        item, run_context.status
+                                    )
+                                ).decode("utf-8"),
+                                len(slots),
+                            )
+                        )
+                    run_context_items = run_context.items
+                    run_context_status = run_context.status
+        if run_context_items is not None:
+            # 发送前授权检查（spec：外发开关关闭 → redacted_evidence，禁止
+            # 静默换输入重放）。授权来源组合（AND，各来源均须通过）：
+            # 构造注入的部署级授权读取（None = 默认拒绝）与 worker 经可选
+            # 关键字传入的作业级核实（样本/证据）；任一未通过或核实异常即
+            # fail-closed 整单跳过。
+            authorized = False
+            if self._run_context_authorized is not None:
+                try:
+                    authorized = bool(await self._run_context_authorized())
+                except Exception:
+                    logger.warning(
+                        "run_context authorization check failed; fail-closed "
+                        "(deployment-level)",
+                        exc_info=True,
+                    )
+                    authorized = False
+                if not authorized:
+                    logger.debug(
+                        "run_context send denied (deployment-level authorization)"
+                    )
+            if authorized and authorize_read is not None:
+                try:
+                    authorized = bool(await authorize_read())
+                except Exception:
+                    logger.warning(
+                        "run_context authorization check failed; fail-closed "
+                        "(job-level)",
+                        exc_info=True,
+                    )
+                    authorized = False
+                if not authorized:
+                    logger.debug(
+                        "run_context send denied (job-level authorization)"
+                    )
+            if not authorized:
+                return _skip(
+                    SkipReason.redacted_evidence,
+                    "发送前授权核实未通过，不外发运行上下文（固定码: run_context_unauthorized）",
+                )
+            tool_source = (
+                tool_path_allowed
+                if tool_path_allowed is not None
+                else self._tool_path_allowed
+            )
+            for item in run_context_items:
+                if item.kind != "tool":
+                    continue
+                permitted = False
+                if tool_source is not None:
+                    try:
+                        verdict = tool_source(item.tool_name, item.field_path)
+                        if inspect.isawaitable(verdict):
+                            verdict = await verdict
+                        permitted = bool(verdict)
+                    except Exception:
+                        logger.warning(
+                            "run_context authorization check failed; fail-closed "
+                            "(tool path predicate)",
+                            exc_info=True,
+                        )
+                        permitted = False
+                if not permitted:
+                    logger.debug(
+                        "run_context send denied (tool path predicate)"
+                    )
+                    return _skip(
+                        SkipReason.redacted_evidence,
+                        "工具字段回放许可未获准，不外发运行上下文（固定码: run_context_tool_unauthorized）",
+                    )
         judge_temperature = definition.judge_params.get("temperature", 0)
         if (
             isinstance(judge_temperature, bool)
@@ -532,14 +740,46 @@ class LLMJudgeEvaluator:
         else:
             call_base_url = self._base_url
             call_api_key = self._api_key
-        usage, actual_model, payload = await self._call_judge(
-            system_text, user_text,
-            model=resolved_model,
-            temperature=float(judge_temperature),
-            base_url=call_base_url,
-            api_key=call_api_key,
-        )
+        usage: dict[str, Any] | None = None
+        actual_model: str | None = None
+        payload: dict[str, Any] | None = None
+        if run_context_items is None:
+            usage, actual_model, payload = await self._call_judge(
+                system_text, user_text,
+                model=resolved_model,
+                temperature=float(judge_temperature),
+                base_url=call_base_url,
+                api_key=call_api_key,
+            )
+        else:
+            # 上下文参与：传输错误同样封口（消息可能携带 URL/网络细节），
+            # 分类与退避指示保持不变；新异常在 except 块外 raise，
+            # 不携带 cause/context 原链。
+            transport_error: JudgeTransientError | None = None
+            try:
+                usage, actual_model, payload = await self._call_judge(
+                    system_text, user_text,
+                    model=resolved_model,
+                    temperature=float(judge_temperature),
+                    base_url=call_base_url,
+                    api_key=call_api_key,
+                )
+            except JudgeTransientError as exc:
+                transport_error = JudgeTransientError(
+                    _SEALED_TRANSPORT_MESSAGES.get(
+                        exc.error_type, _SEALED_TRANSPORT_DEFAULT
+                    ),
+                    error_type=exc.error_type,
+                    retry_after=exc.retry_after,
+                )
+            if transport_error is not None:
+                raise transport_error
         valid_ids = {slot["evidence_id"] for slot in slots}
+        value: float | None = None
+        reason: str = ""
+        refs: list[str] = []
+        sealed_format: JudgeFormatError | None = None
+        no_claims: _NoClaimsSignal | None = None
         try:
             if self.metric_name == "agent.answer_faithfulness":
                 value, reason, refs = self._parse_claims(
@@ -570,16 +810,36 @@ class LLMJudgeEvaluator:
         except JudgeFormatError as exc:
             # #27：解析失败也保留本次调用的 usage 与实际模型——格式错误
             # 同样是真实 LLM 调用，费用结算需要完整 attempt 行
-            if exc.usage is None:
-                exc.usage = usage
-            if exc.model is None:
-                exc.model = actual_model
-            raise
+            exc_usage = exc.usage if exc.usage is not None else usage
+            exc_model = exc.model if exc.model is not None else actual_model
+            if run_context_items is None:
+                # 旧路径保持原样（消息含明细、原样重抛）
+                if exc.usage is None:
+                    exc.usage = exc_usage
+                if exc.model is None:
+                    exc.model = exc_model
+                raise
+            # 上下文参与：转换为固定错误码（不携带模型生成字符串），
+            # 分类与 usage/model 附加行为保留；在 except 块外抛出新异常，
+            # 不携带 cause/context 原链
+            sealed_format = JudgeFormatError(
+                _SEALED_FORMAT_MESSAGE, usage=exc_usage, model=exc_model
+            )
         except _NoClaimsSignal as signal:
             # 无声明按定义为 skipped（spec 8），不是数值 0
+            no_claims = signal
+        if sealed_format is not None:
+            raise sealed_format
+        if no_claims is not None:
             return _skip(
                 SkipReason.not_applicable,
-                signal.reason or "回答未作出可评估声明",
+                no_claims.reason or "回答未作出可评估声明",
+            )
+        if run_context_items is not None:
+            # 上下文参与判分只持久化本地按分值生成的固定解释与受控来源
+            # 类型，不持久化模型自由解释（spec-261214 隐私约束）
+            reason = _run_context_fixed_explanation(
+                value, run_context_status, run_context_items
             )
         return self._value_result(
             value=value,
@@ -591,6 +851,14 @@ class LLMJudgeEvaluator:
             resolved_model=resolved_model,
             judge_supply_source=(
                 "provider" if supply_snapshot is not None else "env"
+            ),
+            run_context_meta=(
+                {
+                    "status": run_context_status,
+                    "kinds": sorted({item.kind for item in run_context_items}),
+                }
+                if run_context_items is not None
+                else None
             ),
         )
 
@@ -1078,6 +1346,7 @@ class LLMJudgeEvaluator:
         self_judge: bool,
         resolved_model: str,
         judge_supply_source: str | None = None,
+        run_context_meta: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         provenance: dict[str, Any] = {
             "self_judge": self_judge,
@@ -1088,6 +1357,10 @@ class LLMJudgeEvaluator:
         # "env"）；本地 skipped/确定性 value 未发起请求，保持既有 provenance
         if judge_supply_source is not None:
             provenance["judge_supply_source"] = judge_supply_source
+        # run_context 消费（T7）：仅携带受控枚举（状态、来源类型），不含
+        # 自由文本或可逆标识
+        if run_context_meta is not None:
+            provenance["run_context"] = dict(run_context_meta)
         return {
             "status": "value",
             "value": value,

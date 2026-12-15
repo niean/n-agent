@@ -1308,7 +1308,7 @@ class _EvaluationJudgeDispatch:
         self._by_metric = by_metric
         self._configuration_fingerprint = configuration_fingerprint
 
-    async def evaluate(self, definition: Any, snapshot: Any) -> Any:
+    async def evaluate(self, definition: Any, snapshot: Any, **kwargs: Any) -> Any:
         expected = snapshot.content.get("execution_fingerprint") if snapshot is not None else None
         if expected and self._configuration_fingerprint is not None:
             if expected != await self._configuration_fingerprint():
@@ -1325,7 +1325,9 @@ class _EvaluationJudgeDispatch:
             )
         if metric_name != definition.metric_name:
             definition = replace(definition, metric_name=metric_name)
-        return await evaluator.evaluate(definition, snapshot)
+        # kwargs：worker 为 run_context 策略作业提供的本次调用专属检查
+        # （T7，可选关键字透传；旧路径无 kwargs 保持两参数调用）
+        return await evaluator.evaluate(definition, snapshot, **kwargs)
 
     async def aclose(self) -> None:
         """关闭全部底层 Judge HTTP 客户端（组合根生命周期收口）。"""
@@ -1476,6 +1478,11 @@ def build_application_services(
     evaluation_gauge_holder: Any = None
     evaluation_langfuse_sink: Any = None
     evidence_store: Any = None
+    # run_context（spec-261214 T9）共享装配值：评估子域未装配时保持
+    # None，业务链路（AgentGraphRunner/ContextService）不引用未初始化
+    # 变量（脱敏器与收集器仅在子域分支内创建）
+    _evaluation_redactor: Any = None
+    _run_context_collector: Any = None
     if settings.evaluation_enabled:
         from app.application.evaluation_config import EvaluationConfigService
         from app.application.evaluation_deletion import EvaluationDeletionService
@@ -1573,9 +1580,34 @@ def build_application_services(
         # capture 内建凭据形态正则保留为第二层（快照期兜底，覆盖
         # LogSanitizer 固定规则之外的凭据形态），分工明确不漂移
         from app.application.evaluation_capture import EvaluationCaptureService
+        from app.application.run_context_projection import (
+            TOOL_RESULT_FIELD_ALLOWLIST,
+        )
         from app.infrastructure.observability.logging import LogSanitizer
 
         _evaluation_redactor = LogSanitizer().sanitize
+
+        # run_context 部署级单一授权来源（spec-261214 T9）：B 类开关读
+        # 当前 settings 值（B 类按部署生效，不假定环境变量热加载；闭包
+        # 逐次读取，Judge 每次发送前重新执行，测试以可变授权读取器模拟
+        # 在途撤权）。采集端与 Judge 外发共用同一闭包（授权来源单一）；
+        # 关闭即拒绝（fail-closed），来源拒绝/捕获关闭/记忆禁读均不扩大
+        # 权限。发送前作业级核实由 worker 承担（T7），组合根只提供部署级
+        # 来源（finalize 再查授权由 Judge 侧每次 evaluate 重读本闭包完成）。
+        async def _evaluation_run_context_authorized() -> bool:
+            return bool(settings.evaluation_run_context_enabled)
+
+        # 工具字段许可谓词（fail-closed）：生产组合根不注册任何工具
+        # （TOOL_RESULT_FIELD_ALLOWLIST 保持空），空白名单对任意
+        # (tool_name, field_path) 一律拒绝。
+        def _evaluation_tool_path_allowed(
+            tool_name: str, field_path: str
+        ) -> bool:
+            return (
+                tool_name in TOOL_RESULT_FIELD_ALLOWLIST
+                and field_path
+                in TOOL_RESULT_FIELD_ALLOWLIST.get(tool_name, ())
+            )
 
         evaluation_capture = EvaluationCaptureService(
             policy_provider=lambda: _evaluation_capture_policy(
@@ -1585,7 +1617,18 @@ def build_application_services(
             evaluation_service=evaluation_ledger_service,
             queue_maxsize=settings.evaluation_capture_queue_maxsize,
             redactor=_evaluation_redactor,
+            run_context_enabled=settings.evaluation_run_context_enabled,
         )
+        # run_context 候选收集器（T4/T5）：仅开关开启时创建（关闭零开销，
+        # 不建收集器/作用域），AgentGraphRunner 与 ContextService 共享同
+        # 一实例；运行作用域由 capture.capture_agent_run 结合当前捕获策略
+        # 与来源白名单按既有检查创建。
+        if settings.evaluation_run_context_enabled:
+            from app.application.run_context_projection import (
+                RunContextCandidateCollector,
+            )
+
+            _run_context_collector = RunContextCandidateCollector()
         # #28：本地 producer 捕获计数持久化——重启不归零 + counter epoch
         # 稳定（Gauge 覆盖率口径跨重启一致）；仅 evaluation 启用时装配
         from app.application.evaluation_capture import (
@@ -1690,6 +1733,8 @@ def build_application_services(
                 model=settings.evaluation_judge_provider_model,
                 timeout_seconds=settings.evaluation_judge_timeout_seconds,
                 default_supply_resolver=_evaluation_default_judge_supply,
+                run_context_authorized=_evaluation_run_context_authorized,
+                tool_path_allowed=_evaluation_tool_path_allowed,
             )
             for metric, factory in JUDGE_EVALUATOR_FACTORIES.items()
         }
@@ -2465,6 +2510,16 @@ def build_application_services(
         telemetry=telemetry,
         agent_run_service=agent_run_service,
         evaluation_capture=evaluation_capture,
+        # run_context 采集（spec-261214 T9）：B 类开关 + 评估子域装配双
+        # 条件；关闭时不建收集器/作用域（零开销），已冻结有槽内容不得
+        # 降级外发（外发授权由 Judge 部署级来源承担）。开关开启时
+        # ContextService 与 AgentGraphRunner 共享收集器与评估脱敏器。
+        run_context_enabled=bool(
+            settings.evaluation_run_context_enabled
+            and evaluation_capture is not None
+        ),
+        run_context_collector=_run_context_collector,
+        run_context_redactor=_evaluation_redactor,
     )
     session_service = SessionService(
         memory_store,

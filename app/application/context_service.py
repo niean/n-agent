@@ -16,6 +16,10 @@ from app.application.policy_projections import (
 from app.application.prompt_builder import build_system_prompt
 from app.application.runtime_memory_service import RuntimeMemoryService
 from app.application.policy_snapshot import RunPolicySnapshot
+from app.application.run_context_projection import (
+    RunContextCandidateCollector,
+    RunContextHistoryEntry,
+)
 from app.application.tool_service import ToolService
 from app.application.telemetry_semantics import NoopTelemetry
 from app.domain.agent import AgentState, RunStatus
@@ -59,6 +63,7 @@ class ContextService:
         browser_guidance: str | None = None,
         artifact_guidance: str | None = None,
         telemetry: "SemanticsTelemetry | None" = None,
+        run_context_collector: "RunContextCandidateCollector | None" = None,
     ):
         self.memory_store = memory_store
         self.tool_service = tool_service
@@ -72,6 +77,14 @@ class ContextService:
         self._browser_guidance = browser_guidance
         self._artifact_guidance = artifact_guidance
         self._telemetry = telemetry if telemetry is not None else NoopTelemetry()
+        # run_context 临时收集器（T4，可选）：由可信调用方注入并建立
+        # run 作用域；None 时完全保持旧行为，不传 segments_out、不登记。
+        self._run_context_collector = run_context_collector
+
+    @property
+    def run_context_collector(self) -> "RunContextCandidateCollector | None":
+        """T4 收集器只读访问（T5 AgentGraphRunner 共享同一实例）。"""
+        return self._run_context_collector
 
     # ------------------------------------------------------------------
     # Engine config extraction (for ContextPolicy request)
@@ -277,6 +290,7 @@ class ContextService:
             *[_message_to_provider(message) for message in context_messages],
             *state.input_messages,
         ]
+        self._register_run_context_history(state, context_messages)
         state.summary = summary.summary if summary else ""
         state.run_status = RunStatus.RUNNING
         return state
@@ -361,6 +375,7 @@ class ContextService:
         if not state.persist_messages:
             state.summary = next_summary
             state.working_messages = leading_system + result.messages
+            self._refresh_run_context_history(state)
             return state
 
         summary_message = ConversationMessage(
@@ -411,6 +426,7 @@ class ContextService:
 
         state.summary = next_summary
         state.working_messages = leading_system + result.messages
+        self._refresh_run_context_history(state)
 
         if (
             self.usage_service is not None
@@ -466,6 +482,8 @@ class ContextService:
         """
         if not self.external_memory_manager or not state.working_messages:
             return state.working_messages
+        # 压缩或工具循环重建 working_messages 后，先对齐历史候选下标
+        self._refresh_run_context_history(state)
 
         last_idx = next(
             (
@@ -482,12 +500,18 @@ class ContextService:
         last_msg = state.working_messages[last_idx]
         api_messages = state.working_messages.copy()
         enabled_override: list[str] | None = state.run_options.get("external_memory_enabled")
+        collector = self._run_context_collector
+        segments: list[Any] = []
         if state.external_memory_context is None:
             query_text = extract_text(last_msg["content"])
+            read_kwargs: dict[str, Any] = {
+                "session_id": state.session_id,
+                "enabled_override": enabled_override,
+            }
+            if collector is not None:
+                read_kwargs["segments_out"] = segments
             state.external_memory_context = self._runtime_memory.read_external_if_allowed(
-                query_text,
-                session_id=state.session_id,
-                enabled_override=enabled_override,
+                query_text, **read_kwargs,
             )
         if state.external_memory_context:
             last_msg_copy = last_msg.copy()
@@ -496,6 +520,22 @@ class ContextService:
                 state.external_memory_context + "\n\n",
             )
             api_messages[last_idx] = last_msg_copy
+            # 实际注入处登记/平移记忆候选（收集器未注入或未建立
+            # run 作用域时为收集器内部 no-op）；采集点局部隔离
+            # （对齐 agent_graph 采集点契约），故障不中断业务运行
+            if collector is not None:
+                try:
+                    collector.note_memory_injection(
+                        state.run_id,
+                        state.external_memory_context,
+                        last_idx,
+                        segments,
+                    )
+                except Exception:
+                    logger.warning(
+                        "run_context memory injection note failed; skipped",
+                        exc_info=True,
+                    )
         return api_messages
 
     def build_provider_context(self, state: AgentState, options: dict[str, Any]) -> ProviderContext:
@@ -527,6 +567,93 @@ class ContextService:
                     or manager.is_tool_enabled(tool["function"]["name"], enabled_override)
                 ]
         return ProviderContext(messages=messages, tools=tools)
+
+    # ------------------------------------------------------------------
+    # run_context 临时候选采集（T4，收集器注入时启用）
+    # ------------------------------------------------------------------
+
+    def _refresh_run_context_history(self, state: AgentState) -> None:
+        """压缩或重建 working_messages 后同步历史候选下标（可选启用）。
+
+        采集点局部隔离（对齐 agent_graph 采集点契约）：收集器故障只
+        记 warning，不中断用户业务运行；开关关闭（collector 为 None）
+        时零开销早退。"""
+        collector = self._run_context_collector
+        if collector is None:
+            return
+        try:
+            collector.refresh_history(
+                state.run_id, state.working_messages,
+            )
+        except Exception:
+            logger.warning(
+                "run_context history refresh failed; skipped",
+                exc_info=True,
+            )
+
+    def _register_run_context_history(
+        self, state: AgentState, context_messages: list[ConversationMessage],
+    ) -> None:
+        """登记历史候选：纯文本 user/assistant，排除本轮输入整批。
+
+        仅遍历装配进 working_messages 的历史段（context_messages），
+        本轮输入（state.input_messages 整批）与 persisted_input_message_ids
+        排除的消息天然不在其中；下标含 system 偏移（working_messages[0]
+        为运行时 system prompt）。采集点局部隔离（对齐 agent_graph 采集
+        点契约）：收集器故障只记 warning，不中断用户业务运行。
+        """
+        collector = self._run_context_collector
+        if collector is None:
+            return
+        try:
+            entries = []
+            for offset, message in enumerate(context_messages):
+                candidate = _history_candidate(message, state.run_id)
+                if candidate is None:
+                    continue
+                kind, text = candidate
+                entries.append(RunContextHistoryEntry(
+                    kind=kind,
+                    message_id=message.id,
+                    text=text,
+                    index=1 + offset,
+                ))
+            collector.register_history(state.run_id, entries)
+        except Exception:
+            logger.warning(
+                "run_context history registration failed; skipped",
+                exc_info=True,
+            )
+
+
+def _history_candidate(
+    message: ConversationMessage, run_id: str,
+) -> tuple[str, str] | None:
+    """历史消息 -> (kind, 纯文本正文)；不符合历史候选口径返回 None。
+
+    仅保留本轮开始前的纯文本 user/assistant：排除摘要、系统/工具角色、
+    工具调用助手消息、worker 推理（带 source 的 assistant）、多模态
+    与本轮生成（run_id 等于当前 run）。主体与时序由装配来源保证：
+    候选只来自本会话消息读取且边界外的消息由收集器拒收。
+    """
+    if message.is_summary or message.role not in ("user", "assistant"):
+        return None
+    content = message.content
+    if message.role == "assistant":
+        if message.source is not None:
+            return None  # worker 推理不作为历史候选
+        if isinstance(content, dict):
+            if content.get("tool_calls"):
+                return None  # 工具调用助手消息
+            content = content.get("content", "")
+    if isinstance(content, list) or not isinstance(content, str):
+        return None  # 多模态/非纯文本
+    text = extract_text(content)
+    if not text.strip():
+        return None
+    if message.run_id is not None and message.run_id == run_id:
+        return None  # 本轮生成
+    return ("history_user" if message.role == "user" else "history_assistant"), text
 
 
 def _message_to_provider(message: ConversationMessage) -> dict[str, Any]:

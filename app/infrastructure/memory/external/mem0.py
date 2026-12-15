@@ -1,11 +1,13 @@
 # app/infrastructure/memory/external/mem0.py
 from __future__ import annotations
+import hashlib
 import json
 import logging
 import threading
 from contextvars import copy_context
 from typing import Any
 
+from app.application.external_memory_manager import MemorySegment
 from app.domain.memory_provider import ExternalMemoryProvider
 from app.application.telemetry_semantics import memory_operation, record_memory_failure
 from app.application.telemetry_details import project_details
@@ -62,6 +64,9 @@ class Mem0Adapter(ExternalMemoryProvider):
         self._prefetch_thread: threading.Thread | None = None
         self._prefetch_query = ""
         self._prefetch_result = ""
+        # 分段旁路：文本与边界在锁内成对发布、成对消费，禁止共享跨 query
+        self._prefetch_segments: tuple[MemorySegment, ...] = ()
+        self._prefetch_collect = False
         self._prefetch_done = False
         self._prefetch_failed = False
 
@@ -94,29 +99,66 @@ class Mem0Adapter(ExternalMemoryProvider):
             "use the memory tools only when the recalled context is insufficient."
         )
 
-    def prefetch(self, query: str, *, session_id: str) -> str:
+    def prefetch(
+        self,
+        query: str,
+        *,
+        session_id: str,
+        segments_out: list[MemorySegment] | None = None,
+    ) -> str:
         """自动预取：启动后台线程搜索 mem0，LLM 调用前等待最多 _PREFETCH_WAIT_SECS。
 
         双轨制：自动预取注入 context + 工具调用（mem0_search）兜底。
         预取失败或超时返回空，LLM 可主动调 mem0_search 补救。
+
+        segments_out: 可选分段旁路接收器。非 None 时清空后填入本次返回
+        文本中的事实行边界（provider 本地偏移，码点计）；无可靠分段时
+        保持为空。None 时沿用原调用形态，不产出分段。
         """
         if not self.is_available() or not query:
+            if segments_out is not None:
+                segments_out.clear()
             return ""
         cached = self._consume_cached(query)
         if cached is not None:
-            return cached
-        self._start_prefetch(query)
+            text, segs = cached
+            self._fill_segments(segments_out, text, segs)
+            return text
+        self._start_prefetch(query, collect_segments=segments_out is not None)
         with self._prefetch_lock:
             thread = self._prefetch_thread if self._prefetch_query == query else None
         if thread is not None:
             thread.join(timeout=_PREFETCH_WAIT_SECS)
         cached = self._consume_cached(query)
         if cached is None:
-            record_memory_failure("mem0 prefetch wait deadline exceeded", outcome="timed_out")
-        return cached or ""
+            record_memory_failure(
+                "mem0 prefetch wait deadline exceeded", outcome="timed_out",
+            )
+            if segments_out is not None:
+                segments_out.clear()
+            return ""
+        text, segs = cached
+        self._fill_segments(segments_out, text, segs)
+        return text
 
-    def _start_prefetch(self, query: str) -> None:
-        """启动后台搜索线程；同 query 已有缓存或线程在跑则复用。"""
+    @staticmethod
+    def _fill_segments(
+        segments_out: list[MemorySegment] | None,
+        _text: str,
+        segs: tuple[MemorySegment, ...],
+    ) -> None:
+        """把成对消费到的分段发布到调用方容器；无可靠分段时保持空。"""
+        if segments_out is None:
+            return
+        segments_out.clear()
+        segments_out.extend(segs)
+
+    def _start_prefetch(self, query: str, *, collect_segments: bool) -> None:
+        """启动后台搜索线程；同 query 已有缓存或线程在跑则复用。
+
+        collect_segments 传递是否采段；复用既有线程/缓存时可能无分段
+        （此时调用方拿到空分段，按无可靠分段处理）。
+        """
         with self._prefetch_lock:
             if self._prefetch_query == query:
                 if self._prefetch_done:
@@ -125,6 +167,8 @@ class Mem0Adapter(ExternalMemoryProvider):
                     return
             self._prefetch_query = query
             self._prefetch_result = ""
+            self._prefetch_segments = ()
+            self._prefetch_collect = collect_segments
             self._prefetch_done = False
             self._prefetch_failed = False
             context = copy_context()
@@ -137,22 +181,39 @@ class Mem0Adapter(ExternalMemoryProvider):
 
     def _run_prefetch(self, query: str) -> None:
         body = ""
+        segs: tuple[MemorySegment, ...] = ()
         failed = False
         try:
             with memory_operation("search", "mem0", input_messages=query) as facts:
-                body = self._search_backend(query)
+                if self._prefetch_collect:
+                    collected: list[MemorySegment] = []
+                    body = self._search_backend(query, segments_out=collected)
+                    segs = tuple(collected)
+                else:
+                    body = self._search_backend(query)
                 facts["details"].update(project_details(output_messages=body))
         except Exception as exc:
             failed = True
             logger.debug("Mem0 prefetch failed: %s", exc)
         with self._prefetch_lock:
             if self._prefetch_query == query:
+                # 锁内成对发布文本与边界，保证消费方拿到同一份预取结果
                 self._prefetch_result = body
+                self._prefetch_segments = segs
                 self._prefetch_done = True
                 self._prefetch_failed = failed
 
-    def _search_backend(self, query: str) -> str:
-        """同步搜索 mem0 API，返回格式化的记忆文本。无结果返回空。"""
+    def _search_backend(
+        self,
+        query: str,
+        *,
+        segments_out: list[MemorySegment] | None = None,
+    ) -> str:
+        """同步搜索 mem0 API，返回格式化的记忆文本。无结果返回空。
+
+        segments_out 非空时同步产出事实正文边界（码点偏移/长度/SHA-256
+        前 16 位摘要），排除标题行、列表符与说明；偏移相对本次返回文本。
+        """
         body = {
             "query": query,
             "filters": {"user_id": self._user_id},
@@ -167,18 +228,36 @@ class Mem0Adapter(ExternalMemoryProvider):
         lines = [r.get("memory", "") for r in results if r.get("memory")]
         if not lines:
             return ""
-        return "## Mem0 Memory\n" + "\n".join(f"- {l}" for l in lines)
+        header = "## Mem0 Memory\n"
+        if segments_out is not None:
+            segments_out.clear()
+            offset = len(header)
+            for line in lines:
+                segments_out.append(MemorySegment(
+                    offset=offset + 2,  # 跳过列表符 "- "
+                    length=len(line),
+                    digest=hashlib.sha256(
+                        line.encode("utf-8"),
+                    ).hexdigest()[:16],
+                ))
+                offset += len(line) + 3  # "- " 前缀 + 行间换行
+        return header + "\n".join(f"- {l}" for l in lines)
 
-    def _consume_cached(self, query: str) -> str | None:
-        """消费缓存：query 匹配且已完成时返回结果（可能为空字符串）；否则返回 None。"""
+    def _consume_cached(
+        self, query: str,
+    ) -> tuple[str, tuple[MemorySegment, ...]] | None:
+        """消费缓存：query 匹配且已完成时原子取走成对的 (文本, 分段)
+        并清空二者；否则返回 None。保证文本与分段来自同一份预取结果。"""
         with self._prefetch_lock:
             if self._prefetch_query == query and self._prefetch_done:
                 result = self._prefetch_result
+                segs = self._prefetch_segments
                 if self._prefetch_failed:
                     record_memory_failure("mem0 prefetch backend failed")
                 self._prefetch_result = ""
+                self._prefetch_segments = ()
                 self._prefetch_done = False
-                return result
+                return result, segs
             return None
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str) -> None:
