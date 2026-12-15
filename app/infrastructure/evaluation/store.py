@@ -667,9 +667,10 @@ CREATE TABLE IF NOT EXISTS evaluation_capture_counters (
 );
 
 -- Definition usage（definition 线上启用登记）：每定义版本一行，
--- online_enabled 由 CAS（revision 乐观锁）切换，注册路径默认停用
--- （save_definition_with_usage 落 online_enabled=0；显式 upsert 才能启用，
--- 幂等重注册不复活停用状态）。FK 声明与 evaluation_definitions 主键
+-- online_enabled 由 CAS（revision 乐观锁）切换，注册路径初始值由
+-- Application 升级判定决定（升级到新版默认启用并同事务停用同 ID 其他
+-- 启用版本，首次注册与 human 落 online_enabled=0；幂等重注册不复活
+-- 停用状态）。FK 声明与 evaluation_definitions 主键
 -- 对齐；本库 foreign_keys 关闭（账本语义），存在性校验由写路径
 -- SELECT definitions 先查兜底。schema 版本行记 v10。
 CREATE TABLE IF NOT EXISTS evaluation_definition_usage (
@@ -1929,7 +1930,9 @@ class SQLiteEvaluationStore:
     async def save_definition_with_usage(
         self, definition: Mapping[str, Any], usage: Mapping[str, Any]
     ) -> Mapping[str, Any]:
-        """单事务写 definition + usage（注册路径，online_enabled=False）。
+        """单事务写 definition + usage（注册路径；初始 online_enabled 取
+        usage 映射，由 Application 升级判定决定，True 时同事务停用同 ID
+        的其他启用版本）。
 
         幂等语义与 save_definition 一致：同键同版本同内容返回既有定义行
         且不触碰 usage（用户停用状态不被重注册复活）；同键同版本异内容
@@ -1950,6 +1953,10 @@ class SQLiteEvaluationStore:
             definition
         )
         updated_by = str(usage.get("updated_by") or "")
+        # 注册路径的初始 online_enabled 由 Application 决定（升级到新版
+        # 默认启用）；True 时同事务停用同 ID 的其他启用版本，保持
+        # "同 ID 至多一个启用版本"不变量。
+        online_enabled = bool(usage.get("online_enabled") or False)
         now = _iso()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1987,9 +1994,19 @@ class SQLiteEvaluationStore:
                 conn.execute(
                     "INSERT INTO evaluation_definition_usage (definition_id, "
                     "definition_version, online_enabled, revision, "
-                    "updated_at, updated_by) VALUES (?, ?, 0, 1, ?, ?)",
-                    (definition_id, version, now, updated_by),
+                    "updated_at, updated_by) VALUES (?, ?, ?, 1, ?, ?)",
+                    (
+                        definition_id,
+                        version,
+                        1 if online_enabled else 0,
+                        now,
+                        updated_by,
+                    ),
                 )
+                if online_enabled:
+                    self._disable_other_online_versions(
+                        conn, definition_id, version, now, updated_by
+                    )
                 conn.commit()
         return self._get_definition_sync(definition_id, version)
 

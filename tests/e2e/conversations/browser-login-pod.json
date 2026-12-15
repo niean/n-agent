@@ -9,9 +9,9 @@
   "messages": [
     {
       "id": "m1",
-      "content": "调用 `browser_navigate` 打开页面 https://a6thn73a795g.meoo.info/#/login。本会话禁用web_fetch工具",
+      "content": "调用 `browser_navigate` 打开页面 https://phototts.niean.name。本会话禁用web_fetch工具",
       "expect": {
-        "rubric": "打开登录页成功，不使用 web_fetch，浏览器会话可观测",
+        "rubric": "打开PhotoTTS主页成功，不使用 web_fetch，浏览器会话可观测",
         "tools": ["browser_navigate"],
         "forbidden_tools": ["web_fetch"]
       }

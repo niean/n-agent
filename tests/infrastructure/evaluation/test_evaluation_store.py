@@ -2839,6 +2839,30 @@ class TestDefinitionUsageStore:
         assert usage["revision"] == 2
         assert usage["updated_by"] == "admin-1"
 
+    async def test_save_definition_with_usage_enable_disables_other_versions(
+        self, tmp_path
+    ):
+        """注册路径初始 online_enabled 取 usage 映射；True 时同事务停用
+        同 ID 其他启用版本（升级默认启用不变量）。"""
+        store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+        await store.save_definition_with_usage(
+            _definition_payload(),
+            {"updated_by": "registrar-1", "online_enabled": True},
+        )
+        v1 = await store.get_definition_usage("def-answer-relevance", "v1")
+        assert v1["online_enabled"] is True
+
+        await store.save_definition_with_usage(
+            _definition_payload(version="v2"),
+            {"updated_by": "registrar-2", "online_enabled": True},
+        )
+        v2 = await store.get_definition_usage("def-answer-relevance", "v2")
+        assert v2["online_enabled"] is True
+        v1 = await store.get_definition_usage("def-answer-relevance", "v1")
+        assert v1["online_enabled"] is False
+        assert v1["revision"] == 2
+        assert v1["updated_by"] == "registrar-2"
+
     async def test_save_definition_with_usage_conflict_on_different_content(
         self, tmp_path
     ):

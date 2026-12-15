@@ -9,8 +9,9 @@ EvaluationAdminService 是评估器管理页（Dashboard 评估器列表/详情/
   宣称指标可执行；llm_judge 条目按 judge_ready() 门控执行就绪状态。
 - create_definition：服务端构造不可变 EvaluatorDefinition（字段白名单、
   未知参数拒绝、material_hash 服务端按既有公式生成，客户端不传），经
-  EvaluationService.register_definition 同事务写入默认 disabled 的使用
-  状态（spec 4.3：新增定义不自动用于线上）。
+  EvaluationService.register_definition 同事务写入使用状态：升级到新版
+  （同 definition_id 已有其他版本）默认启用，首次注册保持 disabled
+  （spec 4.3：新增定义不自动用于线上），human 永不启用。
 - get_definition_detail：完整契约 + usage + 只读校准摘要（复用
   calibration_status_from_store 与账本最新报告查询；未校准返回 None，
   advisory 不显示"已校准"）。
@@ -250,7 +251,7 @@ class EvaluationAdminService:
     async def create_definition(
         self, payload: Mapping[str, Any]
     ) -> dict[str, Any]:
-        """创建不可变评估器版本 + 默认 disabled 使用状态（spec 4.2/4.3）。
+        """创建不可变评估器版本 + 默认使用状态（spec 4.2/4.3）。
 
         - 字段白名单校验、未知参数拒绝（含 material_hash/code/prompt——
           材料hash 服务端按既有公式生成，客户端不能伪造）；
@@ -258,7 +259,10 @@ class EvaluationAdminService:
           required_fields）；llm_judge 校验 judge_model/judge_params 与
           rubric（未知参数拒绝）；human 允许三种 output_type；
         - ci_admissible 原样登记，不改变门禁资格（spec 4.2）；
-        - 经 register_definition 同事务写 usage enabled=False；
+        - 经 register_definition 同事务写 usage：升级到新版（同
+          definition_id 已有其他版本）默认启用并自动停用老版本；首次
+          注册的新评估器保持 enabled=False（spec 4.3：新增定义不自动
+          用于线上）；human 永不启用；
         - 同键同版本同内容幂等返回既有（usage 不被复活）；同键同版本
           异内容映射 EvaluationConflictError。"""
         if not isinstance(payload, Mapping):
@@ -305,7 +309,9 @@ class EvaluationAdminService:
         normalized_payload["target_kind"] = target_kinds
         definition = builders[method](normalized_payload)
         row = await self._evaluation_service.register_definition(
-            definition, updated_by=self._service
+            definition,
+            updated_by=self._service,
+            auto_enable_on_upgrade=True,
         )
         usage = await self._store.get_definition_usage(
             definition.definition_id, definition.version
@@ -978,7 +984,8 @@ class EvaluationAdminService:
 
         幂等：检查标记、回填与记录标记同事务提交，标记记录在既有
         migrations 账本（evaluation_schema_migrations 独立数据回填版本），
-        重启只收敛存量并行启用（用户停用状态不复活，新注册版本保持 disabled）；
+        重启只收敛存量并行启用（用户停用状态不复活，重启不重新启用；
+        升级到新版的默认启用发生在注册路径，不经回填）；
         仅自动定义生成/启用 enabled=1 行，human（含 feedback.helpful）
         永不启用；首次启动预设注册产生的 disabled 自动 usage 也在本次
         回填中启用，再保留每个评估器自然序最新的启用版本。返回本次回填

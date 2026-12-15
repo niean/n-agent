@@ -217,12 +217,14 @@
 [20261215]
 - FR
     - 评估：线上评估迭代优化，补充忠实性评估证据链。spec参见 spec-261215-faithfulness-provenance.md
+    - 评估：评估器，升级到新版后默认启用（当前是默认停用）
 
 ---
 以下事项尚未确定，AI不应该阅读、修改、或当做任务目标。
 
 [待办]
 - FR
+    - 对话：对话框，支持通过Grafana Iframe渲染观测数据
     - 观测：Agent作为业务流程的上游或下游节点时，有哪些关键的观测语义、是否有业务标准？类似Google提出的RPC服务黄金四指标，我希望Agent应用也有这样的黄金指标
     - 架构：定义应用Runtime SPI和语义标准，让Agent应用可以自由切换Runtime、无需修改业务代码。借鉴Claude Managed Agents的解耦思路，分离Session、Harness与Sandbox，用户拥有Session数据权限，Agent团队负责Harness，执行环境团队负责Sandbox，业务团队则只需专注于Agent应用逻辑
     - 上下文：参考CC微压缩、完整压缩，优化现有压缩方案

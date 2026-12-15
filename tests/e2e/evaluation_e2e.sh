@@ -45,6 +45,8 @@ PRODUCER_TOKEN="e2e-eval-producer-$RUN_TAG"
 EVALUATION_DB="/app/locals/evaluations-$RUN_TAG.db"
 METRIC_JUDGE="agent.answer_relevance"
 METRIC_DETERMINISTIC="kb.recall_at_5"
+# Score name 含指标定义主版本（langfuse_sink: {metric}.judge-v{major}），
+# 不硬编码版本；回读前从冻结 payload 动态提取，缺失时回退此默认值
 SCORE_NAME_JUDGE="agent.answer_relevance.judge-v1"
 # 敏感哨兵：凭据形态文本，断言不出现在 Loki 事件与 Langfuse Score 注释
 SENTINEL="E2EEVALSENTINEL-credentials"
@@ -564,11 +566,14 @@ done
 # Langfuse Score 回读（第二条腿）：按冻结 payload 的 external_id 集
 # 精确对账（run-scoped，不受历史运行残留 Score 影响）
 EXPECTED_IDS="$(ROWS_JSON="$RECON_ROWS" python3 -c 'import json, os; rows = json.loads(os.environ["ROWS_JSON"]); print(" ".join(sorted((json.loads(r.get("payload_json") or "{}") or {}).get("id") or "?" for r in rows if r.get("sink") == "langfuse")))')"
+# 回读 name 随指标定义主版本演进，从冻结 payload 提取实际 name
+LF_SCORE_NAME="$(ROWS_JSON="$RECON_ROWS" python3 -c 'import json, os; rows = json.loads(os.environ["ROWS_JSON"]); names = [ (json.loads(r.get("payload_json") or "{}") or {}).get("name") or "" for r in rows if r.get("sink") == "langfuse" and r.get("payload_json")]; print(names[0] if names else "")')"
+LF_SCORE_NAME="${LF_SCORE_NAME:-$SCORE_NAME_JUDGE}"
 LF_SCORES_OK=0
 LF_MATCHED=0
 LF_BODY="{}"
 for i in $(seq 1 "$SCORE_WAIT_ATTEMPTS"); do
-  LF_OUT="$(langfuse_scores_fetch "$SCORE_NAME_JUDGE")"
+  LF_OUT="$(langfuse_scores_fetch "$LF_SCORE_NAME")"
   split_lf_output "$LF_OUT"
   if [ "$LF_STATUS" = "200" ]; then
     LF_MATCHED="$(LF_BODY_JSON="$LF_BODY" EXPECTED="$EXPECTED_IDS" python3 -c 'import json, os; ids = set(os.environ["EXPECTED"].split()); data = (json.loads(os.environ["LF_BODY_JSON"]) or {}).get("data") or []; print(len([s for s in data if s.get("id") in ids]))' 2>/dev/null || echo 0)"

@@ -677,3 +677,137 @@ async def test_no_implicit_evidence_recreation_after_expiry(env):
     assert sample["snapshot_ref"] == ""
     with pytest.raises(EvidenceNotFoundError):
         await evidence.load_snapshot(ref)
+
+
+# ---------------------------------------------------------------------------
+# AC4 边界 9（spec-261215 T5 S2）：旧结果与纯字符串快照的读取与重放
+# 不改动原键
+# ---------------------------------------------------------------------------
+
+
+async def test_legacy_snapshot_read_and_replay_never_mutates_original_keys(env):
+    """隔离存储预置旧结果与纯字符串 contexts 快照（无投影版本键）：
+    读取与 Judge 重放前后，原结果行与旧快照文件的 canonical 字节
+    SHA-256 均不变；内容寻址下重放产物落独立新键，绝不覆盖原键。"""
+    import httpx
+
+    from app.application.evaluation_service import EvaluationService
+    from app.infrastructure.evaluation.judge_provider import LLMJudgeEvaluator
+
+    legacy_snapshot = _snapshot({
+        "schema_version": "capture.v1",
+        "kind": "agent_run",
+        "query": "q",
+        "answer": "a",
+        "contexts": ["纯字符串上下文一", "纯字符串上下文二"],
+        "chunks": ["纯字符串上下文一", "纯字符串上下文二"],
+    })
+    ref = await env.evidence.save_snapshot(_target(), legacy_snapshot)
+    path = _snapshot_path(env.root, legacy_snapshot)
+    assert "contexts_projection" not in legacy_snapshot.content
+
+    # 预置旧结果行（已完结 job 的提交结果，90 天账本语义）
+    rows = await env.store.list_samples_by_snapshot_ref(ref)
+    job_id = await env.store.save_job({
+        "sample_id": rows[0]["sample_id"],
+        "definition_id": "d-legacy",
+        "definition_version": "v1",
+        "idempotency_key": "legacy-1",
+    })
+    claimed = await env.store.claim_next_job("worker-1")
+    result_id = await env.store.commit_result_with_deliveries(
+        {
+            "job_id": job_id,
+            "provenance": "automatic",
+            "metric_name": "agent.answer_faithfulness",
+            "status": "succeeded",
+            "typed_value": 0.9,
+            "passed": True,
+        },
+        lease_token=claimed["lease_token"],
+        job_terminal_status="succeeded",
+    )
+
+    def _row_sha(row) -> str:
+        return hashlib.sha256(
+            canonical_json_bytes(dict(row))
+        ).hexdigest()
+
+    result_before = _row_sha(await env.store.load_result(result_id))
+    file_sha_before = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # 读取 + Judge 重放（v2 定义消费纯字符串旧快照，走固定提示路径）
+    loaded = await env.evidence.load_snapshot(ref)
+    assert isinstance(loaded, EvidenceSnapshot)
+    definition = next(
+        candidate
+        for candidate in EvaluationService.preset_definitions("judge-model-a")
+        if candidate.definition_id == "agent.answer_faithfulness"
+        and candidate.version == "v2"
+    )
+    recorder: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorder.append(request)
+        return httpx.Response(200, json={
+            "id": "chatcmpl-legacy",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "judge-actual-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": json.dumps({
+                    "claims": [{
+                        "claim": "c1", "supported": True, "evidence_refs": [],
+                    }],
+                    "reason": "重放判定",
+                }, ensure_ascii=False)},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1,
+                      "total_tokens": 2},
+        })
+
+    judge = LLMJudgeEvaluator(
+        metric_name="agent.answer_faithfulness",
+        base_url="http://judge.test/v1",
+        api_key="judge-secret",
+        model="judge-model-a",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        outcome = await judge.evaluate(definition, loaded)
+    finally:
+        await judge.aclose()
+    assert outcome["status"] == "value"
+    assert outcome["value"] == 1.0
+    assert len(recorder) == 1
+
+    # 读取与重放后：原结果行与旧快照原键字节均未更新
+    assert _row_sha(await env.store.load_result(result_id)) == result_before
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == file_sha_before
+
+    # 幂等重放登记同一旧快照：同键同文件（无更新）
+    replayed_ref = await env.evidence.save_snapshot(_target(), legacy_snapshot)
+    assert replayed_ref == ref
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == file_sha_before
+
+    # 新内容（投影格式重放产物）落独立新键，原键不受影响
+    new_snapshot = _snapshot({
+        "schema_version": "capture.v1",
+        "kind": "agent_run",
+        "query": "q",
+        "answer": "a",
+        "contexts_projection": "faithfulness-contexts.v2",
+        "contexts": [
+            '{"kb_name":"Legacy N-KB","text":"纯字符串上下文一"}',
+            '{"kb_name":"Legacy N-KB","text":"纯字符串上下文二"}',
+        ],
+        "chunks": ["纯字符串上下文一", "纯字符串上下文二"],
+    })
+    new_ref = await env.evidence.save_snapshot(_target(), new_snapshot)
+    assert new_ref != ref
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == file_sha_before
+    assert _row_sha(await env.store.load_result(result_id)) == result_before
+    loaded_new = await env.evidence.load_snapshot(new_ref)
+    assert loaded_new.content["contexts_projection"] == "faithfulness-contexts.v2"

@@ -268,6 +268,32 @@ class TestCreateDefinition:
         assert stored is not None
         assert stored["online_enabled"] is False
 
+    async def test_upgrade_new_version_defaults_enabled_and_retires_old(
+        self, admin, store
+    ):
+        """升级到新版默认启用：同 definition_id 创建新版本后 usage 直接
+        enabled（revision=1），同 ID 老版本同事务自动停用；首次注册仍
+        默认停用。"""
+        first = await admin.create_definition(deterministic_payload())
+        assert first["usage"]["online_enabled"] is False
+
+        second = await admin.create_definition(
+            deterministic_payload(version="v2", timeout_seconds=120)
+        )
+        assert second["usage"]["online_enabled"] is True
+        assert second["usage"]["revision"] == 1
+        old_usage = await store.get_definition_usage("kb.recall_at_5", "v1")
+        assert old_usage["online_enabled"] is False
+
+    async def test_upgrade_human_new_version_stays_disabled(self, admin, store):
+        """human 方法升级到新版不默认启用（人工评估不进在线统计）。"""
+        await admin.create_definition(human_payload())
+        second = await admin.create_definition(human_payload(version="v2"))
+        assert second["usage"]["online_enabled"] is False
+        stored = await store.get_definition_usage("review.manual_score", "v2")
+        assert stored is not None
+        assert stored["online_enabled"] is False
+
     async def test_unknown_params_rejected(self, admin):
         with pytest.raises(EvaluationValidationError):
             await admin.create_definition(

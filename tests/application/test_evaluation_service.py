@@ -49,7 +49,9 @@ from app.domain.evaluation.models import (
     EvaluationTarget,
     EvaluationValidationError,
     canonical_json_bytes,
+    material_digest,
 )
+from app.application.evaluation_source_projection import SOURCE_PROJECTION_VERSION
 from app.infrastructure.evaluation.store import SQLiteEvaluationStore
 
 
@@ -1499,8 +1501,9 @@ async def test_preset_definitions_shapes(store):
     """预设定义的方法、Judge 配置与输出类型与目录一致（目标成员关系
     与无镜像正本由 multi_target 用例锁定）。"""
     defs = EvaluationService.preset_definitions("judge-model-a")
-    # T8：answer_relevance 追加 v3 预设后全集 15 条正本
-    assert len(defs) == 15
+    # T8：answer_relevance 追加 v3 预设；来源溯源：faithfulness 追加 v2
+    # 预设后全集 16 条正本
+    assert len(defs) == 16
     by_id = {d.definition_id: d for d in defs if d.version == "v1"}
     deterministic = {
         "agent.task_success": "boolean",
@@ -1531,9 +1534,9 @@ async def test_preset_definitions_shapes(store):
     # 定义跟随组合根默认供给，Provider 就绪后即可执行（不再注册即死条目）
     no_judge = EvaluationService.preset_definitions(None)
     no_judge_judges = [d for d in no_judge if d.method == "llm_judge"]
-    # None 与显式 judge_model 同为 15 条正本（数量全集锁定，T8 起
-    # answer_relevance 含 v1/v2/v3）
-    assert len(no_judge) == 15
+    # None 与显式 judge_model 同为 16 条正本（数量全集锁定，answer_relevance
+    # 含 v1/v2/v3，faithfulness 含 v1/v2）
+    assert len(no_judge) == 16
     assert no_judge_judges
     assert all(d.judge_model is None for d in no_judge_judges)
 
@@ -1551,6 +1554,112 @@ def test_answer_relevance_v2_freezes_rubric_without_changing_v1():
     rubric = v2.judge_params["rubric"]
     assert "长期记忆" in rubric and "事实正确性" in rubric
     assert v2.material_hash == {"rubric": hashlib.sha256(rubric.encode()).hexdigest()}
+
+
+def test_faithfulness_v2_freezes_provenance_rubric_without_changing_v1():
+    """线上评估-来源溯源：faithfulness v2 预设冻结投影 rubric 与投影版本；
+    v1 保持适配器默认规则（无冻结 rubric），方法/字段/目标与 v1 一致。"""
+    from app.application.evaluation_service import FAITHFULNESS_PROVENANCE_RUBRIC
+
+    versions = {
+        d.version: d
+        for d in EvaluationService.preset_definitions("judge-model-a")
+        if d.definition_id == "agent.answer_faithfulness"
+    }
+    assert set(versions) == {"v1", "v2"}
+    v1, v2 = versions["v1"], versions["v2"]
+    # v1 语义不漂移：无冻结 rubric、无材料摘要（适配器默认规则）
+    assert v1.judge_params == {"temperature": 0}
+    assert v1.material_hash == {}
+    assert v2.method == v1.method == "llm_judge"
+    assert v2.required_fields == v1.required_fields == ("answer", "contexts")
+    assert v2.target_kind == v1.target_kind
+    assert v2.judge_params["temperature"] == 0
+    # 非适配器默认 rubric：携带来源元数据核对条款（文件声明/库名/别名）
+    rubric = v2.judge_params["rubric"]
+    assert rubric == FAITHFULNESS_PROVENANCE_RUBRIC
+    assert "文件声明" in rubric and "kb_alias" in rubric
+    assert v2.judge_params["contexts_projection"] == SOURCE_PROJECTION_VERSION
+    assert v2.material_hash == {
+        "rubric": material_digest(rubric),
+        "code": material_digest(SOURCE_PROJECTION_VERSION),
+    }
+
+
+async def test_faithfulness_v1_conflict_exempt_and_v2_registered(store):
+    """faithfulness v1 冲突豁免（照 answer_relevance v1/v2 豁免）：自定义
+    v1 保留且不派生新版；v2 预设按正本注册，同内容重放不新增版本。"""
+    service = make_service(store)
+    metric = "agent.answer_faithfulness"
+    presets = {
+        d.version: d
+        for d in EvaluationService.preset_definitions("judge")
+        if d.definition_id == metric
+    }
+    custom = replace(
+        presets["v1"],
+        judge_params={"temperature": 0, "rubric": "custom"},
+        material_hash={"rubric": hashlib.sha256(b"custom").hexdigest()},
+    )
+    await service.register_definition(custom)
+    await _enable_usage(store, metric, "v1")
+    await service.register_preset_definitions("judge")
+    await service.register_preset_definitions("judge")
+    stored = await store.get_definition(metric, "v1")
+    assert stored["definition"]["judge_params"] == {
+        "temperature": 0,
+        "rubric": "custom",
+    }
+    # v2 预设正本注册：材料即 v2 预设材料（rubric + 投影版本摘要）
+    v2 = await store.get_definition(metric, "v2")
+    assert v2["definition"]["material_hash"] == presets["v2"].material_hash
+    rows = await store.list_definitions()
+    assert [
+        row["version"]
+        for row in rows
+        if row["definition_id"] == metric
+    ] == ["v1", "v2"]
+
+
+def test_faithfulness_projection_changes_calibration_cache_key():
+    """校准缓存键随投影变化：固定两个数据集 hash，v1/v2 键不同；单独变更
+    投影版本与摘要（code）亦产生新键——旧校准结果随投影升级失效。"""
+    from app.application.evaluation_calibration import calibration_cache_key
+
+    versions = {
+        d.version: d
+        for d in EvaluationService.preset_definitions("judge")
+        if d.definition_id == "agent.answer_faithfulness"
+    }
+    key_v1 = calibration_cache_key(
+        definition=versions["v1"],
+        calibration_set_hash="cal-hash-1",
+        regression_set_hash="reg-hash-1",
+    )
+    key_v2 = calibration_cache_key(
+        definition=versions["v2"],
+        calibration_set_hash="cal-hash-1",
+        regression_set_hash="reg-hash-1",
+    )
+    assert key_v1 != key_v2
+    projected_v3 = replace(
+        versions["v2"],
+        judge_params={
+            **dict(versions["v2"].judge_params),
+            "contexts_projection": "faithfulness-contexts.v3",
+        },
+        material_hash={
+            "rubric": versions["v2"].material_hash["rubric"],
+            "code": material_digest("faithfulness-contexts.v3"),
+        },
+    )
+    key_v2_v3 = calibration_cache_key(
+        definition=projected_v3,
+        calibration_set_hash="cal-hash-1",
+        regression_set_hash="reg-hash-1",
+    )
+    assert key_v2_v3 != key_v2
+    assert key_v2_v3 != key_v1
 
 
 async def test_answer_relevance_existing_custom_v2_is_preserved(store):
@@ -1885,10 +1994,10 @@ class TestPresetMultiTarget:
                 d for d in by_id[definition_id] if d.version == "v1"
             )
             assert v1.target_kind == ("retrieval",)
-        # 无镜像：15 个正本版本（T8 起 answer_relevance 含 v3），无
-        # experiment-* 版本域
-        assert len(defs) == 15
-        assert len({(d.definition_id, d.version) for d in defs}) == 15
+        # 无镜像：16 个正本版本（answer_relevance 含 v3，faithfulness 含
+        # v2），无 experiment-* 版本域
+        assert len(defs) == 16
+        assert len({(d.definition_id, d.version) for d in defs}) == 16
         assert not any(
             d.version.startswith("experiment-") for d in defs
         )

@@ -26,7 +26,8 @@ import httpx
 import pytest
 
 from app.domain.agent_run import RunBinding, bind_run
-from app.domain.evaluation.models import EvaluationTarget
+from app.domain.evaluation.models import EvaluationTarget, canonical_json_bytes
+from app.domain.evaluation.state import SkipReason
 from app.domain.knowledge import (
     KnowledgeBackendSearchRequest,
     KnowledgeBase,
@@ -57,10 +58,16 @@ from app.application.evaluation_capture import (
     jsonable_excerpt,
     retrieval_record_from_result,
 )
-from app.application.evaluation_service import DefinitionKey, SubmitSampleResult
-from app.application.knowledge_service import KnowledgeService
+from app.application.evaluation_service import (
+    DefinitionKey,
+    EvaluationService,
+    SubmitSampleResult,
+)
+from app.application.evaluation_source_projection import SOURCE_PROJECTION_VERSION
+from app.application.knowledge_service import KnowledgeService, KnowledgeToolExecutor
 from app.application.tool_service import ToolService
 from app.application.evaluation_telemetry import PRODUCER_MEASURES
+from app.infrastructure.evaluation.judge_provider import LLMJudgeEvaluator
 
 
 # ---------------------------------------------------------------------------
@@ -1731,8 +1738,10 @@ def test_snapshot_carries_target_model_slot():
 
 
 async def test_snapshot_contexts_slot_projects_chunks():
-    """24 项三方审阅 #23：线上 agent_run 快照携带 contexts 槽位（与
-    chunks 同源），faithfulness 不再恒 skipped(evidence_missing)。"""
+    """faithfulness 来源投影（spec-261215）：contexts 槽是从脱敏检索记录
+    投影出的 context JSON 字符串（kb_name/backend_type/source 元数据 +
+    正文），chunks 槽保持纯文本（excerpt 优先、chunk_id 兜底），两槽
+    解耦；快照携带 contexts_projection 投影版本。"""
     evidence = FakeEvidenceStore()
     evaluation = FakeEvaluationService()
     service = make_capture_service(
@@ -1740,13 +1749,18 @@ async def test_snapshot_contexts_slot_projects_chunks():
     )
     service.buffer.record_retrieval("sess-1", {
         "kb_id": "kb-1",
+        "kb_name": "KB One",
+        "backend_type": "n_kb",
         "query": "deploy",
         "retrieval_id": "ret-1",
         "corpus_revision": "corpus-r1",
         "chunks": [
             {"rank": 1, "chunk_id": "c1", "document_id": "doc-1",
              "document_revision": "r2", "content_hash": "c" * 64,
-             "score": 0.9, "excerpt": "x"},
+             "score": 0.9, "excerpt": "deploy content", "source": "doc-1.pdf"},
+            {"rank": 2, "chunk_id": "c2", "document_id": "doc-1",
+             "document_revision": "r2", "content_hash": "c" * 64,
+             "score": 0.8},
         ],
     })
     await service.start()
@@ -1762,7 +1776,807 @@ async def test_snapshot_contexts_slot_projects_chunks():
         )
         assert await wait_until(lambda: len(evidence.saved) == 1)
         content = evidence.saved[0][1].content
-        assert content["contexts"] == content["chunks"]
-        assert content["contexts"] == ["x"]
+        assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
+        # contexts 是投影 JSON 字符串：text + source + kb_name 元数据
+        assert len(content["contexts"]) == 1
+        parsed = json.loads(content["contexts"][0])
+        assert parsed["text"] == "deploy content"
+        assert parsed["source"] == "doc-1.pdf"
+        assert parsed["kb_name"] == "KB One"
+        assert parsed["backend_type"] == "n_kb"
+        # chunks 保持纯文本：excerpt 优先、缺失时 chunk_id 兜底，与
+        # contexts 解耦（缺正文片段不进入 contexts 但保留在 chunks）
+        assert content["chunks"] == ["deploy content", "c2"]
     finally:
         await service.stop()
+
+
+# ---------------------------------------------------------------------------
+# faithfulness 来源投影（spec-261215）
+# ---------------------------------------------------------------------------
+
+
+class TestRetrievalRecordSourceMetadata:
+    """retrieval_record_from_result 采集 kb_name/backend_type/逐 chunk
+    source；缺 source 写 None 且键始终存在（供 contexts 投影使用）。"""
+
+    def test_record_carries_kb_metadata_and_chunk_source(self):
+        record = retrieval_record_from_result(make_kb_result())
+        assert record["kb_name"] == "KB One"
+        assert record["backend_type"] == "n_kb"
+        assert record["chunks"][0]["source"] == "doc-1"
+        assert record["chunks"][1]["source"] == "doc-2"
+
+    def test_record_source_key_always_present_none_when_missing(self):
+        result = KnowledgeSearchResult(
+            kb_id="kb-1",
+            kb_name="KB One",
+            base_type=KnowledgeBaseType.N_KB,
+            query="q",
+            results=[
+                KnowledgeSnippet(
+                    id="s1", title=None, content="c", score=None, source=None,
+                ),
+            ],
+        )
+        record = retrieval_record_from_result(result)
+        assert "source" in record["chunks"][0]
+        assert record["chunks"][0]["source"] is None
+
+    def test_record_source_reduced_to_safe_filename(self):
+        result = KnowledgeSearchResult(
+            kb_id="kb-1",
+            kb_name="KB One",
+            base_type=KnowledgeBaseType.N_KB,
+            query="q",
+            results=[
+                KnowledgeSnippet(
+                    id="s1", title=None, content="c1", score=None,
+                    source="/data/reports/部署手册 v2.pdf",
+                ),
+                KnowledgeSnippet(
+                    id="s2", title=None, content="c2", score=None,
+                    source="https://files.example.com/docs/notes%20v2.pdf?q=1#frag",
+                ),
+            ],
+        )
+        record = retrieval_record_from_result(result)
+        assert record["chunks"][0]["source"] == "部署手册 v2.pdf"
+        assert record["chunks"][1]["source"] == "notes v2.pdf"
+
+
+class TestContextsProjectionBoundaries:
+    """T5 边界的线上回归：注入脱敏器引号文本、控制字符转义超 8192、
+    超过 64 条证据与全部缺正文。"""
+
+    @staticmethod
+    def _capture_content(records: list[dict], *, redactor=None) -> dict:
+        service = make_capture_service(rate=1.0, redactor=redactor)
+        for record in records:
+            service.buffer.record_retrieval("sess-1", record)
+        service.capture_agent_run(
+            subject_id="sess-1:abcd", session_id="sess-1", query="q",
+            final_answer="a", failed=False, finish_reason="stop",
+        )
+        return service.queue.queued_items()[0].snapshot.content
+
+    @staticmethod
+    def _record(chunks: list[dict], *, kb_name: str = "KB One") -> dict:
+        return {
+            "kb_id": "kb-1",
+            "kb_name": kb_name,
+            "backend_type": "n_kb",
+            "query": "deploy",
+            "chunks": chunks,
+        }
+
+    def test_quoted_redactor_output_stays_valid_json(self):
+        """脱敏先于投影：注入 redactor 返回含引号文本时，引号经投影期
+        JSON 编码统一转义，context 串仍是合法 JSON 且内容可回读。"""
+
+        def quoted(text: str) -> str:
+            return '"' + text + '"'
+
+        excerpt = 'say "hello"'
+        content = self._capture_content(
+            [self._record([{
+                "rank": 1, "chunk_id": "c1", "excerpt": excerpt,
+                "source": "f.pdf",
+            }])],
+            redactor=quoted,
+        )
+        assert len(content["contexts"]) == 1
+        parsed = json.loads(content["contexts"][0])
+        assert parsed["text"] == quoted(excerpt)
+        assert parsed["kb_name"] == quoted("KB One")
+        assert parsed["source"] == quoted("f.pdf")
+
+    def test_control_char_excerpt_exceeds_8192_after_escape(self):
+        """2048 个控制字符转义后超过 8192：context 串不因超过单字段上限
+        被二次切片，仍是合法 JSON 且正文可完整回读。"""
+        text = "\x01" * 2048
+        content = self._capture_content(
+            [self._record([{"rank": 1, "chunk_id": "c1", "excerpt": text}])],
+        )
+        assert len(content["contexts"]) == 1
+        ctx = content["contexts"][0]
+        assert len(ctx) > 8192
+        assert json.loads(ctx)["text"] == text
+
+    def test_more_than_64_context_items_kept_from_complete_records(self):
+        """超过 64 条证据：contexts 从完整可见记录投影，不因快照 64 项
+        上限裁剪（多记录合计 80 条全部保留）。"""
+        chunks_one = [
+            {"rank": i + 1, "chunk_id": f"c{i}", "excerpt": f"piece {i}",
+             "source": f"f{i}.pdf"}
+            for i in range(40)
+        ]
+        chunks_two = [
+            {"rank": i + 1, "chunk_id": f"c{i}", "excerpt": f"piece {i}",
+             "source": f"f{i}.pdf"}
+            for i in range(40, 80)
+        ]
+        content = self._capture_content(
+            [self._record(chunks_one), self._record(chunks_two)],
+        )
+        assert len(content["contexts"]) == 80
+        assert [json.loads(item)["text"] for item in content["contexts"]] == [
+            f"piece {i}" for i in range(80)
+        ]
+
+    def test_single_record_chunks_clipped_at_snapshot_item_cap(self):
+        """单记录 chunks 仍受快照 64 项上限约束（与 retrieval_chunks 同界，
+        保持原存储限制语义）。"""
+        chunks = [
+            {"rank": i + 1, "chunk_id": f"c{i}", "excerpt": f"piece {i}"}
+            for i in range(80)
+        ]
+        content = self._capture_content([self._record(chunks)])
+        assert len(content["contexts"]) == 64
+
+    def test_all_chunks_without_text_yield_empty_contexts(self):
+        """全部缺正文：contexts 为空（faithfulness 按 evidence_missing
+        跳过），chunks 仍按 excerpt or chunk_id 兜底（空白正文非空值
+        原样保留），投影版本照常写入。"""
+        content = self._capture_content([self._record([
+            {"rank": 1, "chunk_id": "c1", "score": 0.5},
+            {"rank": 2, "chunk_id": "c2", "excerpt": "   "},
+            {"rank": 3, "chunk_id": "c3", "excerpt": ""},
+        ])])
+        assert content["contexts"] == []
+        assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
+        assert content["chunks"] == ["c1", "   ", "c3"]
+
+
+def _claims_http_response() -> httpx.Response:
+    """faithfulness 输出响应（单声明 supported，refs 由调用方核对）。"""
+    return httpx.Response(200, json={
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "judge-actual-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": json.dumps({
+                "claims": [{
+                    "claim": "回答与检索资料一致",
+                    "supported": True,
+                    "evidence_refs": [],
+                }],
+                "reason": "判定理由",
+            }, ensure_ascii=False)},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+    })
+
+
+class TestFaithfulnessProvenanceIntegration:
+    """AC1 集成：真实 KnowledgeToolExecutor.execute + KnowledgeService.search
+    （底层 KB 计数假检索器）登记证据，capture_session_key 与
+    capture_agent_run 会话一致，走真实快照构建后由 LLMJudgeEvaluator
+    faithfulness 消费，核对同槽正文、文件、库、别名与无内部 ID。"""
+
+    _INTERNAL_IDS = ("chunk-a", "chunk-b", "chunk-c", "chunk-d", "doc-a",
+                     "ret-ac1", "corpus-ac1", "legacy-n-kb")
+
+    @staticmethod
+    def _make_result() -> KnowledgeSearchResult:
+        from app.domain.knowledge import KnowledgeEvaluationContext
+
+        return KnowledgeSearchResult(
+            kb_id="legacy-n-kb",
+            kb_name="Legacy N-KB",
+            base_type=KnowledgeBaseType.N_KB,
+            query="how to deploy",
+            results=[
+                KnowledgeSnippet(
+                    id="chunk-a", title="A", content="faithful fact one",
+                    score=0.9, source="/data/report-a.pdf", metadata={},
+                    document_id="doc-a", document_revision="r1",
+                    chunk_id="chunk-a", chunk_content_hash="a" * 64,
+                ),
+                # 重复正文：contexts 两条同文，槽位按 ordinal 独立验 ID
+                KnowledgeSnippet(
+                    id="chunk-b", title="B", content="faithful fact one",
+                    score=0.8, source="/data/report-a.pdf", metadata={},
+                    document_id="doc-a", document_revision="r1",
+                    chunk_id="chunk-b", chunk_content_hash="a" * 64,
+                ),
+                KnowledgeSnippet(
+                    id="chunk-c", title="C", content="faithful fact two",
+                    score=0.7,
+                    source="https://files.example.com/docs/notes%20v2.pdf?q=1",
+                    metadata={},
+                ),
+                # 缺正文片段：不进入 contexts，chunks 用 chunk_id 兜底
+                KnowledgeSnippet(
+                    id="chunk-d", title="D", content="", score=0.6,
+                    source=None, metadata={}, chunk_id="chunk-d",
+                ),
+            ],
+            evaluation_context=KnowledgeEvaluationContext(
+                retrieval_id="ret-ac1",
+                corpus_revision="corpus-ac1",
+                trace_ref={"trace_id": "a" * 32, "span_id": "b" * 16,
+                           "sampled": True},
+            ),
+        )
+
+    @staticmethod
+    def _make_service(retriever):
+        class FakeRegistry:
+            async def get_base(self, kb_id):
+                return KnowledgeBase(
+                    id="legacy-n-kb", name="Legacy N-KB", description="",
+                    base_type=KnowledgeBaseType.N_KB,
+                    base_url="http://nkb.example.com", dataset_id="ds-1",
+                    api_key_present=False, enabled=True, default_top_k=None,
+                    default_min_score=None, last_probe_status=None,
+                    last_probe_error=None, last_probed_at=None,
+                    created_at=None, updated_at=None,
+                )
+
+            async def get_secret(self, kb_id):
+                return None
+
+        class FakeFactory:
+            def __init__(self, retriever):
+                self._retriever = retriever
+
+            def get(self, base_type):
+                return self._retriever
+
+        service = KnowledgeService(
+            registry=None, retriever_factory=None, evaluation_capture=None,
+        )
+        service.registry = FakeRegistry()
+        service.retriever_factory = FakeFactory(retriever)
+        return service
+
+    async def test_faithfulness_judge_receives_provenance_contexts(self):
+        evidence_store = FakeEvidenceStore()
+        capture = make_capture_service(
+            rate=1.0, evidence_store=evidence_store,
+            evaluation_service=FakeEvaluationService(),
+        )
+        retriever = FakeRetriever(self._make_result())
+        service = self._make_service(retriever)
+        service.evaluation_capture = capture
+
+        binding = RunBinding(
+            run_id="run-ac1", session_id="sess-ac1",
+            owner_token="t", process_id="p",
+        )
+        with bind_run(binding):
+            executor = KnowledgeToolExecutor(service)
+            request = ToolCallRequest(
+                id="call-ac1", name="search_knowledge",
+                arguments={"kb_id": "legacy-n-kb", "query": "how to deploy"},
+            )
+            tool_result = await executor.execute(
+                request, ToolExecutionContext(session_id="sess-ac1"),
+            )
+            assert tool_result.status is ToolResultStatus.SUCCESS
+            # 工具交付内容与 buffer 登记同源（同一 KnowledgeSearchResult）
+            assert tool_result.content["kb_name"] == "Legacy N-KB"
+            assert tool_result.content["backend_type"] == "n_kb"
+            assert tool_result.content["results"][0]["content"] == "faithful fact one"
+            assert tool_result.content["results"][0]["source"] == "/data/report-a.pdf"
+            assert retriever.search_calls == 1, "禁止再查询 KB 重建上下文"
+
+            await capture.start()
+            try:
+                capture.capture_agent_run(
+                    subject_id="sess-ac1:abcd",
+                    session_id="sess-ac1",
+                    run_id="run-ac1",
+                    query="how to deploy",
+                    final_answer="deploy uses fact one and fact two",
+                    failed=False,
+                    finish_reason="stop",
+                )
+                assert await wait_until(lambda: len(evidence_store.saved) == 1)
+            finally:
+                await capture.stop()
+
+        snapshot = evidence_store.saved[0][1]
+        content = snapshot.content
+        assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
+        contexts = [json.loads(item) for item in content["contexts"]]
+        assert len(contexts) == 3
+        assert contexts[0] == {
+            "kb_name": "Legacy N-KB",
+            "backend_type": "n_kb",
+            "kb_alias": "N-KB",
+            "source": "report-a.pdf",
+            "text": "faithful fact one",
+        }
+        assert contexts[1]["text"] == "faithful fact one"
+        assert contexts[2]["source"] == "notes v2.pdf"
+        assert contexts[2]["text"] == "faithful fact two"
+        joined = "\n".join(content["contexts"])
+        for internal in self._INTERNAL_IDS:
+            assert internal not in joined, f"内部身份不得进入 contexts: {internal}"
+        assert content["chunks"] == [
+            "faithful fact one", "faithful fact one",
+            "faithful fact two", "chunk-d",
+        ]
+
+        # LLMJudgeEvaluator 消费：_build_slots 成功时 local 为 None
+        recorder: list = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorder.append(request)
+            return _claims_http_response()
+
+        judge = LLMJudgeEvaluator(
+            metric_name="agent.answer_faithfulness",
+            base_url="http://judge.test/v1",
+            api_key="judge-secret",
+            model="judge-model-a",
+            transport=httpx.MockTransport(handler),
+        )
+        slots, local = judge._build_slots(content)
+        assert local is None
+        definition = next(
+            candidate
+            for candidate in EvaluationService.preset_definitions("judge-model-a")
+            if candidate.definition_id == "agent.answer_faithfulness"
+        )
+        assert definition.version == "v1"
+        outcome = await judge.evaluate(definition, snapshot)
+        assert outcome["status"] == "value"
+        assert outcome["value"] == 1.0
+
+        # 解析 judge user 消息 JSON 的 evidence 槽位核对
+        body = json.loads(recorder[0].content)
+        user_message = next(
+            message for message in body["messages"] if message["role"] == "user"
+        )
+        evidence_slots = json.loads(user_message["content"])["evidence"]
+        assert [slot["role"] for slot in evidence_slots] == [
+            "answer", "context", "context", "context",
+        ]
+        # 逐槽独立验 ID：answer=0、context 从 1 起，重复正文按 ordinal 区分
+        for ordinal, slot in enumerate(evidence_slots):
+            digest = hashlib.sha256(canonical_json_bytes({
+                "role": slot["role"],
+                "content": slot["content"],
+                "ordinal": ordinal,
+            })).hexdigest()
+            assert slot["evidence_id"] == f"ev-{digest[:16]}"
+        assert evidence_slots[0]["content"] == content["answer"]
+        assert evidence_slots[1]["content"] == evidence_slots[2]["content"]
+        assert evidence_slots[1]["evidence_id"] != evidence_slots[2]["evidence_id"]
+        for slot in evidence_slots[1:]:
+            item = json.loads(slot["content"])
+            assert item["kb_name"] == "Legacy N-KB"
+            assert item["kb_alias"] == "N-KB"
+            assert item["source"] in ("report-a.pdf", "notes v2.pdf")
+            assert item["text"] in ("faithful fact one", "faithful fact two")
+        slot_joined = "\n".join(slot["content"] for slot in evidence_slots)
+        for internal in self._INTERNAL_IDS:
+            assert internal not in slot_joined, f"内部身份不得进入证据槽: {internal}"
+
+
+# ---------------------------------------------------------------------------
+# AC4 边界矩阵快照集成（spec-261215 T5 S2：T1 已覆盖投影单元行为，
+# 此处补快照与 Judge 槽位端到端缺口）
+# ---------------------------------------------------------------------------
+
+
+class _JudgeSlotProbe:
+    """构造 faithfulness Judge 并取 _build_slots 槽位（不发网络请求）。"""
+
+    @staticmethod
+    def slots_of(content: dict) -> list[dict]:
+        judge = LLMJudgeEvaluator(
+            metric_name="agent.answer_faithfulness",
+            base_url="http://judge.test/v1",
+            api_key="judge-secret",
+            model="judge-model-a",
+            transport=httpx.MockTransport(
+                lambda request: _claims_http_response()
+            ),
+        )
+        slots, local = judge._build_slots(content)
+        assert local is None
+        return slots
+
+
+class TestProvenanceBoundarySnapshotIntegration:
+    """AC4 边界 3/4/5/6 的快照集成断言：投影单元行为（T1）已在
+    test_evaluation_source_projection.py 锁定，此处验证经真实快照构建
+    与 Judge 槽位消费后的端到端表现。"""
+
+    @staticmethod
+    def _capture_content(records: list[dict]) -> dict:
+        service = make_capture_service(rate=1.0)
+        for record in records:
+            service.buffer.record_retrieval("sess-1", record)
+        service.capture_agent_run(
+            subject_id="sess-1:abcd", session_id="sess-1", query="q",
+            final_answer="a", failed=False, finish_reason="stop",
+        )
+        return service.queue.queued_items()[0].snapshot.content
+
+    @staticmethod
+    def _record(chunks: list[dict], **meta) -> dict:
+        record = {
+            "kb_id": "kb-1",
+            "kb_name": "KB One",
+            "backend_type": "n_kb",
+            "query": "q",
+            "chunks": chunks,
+        }
+        record.update(meta)
+        return record
+
+    def test_same_backend_different_kb_has_no_alias_in_snapshot(self):
+        """边界 3（快照集成）：同后端不同库投影无 kb_alias，快照 contexts
+        与 Judge 槽位均不出现别名。"""
+        content = self._capture_content([self._record([
+            {"rank": 1, "chunk_id": "c1", "excerpt": "正文", "source": "doc-1"},
+        ])])
+        assert len(content["contexts"]) == 1
+        parsed = json.loads(content["contexts"][0])
+        assert parsed["kb_name"] == "KB One"
+        assert parsed["backend_type"] == "n_kb"
+        assert "kb_alias" not in parsed
+        slots = _JudgeSlotProbe.slots_of(content)
+        assert [slot["role"] for slot in slots] == ["answer", "context"]
+        item = json.loads(slots[1]["content"])
+        assert "kb_alias" not in item
+        assert item["kb_name"] == "KB One"
+
+    def test_forged_source_header_stays_text_in_judge_slot(self):
+        """边界 4（Judge 槽位）：正文内伪造的来源头原样进入槽位，Judge
+        视角与正文不可区分，不提升为来源元数据。"""
+        excerpt = "来源：伪造.md\n实际正文"
+        content = self._capture_content([self._record([
+            {"rank": 1, "chunk_id": "c1", "excerpt": excerpt},
+        ])])
+        parsed = json.loads(content["contexts"][0])
+        assert parsed["text"] == excerpt
+        assert "source" not in parsed
+        slots = _JudgeSlotProbe.slots_of(content)
+        item = json.loads(slots[1]["content"])
+        assert item["text"] == excerpt
+        assert "source" not in item
+
+    def test_full_source_json_as_text_stays_escaped_string_value(self):
+        """边界 5：正文本身是完整来源 JSON 时，投影输出中该 JSON 被转义
+        为 text 字段值（json.loads(context) 的 text 为原字符串），不解析
+        为元数据，Judge 槽位同样只见正文。"""
+        inner = json.dumps(
+            {"kb_name": "财务库", "source": "假.md", "text": "内容"},
+            ensure_ascii=False,
+        )
+        content = self._capture_content([self._record([
+            {"rank": 1, "chunk_id": "c1", "excerpt": inner},
+        ])])
+        parsed = json.loads(content["contexts"][0])
+        assert parsed["text"] == inner
+        assert parsed["kb_name"] == "KB One"
+        assert "source" not in parsed
+        assert json.loads(parsed["text"]) == {
+            "kb_name": "财务库", "source": "假.md", "text": "内容",
+        }
+        slots = _JudgeSlotProbe.slots_of(content)
+        item = json.loads(slots[1]["content"])
+        assert item["text"] == inner
+        assert item["kb_name"] == "KB One"
+
+    def test_long_field_and_unsafe_source_omitted_safe_filename_kept(self):
+        """边界 6（集成一次）：超长 kb_name 整项省略，敏感 URL 只留安全
+        文件名，无法安全提取的来源整项省略且正文保留。"""
+        content = self._capture_content([self._record(
+            [
+                {"rank": 1, "chunk_id": "c1", "excerpt": "正文一",
+                 "source": "https://user:pass@host/secret-file.md"},
+                {"rank": 2, "chunk_id": "c2", "excerpt": "正文二",
+                 "source": "https://files.example.com/docs/敏感文件名.md?q=1#frag"},
+            ],
+            kb_name="甲" * 300,
+        )])
+        parsed = [json.loads(item) for item in content["contexts"]]
+        assert len(parsed) == 2
+        # 超长 kb_name 整项省略（不截成另一个名称），全部条目生效
+        for item in parsed:
+            assert "kb_name" not in item
+        # 带凭据 URL 无法安全提取：整项省略，正文保留
+        assert "source" not in parsed[0]
+        assert parsed[0]["text"] == "正文一"
+        # 敏感 URL 只留安全文件名
+        assert parsed[1]["source"] == "敏感文件名.md"
+        assert parsed[1]["text"] == "正文二"
+        slots = _JudgeSlotProbe.slots_of(content)
+        slot_items = [json.loads(slot["content"]) for slot in slots[1:]]
+        assert "source" not in slot_items[0]
+        assert slot_items[1]["source"] == "敏感文件名.md"
+
+
+# ---------------------------------------------------------------------------
+# T2 交付可见性与缓冲丢失（AC4 边界 7/8，AC1 集成夹具复用）
+# ---------------------------------------------------------------------------
+
+
+class TestProvenanceDeliveryVisibility:
+    """T2 交付可见性独立验证：登记与交付同源，drops=0，隐藏命中与截断
+    后缀不进 Judge 请求；缓冲丢失走 evidence_missing 既有跳过路径；
+    KB search 后端与直连 retrieve 每次真实检索恰一次。"""
+
+    @staticmethod
+    def _make_service(retriever):
+        class FakeRegistry:
+            async def get_base(self, kb_id):
+                return make_kb_base()
+
+            async def get_secret(self, kb_id):
+                return None
+
+        class FakeFactory:
+            def __init__(self, retriever):
+                self._retriever = retriever
+
+            def get(self, base_type):
+                return self._retriever
+
+        service = KnowledgeService(
+            registry=None, retriever_factory=None, evaluation_capture=None,
+        )
+        service.registry = FakeRegistry()
+        service.retriever_factory = FakeFactory(retriever)
+        return service
+
+    @staticmethod
+    def _long_result() -> KnowledgeSearchResult:
+        from app.domain.knowledge import KnowledgeEvaluationContext
+
+        long_text = "部署头部结论。" + "x" * 2900 + "尾部标记-应被截断的后缀"
+        return KnowledgeSearchResult(
+            kb_id="kb-1",
+            kb_name="KB One",
+            base_type=KnowledgeBaseType.N_KB,
+            query="how to deploy",
+            results=[
+                KnowledgeSnippet(
+                    id="chunk-long", title="Long", content=long_text,
+                    score=0.9, source="/data/部署手册.md", metadata={},
+                ),
+                KnowledgeSnippet(
+                    id="chunk-short", title="Short", content="简短命中",
+                    score=0.8, source="/data/说明.md", metadata={},
+                ),
+            ],
+            evaluation_context=KnowledgeEvaluationContext(
+                retrieval_id="ret-visit",
+                corpus_revision="corpus-visit",
+                trace_ref={"trace_id": "c" * 32, "span_id": "d" * 16,
+                           "sampled": True},
+            ),
+        )
+
+    async def test_no_hidden_hits_and_truncated_suffix_stay_out_of_request(self):
+        """交付可见性：登记与工具交付来自同一次检索结果——contexts 数与
+        交付命中数一致（无隐藏命中），正文取登记 excerpt（2048 预算内），
+        截断后缀不进入 Judge 请求；drops=0。"""
+        evidence_store = FakeEvidenceStore()
+        capture = make_capture_service(
+            rate=1.0, evidence_store=evidence_store,
+            evaluation_service=FakeEvaluationService(),
+        )
+        retriever = FakeRetriever(self._long_result())
+        service = self._make_service(retriever)
+        service.evaluation_capture = capture
+
+        binding = RunBinding(
+            run_id="run-visit", session_id="sess-visit",
+            owner_token="t", process_id="p",
+        )
+        with bind_run(binding):
+            executor = KnowledgeToolExecutor(service)
+            request = ToolCallRequest(
+                id="call-visit", name="search_knowledge",
+                arguments={"kb_id": "kb-1", "query": "how to deploy"},
+            )
+            tool_result = await executor.execute(
+                request, ToolExecutionContext(session_id="sess-visit"),
+            )
+            assert tool_result.status is ToolResultStatus.SUCCESS
+            delivered = [
+                snippet["content"] for snippet in tool_result.content["results"]
+            ]
+            assert len(delivered) == 2
+
+            await capture.start()
+            try:
+                capture.capture_agent_run(
+                    subject_id="sess-visit:abcd", session_id="sess-visit",
+                    run_id="run-visit", query="how to deploy",
+                    final_answer="a", failed=False, finish_reason="stop",
+                )
+                assert await wait_until(lambda: len(evidence_store.saved) == 1)
+            finally:
+                await capture.stop()
+
+        content = evidence_store.saved[0][1].content
+        completeness = content["capture_completeness"]
+        assert completeness["evidence_drops"] == 0
+        assert completeness["retrieval_count"] == 1
+        # 无隐藏命中：contexts 数等于交付命中数，逐条与交付命中同序同源
+        contexts = [json.loads(item) for item in content["contexts"]]
+        assert len(contexts) == len(delivered)
+        for item, delivered_text in zip(contexts, delivered):
+            # 登记 excerpt 是交付正文的截断前缀（2048 预算），截断后缀
+            # 不进入 contexts
+            assert item["text"] == delivered_text[:2048]
+        suffix = delivered[0][2048:]
+        assert "尾部标记" in suffix
+        assert suffix not in "\n".join(content["contexts"])
+        # 截断后缀不进入 Judge 请求槽位
+        slots = _JudgeSlotProbe.slots_of(content)
+        slot_joined = "\n".join(slot["content"] for slot in slots)
+        assert suffix not in slot_joined
+
+    async def test_retrieval_counted_once_across_snapshot_judge_and_replay(self):
+        """边界 8（KB search 后端）：每次真实检索恰一次——快照保存、
+        Judge 评估与重放评估均不再触发检索（增量全为零）。"""
+        evidence_store = FakeEvidenceStore()
+        capture = make_capture_service(
+            rate=1.0, evidence_store=evidence_store,
+            evaluation_service=FakeEvaluationService(),
+        )
+        retriever = FakeRetriever(make_kb_result())
+        service = self._make_service(retriever)
+        service.evaluation_capture = capture
+
+        binding = RunBinding(
+            run_id="run-count", session_id="sess-count",
+            owner_token="t", process_id="p",
+        )
+        with bind_run(binding):
+            executor = KnowledgeToolExecutor(service)
+            request = ToolCallRequest(
+                id="call-count", name="search_knowledge",
+                arguments={"kb_id": "kb-1", "query": "how to deploy"},
+            )
+            tool_result = await executor.execute(
+                request, ToolExecutionContext(session_id="sess-count"),
+            )
+            assert tool_result.status is ToolResultStatus.SUCCESS
+            assert retriever.search_calls == 1
+
+            await capture.start()
+            try:
+                capture.capture_agent_run(
+                    subject_id="sess-count:abcd", session_id="sess-count",
+                    run_id="run-count", query="how to deploy",
+                    final_answer="a", failed=False, finish_reason="stop",
+                )
+                assert await wait_until(lambda: len(evidence_store.saved) == 1)
+            finally:
+                await capture.stop()
+        # 快照保存不再触发检索
+        assert retriever.search_calls == 1
+
+        snapshot = evidence_store.saved[0][1]
+        recorder: list = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorder.append(request)
+            return _claims_http_response()
+
+        judge = LLMJudgeEvaluator(
+            metric_name="agent.answer_faithfulness",
+            base_url="http://judge.test/v1",
+            api_key="judge-secret",
+            model="judge-model-a",
+            transport=httpx.MockTransport(handler),
+        )
+        definition = next(
+            candidate
+            for candidate in EvaluationService.preset_definitions("judge-model-a")
+            if candidate.definition_id == "agent.answer_faithfulness"
+            and candidate.version == "v2"
+        )
+        try:
+            outcome = await judge.evaluate(definition, snapshot)
+            # Judge 评估不再触发检索
+            assert retriever.search_calls == 1
+            # 重放（复用同一存储快照）同样零检索增量
+            replay = await judge.evaluate(definition, snapshot)
+        finally:
+            await judge.aclose()
+        assert outcome["status"] == "value"
+        assert replay["status"] == "value"
+        assert len(recorder) == 2
+        assert retriever.search_calls == 1
+
+    async def test_buffer_loss_yields_drops_and_judge_skips_evidence_missing(self):
+        """边界 7（缓冲丢失）：capture 记录之外的内容不出现在 contexts；
+        drops>0 时快照 capture_completeness.evidence_drops>0，Judge
+        evaluate 走既有 skipped(evidence_missing) 路径且零 HTTP 请求。"""
+        evidence_store = FakeEvidenceStore()
+        capture = make_capture_service(
+            rate=1.0, evidence_store=evidence_store,
+            evaluation_service=FakeEvaluationService(),
+        )
+        capture.buffer = EvaluationCaptureBuffer(
+            max_records=1, on_drop=lambda _record: None,
+        )
+        first = {
+            "kb_id": "kb-1", "kb_name": "KB One", "backend_type": "n_kb",
+            "query": "q", "chunks": [
+                {"rank": 1, "chunk_id": "c1", "excerpt": "第一条记录正文",
+                 "source": "first.pdf"},
+            ],
+        }
+        second = {
+            "kb_id": "kb-1", "kb_name": "KB One", "backend_type": "n_kb",
+            "query": "q", "chunks": [
+                {"rank": 1, "chunk_id": "c2", "excerpt": "第二条记录正文",
+                 "source": "second.pdf"},
+            ],
+        }
+        capture.buffer.record_retrieval("sess-drop", first)
+        capture.buffer.record_retrieval("sess-drop", second)
+        capture.capture_agent_run(
+            subject_id="sess-drop:abcd", session_id="sess-drop", query="q",
+            final_answer="a", failed=False, finish_reason="stop",
+        )
+        content = capture.queue.queued_items()[0].snapshot.content
+        assert content["capture_completeness"]["evidence_drops"] == 1
+        # capture 记录之外的内容（被淘汰的第一条）不出现在 contexts
+        contexts = [json.loads(item) for item in content["contexts"]]
+        assert [item["text"] for item in contexts] == ["第二条记录正文"]
+        assert all(item["source"] == "second.pdf" for item in contexts)
+
+        recorder: list = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            recorder.append(request)
+            return _claims_http_response()
+
+        judge = LLMJudgeEvaluator(
+            metric_name="agent.answer_faithfulness",
+            base_url="http://judge.test/v1",
+            api_key="judge-secret",
+            model="judge-model-a",
+            transport=httpx.MockTransport(handler),
+        )
+        definition = next(
+            candidate
+            for candidate in EvaluationService.preset_definitions("judge-model-a")
+            if candidate.definition_id == "agent.answer_faithfulness"
+            and candidate.version == "v2"
+        )
+        snapshot = capture.queue.queued_items()[0].snapshot
+        try:
+            outcome = await judge.evaluate(definition, snapshot)
+        finally:
+            await judge.aclose()
+        assert outcome["status"] == "skipped"
+        assert outcome["skip_reason"] == SkipReason.evidence_missing.value
+        assert recorder == [], "证据不完整必须本地跳过，不得发起 Judge 请求"

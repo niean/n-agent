@@ -377,7 +377,11 @@ async def test_adapter_collects_retrieval_evidence_from_tool_port():
     retrievals = evidence["retrievals"]
     assert len(retrievals) == 1
     entry = retrievals[0]
-    assert entry["backend"] == "n_kb"
+    # 缺 backend_type：不回填默认 n_kb（适配器默认值不作来源证据），
+    # backend 路由兼容键与 backend_type/kb_name 均为 None
+    assert entry["backend"] is None
+    assert entry["backend_type"] is None
+    assert entry["kb_name"] is None
     assert entry["run_id"] == "run-kb"
     assert entry["retrieval_id"] == "call-kb-1"
     assert entry["results"] == [_kb_result()]
@@ -552,8 +556,126 @@ async def test_adapter_parses_serialized_tool_result_wrapper():
     entry = retrievals[0]
     assert entry["backend"] == "n_kb"
     assert entry["kb_id"] == "legacy-n-kb"
+    # 来源字段原值透传（spec-261215）
+    assert entry["kb_name"] == "Legacy N-KB"
+    assert entry["backend_type"] == "n_kb"
     assert entry["query"] == "新增预算单元 新增预单"
     assert entry["results"][0]["content"] == "# 流程常见问题 新增预单"
+
+
+async def test_adapter_passthrough_kb_name_and_backend_type_dict_payload():
+    """faithfulness 来源透传（spec-261215）：dict 直载 payload 带
+    kb_name/backend_type 时 entry 两字段原值透传，不合成不改写。"""
+    from app.infrastructure.evaluation.scenario_adapters import (
+        ScenarioDashboardSSERunner,
+    )
+
+    body = _sse(_sse_chunks())
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/chat/sessions":
+            return httpx.Response(200)
+        return httpx.Response(200, content=body)
+
+    async def tool_reader(session_id):
+        return [
+            {
+                "id": "call-dict",
+                "run_id": "run-kb",
+                "tool_name": "search_knowledge",
+                "status": "success",
+                "result": {
+                    "kb_id": "kb-2",
+                    "kb_name": "KB Two",
+                    "backend_type": "ragflow",
+                    "query": "q",
+                    "results": [_kb_result()],
+                },
+            },
+        ]
+
+    runner = ScenarioDashboardSSERunner(
+        base_url="http://agent.test",
+        model="target-model",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        tool_evidence_reader=tool_reader,
+    )
+    try:
+        result = await runner.run_target(
+            type("T", (), {"kind": "agent_run"})(),
+            {
+                "session": {"namespace": "ns", "session_id": "sess-kb"},
+                "turns": [{"step_id": "turn-1", "message": "检索"}],
+            },
+        )
+    finally:
+        await runner.aclose()
+    assert result["status"] == "succeeded"
+    entry = result["output"]["scenario_evidence"]["retrievals"][0]
+    assert entry["kb_name"] == "KB Two"
+    assert entry["backend_type"] == "ragflow"
+    assert entry["backend"] == "ragflow"
+    assert entry["kb_id"] == "kb-2"
+
+
+async def test_adapter_serialized_wrapper_without_backend_type_not_backfilled():
+    """JSON content 包装缺 backend_type/kb_name：entry 字段为 None，
+    不回填默认来源（来源投影无该键，不补猜）。"""
+    from app.infrastructure.evaluation.scenario_adapters import (
+        ScenarioDashboardSSERunner,
+    )
+
+    body = _sse(_sse_chunks())
+    record = {
+        "id": "call-serialized-nosrc",
+        "run_id": "run-kb",
+        "tool_name": "search_knowledge",
+        "status": "success",
+        "result": json.dumps(
+            {
+                "tool_call_id": "call-serialized-nosrc",
+                "name": "search_knowledge",
+                "status": "success",
+                "content": {
+                    "query": "q",
+                    "results": [_kb_result()],
+                },
+                "duration_ms": 12,
+            },
+            ensure_ascii=False,
+        ),
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/chat/sessions":
+            return httpx.Response(200)
+        return httpx.Response(200, content=body)
+
+    async def tool_reader(session_id):
+        return [record]
+
+    runner = ScenarioDashboardSSERunner(
+        base_url="http://agent.test",
+        model="target-model",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        tool_evidence_reader=tool_reader,
+    )
+    try:
+        result = await runner.run_target(
+            type("T", (), {"kind": "agent_run"})(),
+            {
+                "session": {"namespace": "ns", "session_id": "sess-kb"},
+                "turns": [{"step_id": "turn-1", "message": "检索"}],
+            },
+        )
+    finally:
+        await runner.aclose()
+    assert result["status"] == "succeeded"
+    entry = result["output"]["scenario_evidence"]["retrievals"][0]
+    assert entry["backend"] is None
+    assert entry["backend_type"] is None
+    assert entry["kb_name"] is None
+    assert entry["kb_id"] is None
 
 
 # ---------------------------------------------------------------------------

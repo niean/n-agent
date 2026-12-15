@@ -83,6 +83,11 @@ from typing import Any, Callable, Mapping, Sequence
 
 import asyncio
 
+from app.application.evaluation_source_projection import (
+    SOURCE_PROJECTION_VERSION,
+    _chunk_text,
+    project_contexts,
+)
 from app.application.evaluation_service import (
     DefinitionKey,
     EvaluationService,
@@ -878,6 +883,11 @@ class EvaluationExperimentRunner:
             {
                 "retrieval_id": str(entry.get("retrieval_id") or ""),
                 "corpus_revision": entry.get("corpus_revision"),
+                # faithfulness 来源透传（spec-261215）：kb_id/kb_name/
+                # backend_type 原值保留，缺失为 None 不补默认
+                "kb_id": entry.get("kb_id"),
+                "kb_name": entry.get("kb_name"),
+                "backend_type": entry.get("backend_type"),
                 "query": entry.get("query"),
                 "results": list(entry.get("results") or []),
                 "chunks": list(entry.get("chunks") or []),
@@ -990,7 +1000,6 @@ class EvaluationExperimentRunner:
             "answer": str(answer_text) if answer_text else None,
             "reference": reference_text,
             "chunks": chunk_texts or None,
-            "contexts": chunk_texts or None,
             "query": query_text or None,
         }
         # plan T3/T6：schema 2 场景负载落快照——assertions 来自 case 冻结
@@ -1041,22 +1050,76 @@ class EvaluationExperimentRunner:
         from app.application.evaluation_capture import (
             _FORBIDDEN_KEY_FRAGMENTS,
             _default_redact,
+            _record_source,
+            _truncate_record_text,
         )
 
         def _snapshot_redactor(text: str) -> str:
             return _default_redact(self._redactor(text))
 
+        # contexts 来源投影（spec-261215，与线上 capture T2 同一规则）：
+        # redact-then-project——先对检索条目的投影副本逐条走双层脱敏，
+        # 再经 project_contexts 生成最终 contexts。投影副本独立构造：正文
+        # 取 text/excerpt/content 首个非空字符串并按线上登记预算
+        # （_truncate_record_text）限长，source 按 T1 清洗限长（与线上
+        # 登记期同一 _record_source）；原实验记录（retrievals/chunks 键）
+        # 不静默裁剪，整体超限仍走 evidence_oversized。chunks 空回退
+        # results（与 chunk_texts 同一 fallback）。空白判定两槽存在已知
+        # 不对称：contexts 经 T1 _chunk_text 把纯空白正文视为空、回退
+        # excerpt/content 并保留原文空白，而旧 chunks 槽先按原值取
+        # text/excerpt 再 strip 判空——纯空白 text 的片段两槽可能合法
+        # 不同，属预期而非缺陷。
+        projection_records: list[dict[str, Any]] = []
+        for entry in retrievals:
+            projection_chunks: list[Any] = []
+            for chunk in entry["chunks"] or entry["results"]:
+                if isinstance(chunk, Mapping):
+                    text = _chunk_text(chunk)
+                    projection_chunks.append({
+                        "excerpt": (
+                            _truncate_record_text(text)
+                            if text is not None
+                            else None
+                        ),
+                        "source": _record_source(chunk.get("source")),
+                    })
+                elif isinstance(chunk, str):
+                    # 实验兼容纯字符串片段（字符串本身即正文）
+                    projection_chunks.append(_truncate_record_text(chunk))
+            projection_records.append({
+                "kb_id": entry.get("kb_id"),
+                "kb_name": entry.get("kb_name"),
+                "backend_type": entry.get("backend_type"),
+                "chunks": projection_chunks,
+            })
+        projected_contexts = project_contexts(
+            _redact_experiment_value(
+                projection_records,
+                _snapshot_redactor,
+                forbidden_fragments=_FORBIDDEN_KEY_FRAGMENTS,
+            )
+        )
+        content["contexts"] = projected_contexts or None
+        content["contexts_projection"] = SOURCE_PROJECTION_VERSION
+
         # 先做序列化预检（与 save_snapshot 的 canonical_json_bytes 同一
         # 判据）：不可序列化的证据按 evidence_missing 显式 skip，不得被
         # 脱敏投影或禁含键剔除静默吞掉后伪装成完整证据
         canonical_json_bytes(content)
+        # contexts 编码串不进全局脱敏（对 JSON 串二次脱敏会破坏编码完
+        # 整性，同线上 T2 顺序：投影前已逐条脱敏）；contexts_projection
+        # 为常量串，脱敏幂等可随全局通过
         redacted = _redact_experiment_value(
-            content,
+            {
+                key: value for key, value in content.items()
+                if key != "contexts"
+            },
             _snapshot_redactor,
             forbidden_fragments=_FORBIDDEN_KEY_FRAGMENTS,
         )
         if not isinstance(redacted, dict):  # pragma: no cover - 防御
             raise EvaluationValidationError("实验快照脱敏后退化失败")
+        redacted["contexts"] = content["contexts"]
         snapshot = EvidenceSnapshot(
             content=redacted,
             redaction_version=EXPERIMENT_REDACTION_VERSION,

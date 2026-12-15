@@ -33,10 +33,15 @@ def _kb_retrievals(records: Any) -> list[dict[str, Any]]:
     """正式端口 search_knowledge 成功记录 -> 检索证据条目（plan T8）。
 
     只透传不合成：results 为后端原始条目（含 title/content/source/
-    document_revision），backend 取记录 backend_type（search_knowledge
-    即 N-KB 检索工具），kb_id 随条目透传；run_id 沿用记录归属供跨 run
-    证据过滤。端口实测形态：result 是序列化 JSON 字符串，工具负载在
-    content 键下——两种形态（dict 直载 / str 包装）都接受。"""
+    document_revision），kb_id/kb_name/backend_type 随 payload 原值透传，
+    缺失不补默认（spec 5.2：适配器默认 backend 值不作来源证据）。
+    既有 `or "n_kb"` 默认回填一并移除：payload 缺 backend_type 时
+    backend/backend_type 均为 None，该条目按设计被排除在文档身份追踪
+    （_document_targets）与 kb 断言之外（此前会被默认成 n_kb 而计入），
+    属预期收紧。backend 为路由兼容键，仅供上述既有非来源逻辑，来源
+    投影不读取；run_id 沿用记录归属供跨 run 证据过滤。端口实测
+    形态：result 是序列化 JSON 字符串，工具负载在 content 键下——两种
+    形态（dict 直载 / str 包装）都接受。"""
     entries: list[dict[str, Any]] = []
     for call in records if isinstance(records, list) else []:
         if not isinstance(call, Mapping):
@@ -63,12 +68,14 @@ def _kb_retrievals(records: Any) -> list[dict[str, Any]]:
         results = payload.get("results")
         if not isinstance(results, list):
             continue
-        backend = payload.get("backend_type") or "n_kb"
+        backend = payload.get("backend_type")
         entries.append(
             {
                 "retrieval_id": str(call.get("id") or ""),
-                "backend": str(backend),
+                "backend": backend,
                 "kb_id": payload.get("kb_id"),
+                "kb_name": payload.get("kb_name"),
+                "backend_type": payload.get("backend_type"),
                 "query": payload.get("query"),
                 "results": list(results),
                 "run_id": call.get("run_id"),
@@ -312,10 +319,11 @@ class ScenarioDashboardSSERunner:
     async def _read_tool_evidence(self, session_id: str) -> dict[str, Any]:
         """正式端口读取真实工具证据；读取失败按 incomplete（≠空集合）。
 
-        plan T8：search_knowledge 成功记录派生为检索证据条目（backend
-        标记 n_kb，results 原样透传后端条目含 title/content/source/
-        document_revision），不合成、不改写；失败记录与非法载荷不产生
-        检索条目（断言层按无证据失败，不当作通过）。"""
+        plan T8：search_knowledge 成功记录派生为检索证据条目（来源字段
+        kb_id/kb_name/backend_type 原值透传，缺失不补默认；results 原样
+        透传后端条目含 title/content/source/document_revision），不合成、
+        不改写；失败记录与非法载荷不产生检索条目（断言层按无证据失败，
+        不当作通过）。"""
         if self._tool_reader is not None:
             try:
                 records = await self._tool_reader(session_id)

@@ -918,3 +918,10 @@ AI 自主维护，人工可通过提示或建议触发新增/修正。
 - 根因：Agent 租约过期会取消执行器，取消异常穿过调度用例退出轮询；健康状态只读取配置。
 - 教训：区分子执行取消和调度器关闭。子执行取消时写入业务终态，轮询意外失败时记录异常并按已有周期重试。健康探测读取运行状态，并暴露最近一次成功轮询时间。
 - 来源：2026-12-13 定时任务停摆修复。
+
+### P103: E2E 批量失败按"观测栈健康->索引滞后->外部fixture漂移"顺序排查
+
+- 现象：全量 E2E 首轮 0/12 对话用例全部 `trace_incomplete`（Trace 采集初始化失败: ValueError）；第二轮单用例 acp-weather-chat 连续 3 次取不到 Trace 而其它用例正常；评估套件三元对账 Langfuse Score 回读恒 0/3。
+- 根因：三类环境/数据问题叠加。(1) pyroscope 容器 5 天前 OOMKilled（上限 192MB），profile 信号 upload_failed 使 OTel 自检整体 degraded，trace_report 对自检严格要求 healthy 即初始化失败；traces/metrics/logs 均正常。(2) Tempo 搜索索引滞后超过采集器 30s 超时，Trace 稍后完整可查。(3) 外部 fixture 漂移：用例目标网站下线；mem0 SaaS 账号真实记忆（"西瓜取代樱桃"）覆盖了用例预期，且写入 429 限流；evaluation_e2e 硬编码 score name judge-v1 而指标定义已升 v3（payload 实际 judge-v3）。
+- 教训：E2E 批量失败先查 `/chat/observations/otel` 自检与观测栈容器状态（Exited/OOMKilled 优先于查应用）；单用例取不到 Trace 时先手动复现 Tempo TraceQL 再定结论（索引滞后 vs 未上报）；断言外部 SaaS 数据的用例（mem0/memories、Langfuse score name）禁止硬编码版本或账号状态，应从账本冻结 payload 动态提取；工作区文件冲突用重命名保留（沿用 .pre-YYYYMMDD-backup 先例）而非删除。
+- 来源：2026-12-15 全量 E2E（保留会话模式）修复；pyroscope 重启恢复 healthy、score name 改动态提取后评估 4/4，最终聚合 18/18。

@@ -432,3 +432,106 @@ def test_kb_direct_target_runner_error_is_transport():
     )
     assert result["status"] == "transport_error"
     assert result["retrievals"] == []
+
+
+def test_kb_direct_target_runner_passthrough_source_metadata():
+    """faithfulness 来源透传（spec-261215）：response 携带 kb_id/kb_name/
+    backend_type 时 entry 三字段原值透传，不合成不改写。"""
+
+    async def retrieve(payload):
+        return {
+            "retrieval_id": "ret-src",
+            "trace_id": HEX32,
+            "span_id": HEX16,
+            "corpus_revision": "corp-1",
+            "kb_id": "legacy-n-kb",
+            "kb_name": "Legacy N-KB",
+            "backend_type": "n_kb",
+            "query": "q",
+            "results": [{"content": "fact", "source": "/data/a.pdf"}],
+            "chunks": [],
+        }
+
+    runner = KBDirectTargetRunner(retrieve=retrieve)
+    result = asyncio.run(
+        runner.run_target(
+            object(),
+            {"session": {}, "turns": [{"query": "q"}]},
+        )
+    )
+    assert result["status"] == "succeeded"
+    entry = result["retrievals"][0]
+    assert entry["kb_id"] == "legacy-n-kb"
+    assert entry["kb_name"] == "Legacy N-KB"
+    assert entry["backend_type"] == "n_kb"
+
+
+def test_kb_direct_target_runner_missing_source_metadata_not_backfilled():
+    """response 缺 kb_id/kb_name/backend_type：entry 值为 None，不回填
+    默认来源（适配器默认 backend 不作来源证据），也不读出 backend 键。"""
+
+    async def retrieve(payload):
+        return {
+            "retrieval_id": "ret-nosrc",
+            "trace_id": HEX32,
+            "span_id": HEX16,
+            "corpus_revision": "corp-1",
+            "query": "q",
+            "results": [{"chunk_id": "c1"}],
+            "chunks": [],
+        }
+
+    runner = KBDirectTargetRunner(retrieve=retrieve)
+    result = asyncio.run(
+        runner.run_target(
+            object(),
+            {"session": {}, "turns": [{"query": "q"}]},
+        )
+    )
+    assert result["status"] == "succeeded"
+    entry = result["retrievals"][0]
+    assert entry["kb_id"] is None
+    assert entry["kb_name"] is None
+    assert entry["backend_type"] is None
+    assert "backend" not in entry
+
+
+def test_kb_direct_target_runner_retrieves_exactly_once_per_turn():
+    """AC4 边界 8（直连 retrieve，spec-261215）：每次真实检索恰一次——
+    retrieve 逐轮恰调用一次，检索条目构建不产生额外调用。重放零增量
+    依赖实验侧结构设计（重放复用存储快照，不经本 runner），本测试不
+    覆盖该路径。"""
+    calls: list[dict] = []
+
+    async def retrieve(payload):
+        calls.append(dict(payload))
+        return {
+            "retrieval_id": f"ret-{len(calls)}",
+            "trace_id": HEX32,
+            "span_id": HEX16,
+            "corpus_revision": "corp-1",
+            "kb_id": "legacy-n-kb",
+            "kb_name": "Legacy N-KB",
+            "backend_type": "n_kb",
+            "results": [{"content": f"fact-{len(calls)}"}],
+            "chunks": [],
+        }
+
+    runner = KBDirectTargetRunner(retrieve=retrieve)
+    result = asyncio.run(
+        runner.run_target(
+            object(),
+            {
+                "session": {"namespace": "ns", "session_id": "sid"},
+                "turns": [{"query": "q1"}, {"query": "q2"}],
+            },
+        )
+    )
+    assert result["status"] == "succeeded"
+    assert len(result["retrievals"]) == 2
+    assert len(calls) == 2
+    assert [call["query"] for call in calls] == ["q1", "q2"]
+    # 每次检索的 retrieval_id 唯一，条目与调用一一对应
+    assert [entry["retrieval_id"] for entry in result["retrievals"]] == [
+        "ret-1", "ret-2",
+    ]

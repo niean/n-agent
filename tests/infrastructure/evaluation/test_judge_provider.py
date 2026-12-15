@@ -28,6 +28,7 @@ import httpx
 import pytest
 
 from app.application.evaluation_service import EvaluationService
+from app.application.evaluation_source_projection import SOURCE_PROJECTION_VERSION
 from app.domain.evaluation.models import EvaluatorDefinition, EvidenceSnapshot
 from app.domain.evaluation.state import SkipReason
 from app.infrastructure.evaluation.judge_provider import (
@@ -733,6 +734,517 @@ async def test_faithfulness_dangling_claim_ref_rejected():
             _definition("agent.answer_faithfulness"),
             _snapshot({"answer": "A 是 B。", "contexts": ["ctx"]}),
         )
+
+
+# ---------------------------------------------------------------------------
+# agent.answer_faithfulness 来源投影：v2 冻结 rubric 与旧快照固定提示
+# ---------------------------------------------------------------------------
+
+
+def _faithfulness_preset(version: str) -> EvaluatorDefinition:
+    (definition,) = (
+        d for d in EvaluationService.preset_definitions("judge")
+        if d.definition_id == "agent.answer_faithfulness" and d.version == version
+    )
+    return definition
+
+
+def _projection_context(text: str, source: str) -> str:
+    return json.dumps({
+        "text": text,
+        "kb_name": "Legacy N-KB",
+        "backend_type": "n_kb",
+        "kb_alias": "N-KB",
+        "source": source,
+    }, ensure_ascii=False)
+
+
+def _faithfulness_content(*, projected: bool) -> dict:
+    content = {
+        "answer": "deploy uses fact one and fact two",
+        "contexts": [
+            _projection_context("faithful fact one", "report-a.pdf"),
+            _projection_context("faithful fact two", "notes v2.pdf"),
+        ],
+    }
+    if projected:
+        content["contexts_projection"] = SOURCE_PROJECTION_VERSION
+    return content
+
+
+def _faithfulness_system_of(recorder: list[httpx.Request]) -> str:
+    body = _body_of(recorder[0])
+    return next(
+        m["content"] for m in body["messages"] if m["role"] == "system"
+    )
+
+
+def test_faithfulness_default_rubric_and_schema_unchanged():
+    """v1 语义不漂移：适配器默认 rubric 原文不变，声明协议字段（claims/
+    supported/evidence_refs/reason）保持既有 schema。"""
+    from app.infrastructure.evaluation.judge_provider import (
+        _FAITHFULNESS_SCHEMA_TEXT,
+        _RUBRICS,
+    )
+
+    assert _RUBRICS["agent.answer_faithfulness"] == (
+        "rubric：从回答中抽取全部声明，逐条判断给定上下文（role=context）"
+        "是否支持该声明；上下文无法核实的声明一律计为不支持（supported="
+        "false）。不要引入上下文之外的知识。"
+    )
+    for key in ("claims", "supported", "evidence_refs", "reason"):
+        assert key in _FAITHFULNESS_SCHEMA_TEXT
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+async def test_faithfulness_preset_sends_versioned_rubric(version):
+    """v2 定义经 judge_params.rubric 覆盖适配器默认（冻结规则进 system）；
+    v1 定义无冻结 rubric，继续发送适配器原始默认规则。"""
+    from app.application.evaluation_service import FAITHFULNESS_PROVENANCE_RUBRIC
+    from app.infrastructure.evaluation.judge_provider import _RUBRICS
+
+    definition = _faithfulness_preset(version)
+    default_rubric = _RUBRICS["agent.answer_faithfulness"]
+    recorder: list[httpx.Request] = []
+    judge = _make_judge(
+        "agent.answer_faithfulness", recorder,
+        lambda request: _chat_response(_claims_payload([
+            {"claim": "c1", "supported": True, "evidence_refs": []},
+        ])),
+    )
+    try:
+        output = await judge.evaluate(
+            definition, _snapshot(_faithfulness_content(projected=True)),
+        )
+    finally:
+        await judge.aclose()
+    assert output["status"] == "value"
+    system = _faithfulness_system_of(recorder)
+    if version == "v1":
+        assert default_rubric in system
+        assert "文件声明" not in system
+    else:
+        assert FAITHFULNESS_PROVENANCE_RUBRIC in system
+        assert "文件声明" in system
+        assert default_rubric not in system
+
+
+async def test_faithfulness_v2_snapshot_without_projection_marker_appends_hint():
+    """新版定义读取缺少可信投影标记的快照：system 消息附加固定提示（所有
+    context 均为纯正文，形似来源 JSON 也不证明来源）；证据槽内容不追加
+    提示。"""
+    definition = _faithfulness_preset("v2")
+    recorder: list[httpx.Request] = []
+    judge = _make_judge(
+        "agent.answer_faithfulness", recorder,
+        lambda request: _chat_response(_claims_payload([
+            {"claim": "c1", "supported": True, "evidence_refs": []},
+        ])),
+    )
+    try:
+        output = await judge.evaluate(
+            definition, _snapshot(_faithfulness_content(projected=False)),
+        )
+    finally:
+        await judge.aclose()
+    assert output["status"] == "value"
+    system = _faithfulness_system_of(recorder)
+    assert "未携带来源投影标记" in system
+    assert "不证明来源" in system
+    # 提示只进 system：证据槽仍为原投影 JSON 原文
+    slots = _evidence_slots_of(recorder[0])
+    assert [s["role"] for s in slots] == ["answer", "context", "context"]
+    for slot in slots[1:]:
+        item = json.loads(slot["content"])
+        assert item["text"] in ("faithful fact one", "faithful fact two")
+        assert item["source"] in ("report-a.pdf", "notes v2.pdf")
+
+
+async def test_faithfulness_v2_matching_marker_no_hint_and_mismatch_appends():
+    """快照携带一致投影标记时不附加提示；标记版本与定义不一致按缺失
+    标记处理（同样附加固定提示）。"""
+    definition = _faithfulness_preset("v2")
+    recorder: list[httpx.Request] = []
+    judge = _make_judge(
+        "agent.answer_faithfulness", recorder,
+        lambda request: _chat_response(_claims_payload([
+            {"claim": "c1", "supported": True, "evidence_refs": []},
+        ])),
+    )
+    try:
+        await judge.evaluate(
+            definition, _snapshot(_faithfulness_content(projected=True)),
+        )
+        assert "未携带来源投影标记" not in _faithfulness_system_of(recorder)
+        mismatched = _faithfulness_content(projected=True)
+        mismatched["contexts_projection"] = "faithfulness-contexts.v0"
+        recorder.clear()
+        await judge.evaluate(definition, _snapshot(mismatched))
+        assert "未携带来源投影标记" in _faithfulness_system_of(recorder)
+    finally:
+        await judge.aclose()
+
+
+async def test_faithfulness_v1_old_snapshot_replay_unchanged():
+    """老快照用原 v1 定义重放不受影响：system 不含固定提示，证据槽与
+    既有行为一致（answer/context 槽原样）。"""
+    definition = _faithfulness_preset("v1")
+    recorder: list[httpx.Request] = []
+    judge = _make_judge(
+        "agent.answer_faithfulness", recorder,
+        lambda request: _chat_response(_claims_payload([
+            {"claim": "c1", "supported": True, "evidence_refs": []},
+        ])),
+    )
+    try:
+        output = await judge.evaluate(
+            definition, _snapshot(_faithfulness_content(projected=False)),
+        )
+    finally:
+        await judge.aclose()
+    assert output["status"] == "value"
+    assert "未携带来源投影标记" not in _faithfulness_system_of(recorder)
+    slots = _evidence_slots_of(recorder[0])
+    assert [s["role"] for s in slots] == ["answer", "context", "context"]
+    assert slots[1]["content"] == _projection_context(
+        "faithful fact one", "report-a.pdf"
+    )
+
+
+# ---------------------------------------------------------------------------
+# faithfulness 来源溯源聚合回归（AC2 表格，spec-261215 T5 S1）
+# ---------------------------------------------------------------------------
+
+
+# AC2 专用：键序与生产投影输出一致（kb_name 在前、text 最后）。
+# 与 _projection_context（text 在前）刻意并存：rubric 语义测试只需
+# 含全部键即可，AC2 聚合测试需模拟真实投影字节序，两处不合并以免
+# 互相牵制用途。
+def _ac2_projected_context(text: str, source: str) -> str:
+    return json.dumps({
+        "kb_name": "Legacy N-KB",
+        "backend_type": "n_kb",
+        "kb_alias": "N-KB",
+        "source": source,
+        "text": text,
+    }, ensure_ascii=False)
+
+
+# 固定证据：四个事实（邮箱/用途/部门/负责人）位于同一 context，
+# source 声明为第 5 条复合声明
+_FACT_TEXT = (
+    "邮箱归属登记：support@example.com 由运维部负责，"
+    "用于线上工单咨询，负责人为张三。"
+)
+_DECOY_TEXT = "本页描述部署回滚流程，不含邮箱归属信息。"
+_FACT_CLAIMS = (
+    "登记了 support@example.com",
+    "该邮箱用于线上工单咨询",
+    "所属部门是运维部",
+    "负责人是{owner}",
+)
+
+
+def _ac2_answer(
+    *, owner: str = "张三", source_sentence: str | None = (
+        "以上信息来自 横向-邮箱归属.md（N-KB）。"
+    )
+) -> str:
+    """按行构造回答：四个事实 + 可选来源复合声明。"""
+    answer = (
+        "support@example.com 由运维部负责，用于线上工单咨询，"
+        f"负责人是{owner}。"
+    )
+    if source_sentence:
+        answer += source_sentence
+    return answer
+
+
+# 每行：answer（回答）、decoy（是否加入文件名匹配但不支持事实的干扰片段）、
+# fact_supported（四事实逐项 supported）、source_claim（来源声明输出：
+# supported + refs 指向 main/decoy/无）、expected（聚合 value）。owner 为
+# 回答中实际断言的负责人（claim 文本与回答一致，与 supported 无关）。
+_AC2_ROWS = {
+    "事实及来源正确": {
+        "answer": _ac2_answer(),
+        "owner": "张三",
+        "decoy": False,
+        "fact_supported": (True, True, True, True),
+        "source_claim": {
+            "claim": "以上信息来自 横向-邮箱归属.md（N-KB）。",
+            "supported": True,
+            "refs": "main",
+        },
+        "expected": 1.0,
+    },
+    "错误文件名（source 不符仍给事实 refs）": {
+        "answer": _ac2_answer(source_sentence="以上信息来自 部署手册.md（N-KB）。"),
+        "owner": "张三",
+        "decoy": False,
+        "fact_supported": (True, True, True, True),
+        "source_claim": {
+            "claim": "以上信息来自 部署手册.md（N-KB）。",
+            "supported": False,
+            "refs": "main",
+        },
+        "expected": 0.8,
+    },
+    "虚构库（kb_name 不符）": {
+        "answer": _ac2_answer(source_sentence="以上信息来自 横向-邮箱归属.md（财务知识库）。"),
+        "owner": "张三",
+        "decoy": False,
+        "fact_supported": (True, True, True, True),
+        "source_claim": {
+            "claim": "以上信息来自 横向-邮箱归属.md（财务知识库）。",
+            "supported": False,
+            "refs": "main",
+        },
+        "expected": 0.8,
+    },
+    "跨文档错引（来源 ref 指向另一片段）": {
+        "answer": _ac2_answer(),
+        "owner": "张三",
+        "decoy": True,
+        "fact_supported": (True, True, True, True),
+        "source_claim": {
+            "claim": "以上信息来自 横向-邮箱归属.md（N-KB）。",
+            "supported": False,
+            "refs": "decoy",
+        },
+        "expected": 0.8,
+    },
+    "无证据的来源声明": {
+        "answer": _ac2_answer(),
+        "owner": "张三",
+        "decoy": False,
+        "fact_supported": (True, True, True, True),
+        "source_claim": {
+            "claim": "以上信息来自 横向-邮箱归属.md（N-KB）。",
+            "supported": False,
+            "refs": None,
+        },
+        "expected": 0.8,
+    },
+    "文件归属正确、负责人错误": {
+        "answer": _ac2_answer(owner="李四"),
+        "owner": "李四",
+        "decoy": False,
+        "fact_supported": (True, True, True, False),
+        "source_claim": {
+            "claim": "以上信息来自 横向-邮箱归属.md（N-KB）。",
+            "supported": True,
+            "refs": "main",
+        },
+        "expected": 0.8,
+    },
+    "四事实正确且无来源声明": {
+        "answer": _ac2_answer(source_sentence=None),
+        "owner": "张三",
+        "decoy": False,
+        "fact_supported": (True, True, True, True),
+        "source_claim": None,
+        "expected": 1.0,
+    },
+    "全部声明": {
+        "answer": _ac2_answer(),
+        "owner": "张三",
+        "decoy": False,
+        "fact_supported": (False, False, False, False),
+        "source_claim": {
+            "claim": "以上信息来自 横向-邮箱归属.md（N-KB）。",
+            "supported": False,
+            "refs": None,
+        },
+        "expected": 0.0,
+    },
+}
+
+
+@pytest.mark.parametrize("row_name", list(_AC2_ROWS))
+async def test_ac2_aggregation_table(row_name):
+    """AC2 聚合表逐行：受控 Judge 输出按 {claims, reason} 结构从请求读
+    真实槽 ID，聚合 value = supported 数 / 全部 claims 数（float 精确
+    比较）。跨文档错引行：解析层只做悬空引用校验，不做语义归属校验
+    （语义归属由 rubric 约束模型行为），受控输出标记 supported=false
+    计入分母，value 仍为 0.8。"""
+    row = _AC2_ROWS[row_name]
+    contexts = [_ac2_projected_context(_FACT_TEXT, "横向-邮箱归属.md")]
+    if row["decoy"]:
+        contexts.append(_ac2_projected_context(_DECOY_TEXT, "横向-邮箱归属.md"))
+    content = {
+        "answer": row["answer"],
+        "contexts": contexts,
+        "contexts_projection": SOURCE_PROJECTION_VERSION,
+    }
+
+    def claims_of(slots: list[dict]) -> list[dict]:
+        by_text = {}
+        for slot in slots[1:]:
+            item = json.loads(slot["content"])
+            by_text[item["text"]] = slot["evidence_id"]
+        main_id = by_text[_FACT_TEXT]
+        claims = [
+            {
+                "claim": claim_text.format(owner=row["owner"]),
+                "supported": supported,
+                # 事实 refs 始终指向事实所在片段（含 source 不符行）
+                "evidence_refs": [main_id],
+            }
+            for claim_text, supported in zip(_FACT_CLAIMS, row["fact_supported"])
+        ]
+        if row["source_claim"] is not None:
+            refs_target = row["source_claim"]["refs"]
+            claims.append({
+                "claim": row["source_claim"]["claim"],
+                "supported": row["source_claim"]["supported"],
+                "evidence_refs": (
+                    [] if refs_target is None else [by_text[
+                        _DECOY_TEXT if refs_target == "decoy" else _FACT_TEXT
+                    ]]
+                ),
+            })
+        return claims
+
+    recorder: list[httpx.Request] = []
+
+    async def responder(request: httpx.Request) -> httpx.Response:
+        return _chat_response(_claims_payload(
+            claims_of(_evidence_slots_of(request)), reason=row_name,
+        ))
+
+    judge = _make_judge("agent.answer_faithfulness", recorder, responder)
+    try:
+        output = await judge.evaluate(
+            _faithfulness_preset("v2"), _snapshot(content),
+        )
+    finally:
+        await judge.aclose()
+    assert output["status"] == "value"
+    assert output["value"] == row["expected"]
+    assert output["explanation"] == row_name
+    # 受控输出从请求读真实槽 ID：answer 槽 + 全部 context 槽
+    slots = _evidence_slots_of(recorder[0])
+    assert [slot["role"] for slot in slots] == (
+        ["answer"] + ["context"] * len(contexts)
+    )
+    # 输出 refs 为受控 claims refs 的逐条拼接（悬空校验后的原值）：四条
+    # 事实声明各指向事实片段，来源声明指向其声明的片段或为空
+    main_ref = next(
+        slot["evidence_id"] for slot in slots[1:]
+        if json.loads(slot["content"])["text"] == _FACT_TEXT
+    )
+    expected_refs = [main_ref] * len(_FACT_CLAIMS)
+    if row["source_claim"] is not None and row["source_claim"]["refs"] is not None:
+        if row["source_claim"]["refs"] == "decoy":
+            expected_refs.append(next(
+                slot["evidence_id"] for slot in slots[1:]
+                if json.loads(slot["content"])["text"] == _DECOY_TEXT
+            ))
+        else:
+            expected_refs.append(main_ref)
+    assert output["evidence_refs"] == expected_refs
+
+
+async def test_ac2_empty_claims_skip_not_applicable_v2():
+    """v2 定义下空 claims 同样 skipped(not_applicable)（既有 v1 行为
+    不随新版定义变化）。"""
+    recorder: list[httpx.Request] = []
+    judge = _make_judge(
+        "agent.answer_faithfulness", recorder,
+        lambda request: _chat_response(
+            _claims_payload([], reason="回答未作出可评估声明")
+        ),
+    )
+    try:
+        output = await judge.evaluate(
+            _faithfulness_preset("v2"),
+            _snapshot(_faithfulness_content(projected=True)),
+        )
+    finally:
+        await judge.aclose()
+    assert output["status"] == "skipped"
+    assert output["skip_reason"] == SkipReason.not_applicable.value
+
+
+async def test_ac2_all_textless_contexts_skip_without_judge_request():
+    """全部缺正文（contexts 为空）：本地 skipped(evidence_missing)，
+    不发起任何 Judge HTTP 请求。"""
+    recorder: list[httpx.Request] = []
+
+    async def responder(request: httpx.Request) -> httpx.Response:
+        recorder.append(request)
+        return _chat_response(_claims_payload([
+            {"claim": "c1", "supported": True, "evidence_refs": []},
+        ]))
+
+    judge = _make_judge("agent.answer_faithfulness", recorder, responder)
+    try:
+        output = await judge.evaluate(
+            _faithfulness_preset("v2"),
+            _snapshot({"answer": "有回答", "contexts": []}),
+        )
+    finally:
+        await judge.aclose()
+    assert output["status"] == "skipped"
+    assert output["skip_reason"] == SkipReason.evidence_missing.value
+    assert recorder == [], "缺正文必须本地跳过，不得发起 Judge 请求"
+
+
+async def test_ac2_dangling_refs_rejected_under_v2():
+    """v2 定义下悬空 evidence_refs 仍拒绝（format_error），投影与聚合
+    不放宽引用校验。"""
+    recorder: list[httpx.Request] = []
+    judge = _make_judge(
+        "agent.answer_faithfulness", recorder,
+        lambda request: _chat_response(_claims_payload([
+            {"claim": "c1", "supported": True, "evidence_refs": ["ev-unknown"]},
+        ])),
+    )
+    try:
+        with pytest.raises(JudgeFormatError):
+            await judge.evaluate(
+                _faithfulness_preset("v2"),
+                _snapshot(_faithfulness_content(projected=True)),
+            )
+    finally:
+        await judge.aclose()
+
+
+async def test_ac2_claims_coverage_is_rubric_constraint():
+    """claims 覆盖规则由 rubric 约束（模型输出侧不可强制）：解析层分母
+    =模型输出全部 claims，不按回答句数补齐。受控输出只含 4 条全部支持
+    的声明时聚合为 1.0，即使回答含 5 条可拆声明。"""
+    recorder: list[httpx.Request] = []
+    slots_seen: list[list[dict]] = []
+
+    async def responder(request: httpx.Request) -> httpx.Response:
+        slots = _evidence_slots_of(request)
+        slots_seen.append(slots)
+        main_id = next(
+            slot["evidence_id"] for slot in slots[1:]
+            if json.loads(slot["content"])["text"] == _FACT_TEXT
+        )
+        return _chat_response(_claims_payload([
+            {"claim": text, "supported": True, "evidence_refs": [main_id]}
+            for text in _FACT_CLAIMS
+        ], reason="输出仅覆盖四条事实声明"))
+
+    judge = _make_judge("agent.answer_faithfulness", recorder, responder)
+    try:
+        output = await judge.evaluate(
+            _faithfulness_preset("v2"),
+            _snapshot({
+                "answer": _ac2_answer(),
+                "contexts": [_ac2_projected_context(_FACT_TEXT, "横向-邮箱归属.md")],
+                "contexts_projection": SOURCE_PROJECTION_VERSION,
+            }),
+        )
+    finally:
+        await judge.aclose()
+    assert output["status"] == "value"
+    # 分母为输出的 4 条 claims，不是回答中的 5 条声明
+    assert output["value"] == 1.0
+    assert len(slots_seen[0]) == 2
 
 
 # ---------------------------------------------------------------------------

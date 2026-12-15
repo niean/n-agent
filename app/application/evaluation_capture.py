@@ -63,6 +63,12 @@ from fractions import Fraction
 from typing import Any, Callable, Mapping
 
 from app.application.evaluation_service import SubmitSampleRequest
+from app.application.evaluation_source_projection import (
+    MAX_SOURCE_LENGTH,
+    SOURCE_PROJECTION_VERSION,
+    _safe_source_filename,
+    project_contexts,
+)
 from app.application.run_context_projection import (
     RunContextCandidateSnapshot,
     redact_candidate_text,
@@ -552,10 +558,34 @@ def capture_session_key(explicit: str | None = None) -> str | None:
     return None
 
 
+def _record_source(source: Any) -> str | None:
+    """登记期来源清洗限长（按 T1）：从路径/URL 提取安全文件名，超
+    MAX_SOURCE_LENGTH 或无法安全解析时记 None（与缺 source 同语义）。
+
+    提取在登记期对完整原文执行，避免快照期对已截断文本推导出错误
+    文件名。登记侧提取是 best-effort 而非最终值：投影期会从登记值
+    再次提取，含百分号转义的文件名在投影期可能被进一步解码（如登记
+    值 a%20b.md 再次解码为 a b.md），或因非法百分号转义被整项省略
+    （T1 严格百分号规则），与登记值可能不同；kb_alias 派生只读
+    kb_id/kb_name/backend_type，不受此差异影响。
+    """
+    if not isinstance(source, str) or not source:
+        return None
+    filename = _safe_source_filename(source)
+    if filename is None or len(filename) > MAX_SOURCE_LENGTH:
+        return None
+    return filename
+
+
 def retrieval_record_from_result(result: KnowledgeSearchResult) -> dict[str, Any]:
     """把真实检索结果归一为证据记录（稳定身份；内容截断待脱敏）。
 
     只使用返回结果自身携带的信息，绝不再次查询 KB 重建上下文。
+    除原有标识与 excerpt 外，同时采集 faithfulness 来源投影所需的
+    来源元数据：record 级 kb_name/backend_type（只截断不清洗——别名
+    派生的原值精确匹配门在投影期基于原始值判定，登记期清洗会"造出"
+    原不满足的三元组匹配），chunk 级 source（按 T1 清洗限长，缺
+    source 写 None，键始终写入）。
     """
     context = result.evaluation_context
     chunks = []
@@ -568,9 +598,12 @@ def retrieval_record_from_result(result: KnowledgeSearchResult) -> dict[str, Any
             "content_hash": snippet.chunk_content_hash,
             "score": snippet.score,
             "excerpt": _truncate_record_text(snippet.content),
+            "source": _record_source(snippet.source),
         })
     return {
         "kb_id": result.kb_id,
+        "kb_name": _truncate_record_text(result.kb_name),
+        "backend_type": _truncate_record_text(result.base_type.value),
         "query": result.query,
         "retrieval_id": context.retrieval_id if context is not None else None,
         "corpus_revision": context.corpus_revision if context is not None else None,
@@ -1146,16 +1179,12 @@ class EvaluationCaptureService:
                 for chunk in (record.get("chunks") or [])
                 if isinstance(chunk, Mapping)
             ],
-            # 证据槽别名（24 项三方审阅 #23）：faithfulness 按 contexts
-            # 槽位取证据，缺别名 -> 线上 faithfulness 恒
-            # skipped(evidence_missing)；与 chunks 同源同值
-            "contexts": [
-                str(chunk.get("excerpt") or chunk.get("chunk_id") or "")
-                for record in (evidence.get("retrievals") or [])
-                if isinstance(record, Mapping)
-                for chunk in (record.get("chunks") or [])
-                if isinstance(chunk, Mapping)
-            ],
+            # 证据槽（24 项三方审阅 #23 起步，spec-261215 改为来源投影）：
+            # chunks 槽保持纯文本（excerpt 优先、chunk_id 兜底）；contexts
+            # 槽由脱敏后的检索记录经 project_contexts 投影为 context JSON
+            # 字符串（含 kb_name/backend_type/source 元数据），见下方
+            # projected_contexts 构建说明，投影版本随 contexts_projection 透传
+            "contexts_projection": SOURCE_PROJECTION_VERSION,
             "failed": failed,
             "error": error,
             "finish_reason": finish_reason,
@@ -1222,9 +1251,32 @@ class EvaluationCaptureService:
         def _snapshot_redactor(text: str) -> str:
             return _default_redact(self._redactor(text))
 
+        # contexts 来源投影（spec-261215）：先对结构化检索记录逐条走双层
+        # 脱敏（_redact_capture_value + _snapshot_redactor），再从脱敏记录
+        # 经 project_contexts 生成最终 contexts。逐条单独脱敏而不复用全局
+        # 脱敏后的 retrieval_chunks 顶层列表：后者经 _redact_capture_value
+        # 时受 MAX_SNAPSHOT_ITEMS 64 项裁剪，contexts 必须来自完整可见
+        # 记录（buffer 存储上限与 drops 语义不变，仍约束登记侧）。脱敏先
+        # 于投影：注入 redactor 的改写（含引号等）由投影期 JSON 编码统一
+        # 转义，不破坏 JSON 结构；原始三元组不匹配时别名不会因脱敏派生
+        # （T1 原值精确门基于脱敏后的记录值判定，保守不造别名）。投影
+        # 产出的编码串不再交给 MAX_SNAPSHOT_FIELD_CHARS 二次切片（对
+        # JSON 串切片会破坏 JSON 完整性），也不经全局 64 项列表裁剪；
+        # 单记录内部仍受 64 项/深度约束，与 retrieval_chunks 同界。
+        projected_contexts = project_contexts(
+            [
+                _redact_capture_value(record, _snapshot_redactor)
+                for record in (evidence.get("retrievals") or [])
+                if isinstance(record, Mapping)
+            ]
+        )
+
         redacted = _redact_capture_value(raw, _snapshot_redactor)
         if not isinstance(redacted, dict):  # pragma: no cover - 防御
             raise EvaluationValidationError("快照正文脱敏后退化失败")
+        # contexts 在全局脱敏后写入：来源已逐条脱敏，列表与编码串不再
+        # 经全局裁剪/切片
+        redacted["contexts"] = projected_contexts
         return redacted
 
     # -- 后台持久化（消费者 handler） -----------------------------------------

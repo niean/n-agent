@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -49,6 +50,7 @@ from app.domain.evaluation.models import (
 )
 from app.domain.evaluation.state import SkipReason
 from app.infrastructure.evaluation.store import SQLiteEvaluationStore
+from app.application.evaluation_source_projection import SOURCE_PROJECTION_VERSION
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1954,9 +1956,11 @@ async def test_snapshot_carries_judge_slot_fields(tmp_path):
     assert content["request"] == "hello"
     assert content["answer"] == "answer"
     assert content["reference"] == "ok"
-    # 无检索条目：chunks/contexts/query 为 None（不是空列表伪造）
+    # 无检索条目：chunks/contexts/query 为 None（不是空列表伪造；
+    # contexts 不合成来源证据），投影版本照常透传
     assert content["chunks"] is None
     assert content["contexts"] is None
+    assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
     assert content["query"] is None
 
 
@@ -1995,7 +1999,14 @@ async def test_snapshot_judge_slots_from_retrievals(tmp_path):
     )
     content = evidence.saved[0][1].content
     assert content["chunks"] == ["chunk text one", "chunk text two"]
-    assert content["contexts"] == ["chunk text one", "chunk text two"]
+    # contexts 改为来源投影（spec-261215）：条目无 kb_name/backend_type
+    # 且纯字符串片段无 source -> 条目仅 {"text": ...}，不补猜来源；
+    # chunks 槽保持旧 chunk_texts 纯文本不变
+    assert content["contexts"] == [
+        '{"text":"chunk text one"}',
+        '{"text":"chunk text two"}',
+    ]
+    assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
     assert content["query"] == "what is n-agent"
 
 
@@ -2244,6 +2255,41 @@ async def test_evidence_targets_include_consumed_documents(tmp_path):
     assert ("document", "doc-b", "r2") in kinds
 
 
+def test_document_targets_gate_after_backend_default_removal():
+    """spec-261215：适配器 `or "n_kb"` 默认回填移除后的文档身份门。
+
+    带 retrieval_id 的条目（即使 payload 缺 backend_type、backend=None）
+    仍按 retrieval_id 登记真实消费文档；无 retrieval_id 且 backend=None
+    的条目不再被默认回填成 n_kb，排除在文档反向索引之外（适配器默认
+    值不作来源证据，属预期收紧）。"""
+    from app.application.evaluation_experiment import (
+        EvaluationExperimentRunner as _R,
+    )
+
+    # 有 retrieval_id：门在 retrieval_id 上通过，文档照常登记
+    entry_with_id = {
+        "retrieval_id": "ret-gate",
+        "backend": None,
+        "backend_type": None,
+        "results": [{"document_id": "doc-a", "document_revision": "r1"}],
+    }
+    assert _R._document_targets([entry_with_id]) == (
+        {
+            "source_service": "n-kb",
+            "subject_kind": "document",
+            "subject_id": "doc-a",
+            "subject_revision": "r1",
+        },
+    )
+    # 无 retrieval_id 且 backend=None：此前默认回填 n_kb 会计入，现排除
+    entry_without_id = {
+        "retrieval_id": "",
+        "backend": None,
+        "results": [{"document_id": "doc-b", "document_revision": "r2"}],
+    }
+    assert _R._document_targets([entry_without_id]) == ()
+
+
 def test_session_namespace_uses_domain_prefix():
     from app.application.evaluation_experiment import session_namespace
     assert session_namespace("exp1", "case-1") == "eval-experiment-exp1-case-1"
@@ -2290,3 +2336,360 @@ async def test_execute_scoring_identity_uses_observed_session(tmp_path, session_
 def test_retrieval_identity_does_not_mix_unrelated_owner(retrieval, expected):
     result = {'output': {'session_id': 'root-session'}, 'run_id': 'root-run'}
     assert EvaluationExperimentRunner._business_identity(result, retrieval) == expected
+
+
+# ---------------------------------------------------------------------------
+# faithfulness 来源接入（spec-261215）：快照 retrievals 透传来源字段，
+# contexts 槽改由脱敏后记录投影（redact-then-project），chunks 槽不变
+# ---------------------------------------------------------------------------
+
+
+def _source_experiment_result(retrievals: list[dict]) -> dict:
+    return {
+        "status": "succeeded",
+        "output": dict(_agent_output()),
+        "side_effects": [],
+        "retrievals": retrievals,
+        "run_id": "run-src",
+    }
+
+
+async def _run_source_experiment(tmp_path, retrievals: list[dict]) -> dict:
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
+    evidence = FakeEvidence()
+    target = FakeTargetRunner(results=[_source_experiment_result(retrievals)])
+    runner = _runner(store, target, evidence=evidence)
+    await runner.execute(
+        ExecuteExperimentRequest(
+            dataset=_manifest(_agent_case("case-src")),
+            name="exp-src",
+            target_config={},
+            evaluator_set=(("agent.task_success", "v1"),),
+        )
+    )
+    return evidence.saved[0][1].content
+
+
+async def test_snapshot_retrievals_keep_source_metadata_and_project_contexts(tmp_path):
+    """检索条目 kb_id/kb_name/backend_type 原值保留进快照 retrievals；
+    contexts 槽改由脱敏后记录经 project_contexts 投影（正文按
+    text/excerpt/content 取首个非空，source 提取安全文件名），chunks 槽
+    保持既有 chunk_texts 纯文本不变（content 键不读）。"""
+    content = await _run_source_experiment(tmp_path, [
+        {
+            "retrieval_id": "ret-src",
+            "corpus_revision": "corp-1",
+            "kb_id": "legacy-n-kb",
+            "kb_name": "Legacy N-KB",
+            "backend_type": "n_kb",
+            "query": "deploy",
+            "chunks": [],
+            "results": [
+                {"text": "text body", "source": "/data/report-a.pdf"},
+                {"excerpt": "excerpt body", "text": "  ",
+                 "source": "/data/report-b.pdf"},
+                {"content": "content body"},
+                {"score": 0.5},
+            ],
+        },
+    ])
+    retrieval = content["retrievals"][0]
+    assert retrieval["kb_id"] == "legacy-n-kb"
+    assert retrieval["kb_name"] == "Legacy N-KB"
+    assert retrieval["backend_type"] == "n_kb"
+    assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
+    contexts = [json.loads(item) for item in content["contexts"]]
+    assert len(contexts) == 3
+    assert contexts[0] == {
+        "kb_name": "Legacy N-KB",
+        "backend_type": "n_kb",
+        "kb_alias": "N-KB",
+        "source": "report-a.pdf",
+        "text": "text body",
+    }
+    # text 空白 -> 取 excerpt；source 提取安全文件名
+    assert contexts[1]["source"] == "report-b.pdf"
+    assert contexts[1]["text"] == "excerpt body"
+    # 无 source 片段：不补猜来源
+    assert contexts[2] == {
+        "kb_name": "Legacy N-KB",
+        "backend_type": "n_kb",
+        "kb_alias": "N-KB",
+        "text": "content body",
+    }
+    # chunks 槽保持旧 chunk_texts：text/excerpt 优先（text 取原值后
+    # strip 判空，空白串被跳过），content 键不读，缺正文条目跳过
+    assert content["chunks"] == ["text body"]
+
+
+async def test_snapshot_legacy_entries_project_text_only(tmp_path):
+    """旧快照形态兼容：条目无 kb_name/backend_type 且片段无 source 时，
+    contexts 条目仅含 {"text": ...}，不补猜来源。"""
+    content = await _run_source_experiment(tmp_path, [
+        {
+            "retrieval_id": "ret-legacy",
+            "corpus_revision": "corp-1",
+            "query": "q",
+            "chunks": [],
+            "results": [{"chunk_id": "c1", "text": "legacy body"}],
+        },
+    ])
+    assert [json.loads(item) for item in content["contexts"]] == [
+        {"text": "legacy body"},
+    ]
+
+
+async def test_snapshot_filters_scenario_entries_without_retrieval_id(tmp_path):
+    """场景适配派生条目（_kb_retrievals）无 retrieval_id 时同样被重建
+    过滤：不进快照 retrievals，也不产生 contexts。"""
+    from app.infrastructure.evaluation.scenario_adapters import _kb_retrievals
+
+    records = [
+        {
+            "id": "call-1",
+            "run_id": "run-a",
+            "tool_name": "search_knowledge",
+            "status": "success",
+            "result": {
+                "kb_id": "legacy-n-kb",
+                "kb_name": "Legacy N-KB",
+                "backend_type": "n_kb",
+                "query": "q",
+                "results": [{"content": "kept body", "source": "a.pdf"}],
+            },
+        },
+        {
+            "id": "",
+            "run_id": "run-a",
+            "tool_name": "search_knowledge",
+            "status": "success",
+            "result": {
+                "query": "q",
+                "results": [{"content": "dropped body"}],
+            },
+        },
+    ]
+    content = await _run_source_experiment(tmp_path, _kb_retrievals(records))
+    assert [entry["retrieval_id"] for entry in content["retrievals"]] == [
+        "call-1",
+    ]
+    assert [json.loads(item)["text"] for item in content["contexts"]] == [
+        "kept body",
+    ]
+
+
+async def test_snapshot_projection_falls_back_to_results_when_chunks_empty(tmp_path):
+    """条目 chunks 为空列表：投影副本与 chunk_texts 同样回退 results。"""
+    content = await _run_source_experiment(tmp_path, [
+        {
+            "retrieval_id": "ret-fb",
+            "kb_id": "kb-2",
+            "kb_name": "KB Two",
+            "backend_type": "n_kb",
+            "chunks": [],
+            "results": [{"content": "results body", "source": "b.pdf"}],
+        },
+    ])
+    assert [json.loads(item) for item in content["contexts"]] == [
+        {
+            "kb_name": "KB Two",
+            "backend_type": "n_kb",
+            "source": "b.pdf",
+            "text": "results body",
+        },
+    ]
+
+
+async def test_experiment_contexts_byte_equal_online_projection(tmp_path):
+    """同源同投影（spec-261215）：同一多调用检索夹具（重复正文、
+    content-only、空正文、长正文与 URL 来源）分别经场景适配（dict 与
+    JSON content 包装）与 KB 直连保存，快照 contexts 与线上 capture
+    投影逐字节一致；两路旧 chunks 槽各自锁定（content 键不入旧
+    chunk_texts，均为 None，不与线上 chunks 互比）。"""
+    from app.application.evaluation_capture import (
+        EvaluationCaptureService,
+        EvaluationSamplingPolicy,
+        retrieval_record_from_result,
+    )
+    from app.domain.knowledge import (
+        KnowledgeBaseType,
+        KnowledgeEvaluationContext,
+        KnowledgeSearchResult,
+        KnowledgeSnippet,
+    )
+    from app.infrastructure.evaluation.scenario_adapters import _kb_retrievals
+    from app.infrastructure.evaluation.target_runner import KBDirectTargetRunner
+
+    long_text = "长" * 2500  # 超过线上登记正文预算 2048，两侧限长一致
+    url_source = "https://files.example.com/docs/notes%20v2.pdf?q=1"
+    # 多调用夹具：调用一（legacy 三元组，别名可派生）含重复正文、
+    # content-only 与空正文片段；调用二含长正文与 URL 来源
+    call_one_snippets = [
+        ("faithful fact one", "/data/report-a.pdf"),
+        ("faithful fact one", "/data/report-a.pdf"),
+        ("content only body", None),
+        ("", None),
+    ]
+    call_two_snippets = [
+        (long_text, url_source),
+        ("url fact two", "https://files.example.com/docs/other.pdf"),
+    ]
+
+    def _snippet(index: int, content: str, source: str | None):
+        return KnowledgeSnippet(
+            id=f"chunk-{index}", title=None, content=content, score=0.9,
+            source=source, metadata={}, chunk_id=f"chunk-{index}",
+        )
+
+    def _search_result(call_index: int, kb_id: str, kb_name: str,
+                       snippets: list[tuple[str, str | None]]):
+        return KnowledgeSearchResult(
+            kb_id=kb_id, kb_name=kb_name, base_type=KnowledgeBaseType.N_KB,
+            query=f"query-{call_index}",
+            results=[
+                _snippet(f"{call_index}-{rank}", content, source)
+                for rank, (content, source) in enumerate(snippets, start=1)
+            ],
+            evaluation_context=KnowledgeEvaluationContext(
+                retrieval_id=f"ret-{call_index}", corpus_revision="corpus-1",
+            ),
+        )
+
+    # 线上：真实 KnowledgeSearchResult -> retrieval_record_from_result ->
+    # capture 快照（redact-then-project）
+    online = EvaluationCaptureService(
+        policy=EvaluationSamplingPolicy(rate=1.0), queue_maxsize=100,
+    )
+    online.buffer.record_retrieval("sess-eq", retrieval_record_from_result(
+        _search_result(1, "legacy-n-kb", "Legacy N-KB", call_one_snippets),
+    ))
+    online.buffer.record_retrieval("sess-eq", retrieval_record_from_result(
+        _search_result(2, "kb-2", "KB Two", call_two_snippets),
+    ))
+    online.capture_agent_run(
+        subject_id="sess-eq:abcd", session_id="sess-eq", query="q",
+        final_answer="a", failed=False, finish_reason="stop",
+    )
+    online_contexts = online.queue.queued_items()[0].snapshot.content["contexts"]
+
+    def _tool_payload(call_index: int, kb_id: str, kb_name: str,
+                      snippets: list[tuple[str, str | None]]) -> dict:
+        return {
+            "kb_id": kb_id, "kb_name": kb_name, "backend_type": "n_kb",
+            "query": f"query-{call_index}",
+            "results": [
+                {"content": content, **({"source": source} if source else {})}
+                for content, source in snippets
+            ],
+        }
+
+    # 场景：调用一走 dict 直载，调用二走序列化 JSON content 包装
+    serialized_two = json.dumps(
+        {
+            "tool_call_id": "call-eq-2", "name": "search_knowledge",
+            "status": "success",
+            "content": _tool_payload(2, "kb-2", "KB Two", call_two_snippets),
+            "duration_ms": 12,
+        },
+        ensure_ascii=False,
+    )
+    tool_records = [
+        {
+            "id": "call-eq-1", "run_id": "run-eq",
+            "tool_name": "search_knowledge", "status": "success",
+            "result": _tool_payload(1, "legacy-n-kb", "Legacy N-KB",
+                                    call_one_snippets),
+        },
+        {
+            "id": "call-eq-2", "run_id": "run-eq",
+            "tool_name": "search_knowledge", "status": "success",
+            "result": serialized_two,
+        },
+    ]
+
+    # 直连：KBDirectTargetRunner 逐轮响应（chunks 空 -> 回退 results）
+    responses = [
+        {
+            "retrieval_id": "ret-1", "trace_id": "a" * 32,
+            "span_id": "b" * 16, "corpus_revision": "corpus-1",
+            "kb_id": "legacy-n-kb", "kb_name": "Legacy N-KB",
+            "backend_type": "n_kb", "query": "query-1",
+            "results": [
+                {"content": content, **({"source": source} if source else {})}
+                for content, source in call_one_snippets
+            ],
+            "chunks": [],
+        },
+        {
+            "retrieval_id": "ret-2", "trace_id": "a" * 32,
+            "span_id": "b" * 16, "corpus_revision": "corpus-1",
+            "kb_id": "kb-2", "kb_name": "KB Two",
+            "backend_type": "n_kb", "query": "query-2",
+            "results": [
+                {"content": content, **({"source": source} if source else {})}
+                for content, source in call_two_snippets
+            ],
+            "chunks": [],
+        },
+    ]
+
+    async def retrieve(_payload):
+        return responses.pop(0)
+
+    direct = await KBDirectTargetRunner(retrieve=retrieve).run_target(
+        object(),
+        {"session": {}, "turns": [{"query": "query-1"}, {"query": "query-2"}]},
+    )
+    assert direct["status"] == "succeeded"
+
+    # 实验持久化：场景派生条目与直连条目分别落快照
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+    await _definitions(store, _definition("agent.task_success", ("experiment_item",)))
+    evidence = FakeEvidence()
+    target = FakeTargetRunner(results=[
+        _source_experiment_result(_kb_retrievals(tool_records)),
+        _source_experiment_result(direct["retrievals"]),
+    ])
+    runner = _runner(store, target, evidence=evidence)
+    await runner.execute(
+        ExecuteExperimentRequest(
+            dataset=_manifest(_agent_case("case-eq-scenario"),
+                              _agent_case("case-eq-direct")),
+            name="exp-eq",
+            target_config={},
+            evaluator_set=(("agent.task_success", "v1"),),
+        )
+    )
+    scenario_content = evidence.saved[0][1].content
+    direct_content = evidence.saved[1][1].content
+
+    # 逐字节一致：同源记录经同一投影规则（脱敏后编码）
+    assert scenario_content["contexts"] == online_contexts
+    assert direct_content["contexts"] == online_contexts
+    # 结构抽查：重复正文两条同文、空正文跳过、长正文按线上预算限长、
+    # URL 来源提取安全文件名、legacy 三元组派生别名
+    assert len(online_contexts) == 5
+    contexts = [json.loads(item) for item in online_contexts]
+    assert contexts[0] == contexts[1] == {
+        "kb_name": "Legacy N-KB", "backend_type": "n_kb",
+        "kb_alias": "N-KB", "source": "report-a.pdf",
+        "text": "faithful fact one",
+    }
+    assert contexts[2]["text"] == "content only body"
+    assert "source" not in contexts[2]
+    assert contexts[3] == {
+        "kb_name": "KB Two", "backend_type": "n_kb",
+        "source": "notes v2.pdf", "text": "长" * 2048,
+    }
+    assert contexts[4]["source"] == "other.pdf"
+    assert "chunk-eq" not in "\n".join(online_contexts)
+    assert "chunk-1" not in "\n".join(online_contexts)
+    # 两路旧 chunks 各自锁定：旧 chunk_texts 不读 content 键 -> None；
+    # 线上 chunks 走 excerpt or chunk_id 兜底，单独锁定不与实验互比
+    assert scenario_content["chunks"] is None
+    assert direct_content["chunks"] is None
+    assert online.queue.queued_items()[0].snapshot.content["chunks"] == [
+        "faithful fact one", "faithful fact one", "content only body",
+        "chunk-1-4", "长" * 2048, "url fact two",
+    ]

@@ -1307,13 +1307,14 @@ def test_startup_backfill_enables_automatic_definitions(tmp_path: Path):
             assert row["usage"]["online_enabled"] is False
         else:
             assert row["usage"] is not None
-            # 收敛语义：每评估器仅保留自然序最新启用版本（T8 起
-            # answer_relevance 最新为 v3，v1/v2 均被收敛停用）
+            # 收敛语义：每评估器仅保留自然序最新启用版本（answer_relevance
+            # 最新为 v3，faithfulness 最新为 v2，旧版本均被收敛停用）
             assert row["usage"]["online_enabled"] is (
                 (row["definition_id"], row["version"]) not in {
                     ("agent.scenario_quality", "v1"),
                     ("agent.answer_relevance", "v1"),
                     ("agent.answer_relevance", "v2"),
+                    ("agent.answer_faithfulness", "v1"),
                 }
             )
     assert human_ids == {"feedback.helpful", "feedback.session_helpful"}
@@ -1465,13 +1466,14 @@ def test_backfill_once_rolls_back_on_failure(tmp_path: Path, monkeypatch):
         if row["method"] == "human":
             assert row["usage"]["online_enabled"] is False
         else:
-            # 收敛语义：每评估器仅保留自然序最新启用版本（T8 起
-            # answer_relevance 最新为 v3，v1/v2 均被收敛停用）
+            # 收敛语义：每评估器仅保留自然序最新启用版本（answer_relevance
+            # 最新为 v3，faithfulness 最新为 v2，旧版本均被收敛停用）
             assert row["usage"]["online_enabled"] is (
                 (row["definition_id"], row["version"]) not in {
                     ("agent.scenario_quality", "v1"),
                     ("agent.answer_relevance", "v1"),
                     ("agent.answer_relevance", "v2"),
+                    ("agent.answer_faithfulness", "v1"),
                 }
             )
 

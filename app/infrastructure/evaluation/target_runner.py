@@ -417,6 +417,12 @@ class KBDirectTargetRunner:
                     "trace_id": response.get("trace_id"),
                     "span_id": response.get("span_id"),
                     "corpus_revision": response.get("corpus_revision"),
+                    # faithfulness 来源透传（spec-261215）：kb_id/kb_name/
+                    # backend_type 随 response 原值透传，缺失为 None 不回
+                    # 填默认（适配器默认值不作来源证据）
+                    "kb_id": response.get("kb_id"),
+                    "kb_name": response.get("kb_name"),
+                    "backend_type": response.get("backend_type"),
                     "query": turn.get("query") or turn.get("message") or "",
                     "results": list(response.get("results") or []),
                     "chunks": list(response.get("chunks") or []),
