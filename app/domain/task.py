@@ -685,6 +685,7 @@ class FinishRunCommand:
     artifacts: tuple[TaskArtifact, ...] = ()
     target_task_status: TaskStatus | None = None
     error: str | None = None
+    artifact_registration_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -875,6 +876,12 @@ class TaskRegistry(Protocol):
         self,
         task_id: str,
         since: int = 0,
+        limit: int = 100,
+    ) -> tuple[TaskEvent, ...]: ...
+
+    async def list_events_tail(
+        self,
+        task_id: str,
         limit: int = 100,
     ) -> tuple[TaskEvent, ...]: ...
 

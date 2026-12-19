@@ -61,7 +61,7 @@ def _preset_map(judge_model: str | None):
 def test_scenario_assertions_preset_registered():
     defs = _preset_map(None)
     # multi_target：双目标正本单版本注册
-    d = defs[("agent.scenario_assertions", "v1", ("agent_run", "experiment_item"))]
+    d = defs[("agent.scenario_assertions", "v2", ("agent_run", "experiment_item"))]
     assert d.method == "deterministic"
     assert d.output_type == "boolean"
     assert d.metric_name == "agent.scenario_assertions"
@@ -73,7 +73,7 @@ def test_scenario_assertions_preset_registered():
 
 def test_scenario_quality_preset_registered_with_judge_model():
     defs = _preset_map("judge-model-x")
-    d = defs[("agent.scenario_quality", "v2", ("agent_run", "experiment_item"))]
+    d = defs[("agent.scenario_quality", "v3", ("agent_run", "experiment_item"))]
     assert d.method == "llm_judge"
     assert d.judge_model == "judge-model-x"
     assert d.output_type == "number"

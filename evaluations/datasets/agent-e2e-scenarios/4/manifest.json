@@ -215,7 +215,7 @@
         "source": {
           "repo_path": "tests/e2e/conversations/browser-login-pod.json",
           "source_case_id": "browser-login-pod",
-          "source_sha256": "95e87d27b23234986ca5107fb626f4d0e79bda75797cc406be65ec9ca8441dcb",
+          "source_sha256": "9cfeeabebff4435c8537e8e8cb6bfcfb10fbcbf75a7508f32dae792f7a1e7e30",
           "rules_version": "e2e-conversion-v2",
           "transformations": [
             "原样保留",
@@ -474,7 +474,7 @@
         "source": {
           "repo_path": "tests/e2e/conversations/memory-mem0-chat.json",
           "source_case_id": "memory-mem0-chat",
-          "source_sha256": "ca4a13d6f3c20c2dc429e9db4271c731caf94aeea102313d92f687590fca175a",
+          "source_sha256": "c707dd0af839bb26aa6ca1899de1a215135606818030cb11cbfc1dea455ca267",
           "rules_version": "e2e-conversion-v2",
           "transformations": [
             "mem0 原个人事实改为同文案的合成测试事实（专用测试命名空间，不读取用户个人记忆）",
@@ -491,7 +491,7 @@
         "turns": [
           {
             "step_id": "turn-1",
-            "message": "识别图片中的内容。要求：直接回复结果，不要状态预告或过程反馈",
+            "message": "识别图片中的文字内容。要求：直接回复结果，不要状态预告或过程反馈",
             "image_asset": "assets/chat-multimodal-1.png",
             "messages": [
               {
@@ -499,7 +499,7 @@
                 "content": [
                   {
                     "type": "text",
-                    "text": "识别图片中的内容。要求：直接回复结果，不要状态预告或过程反馈"
+                    "text": "识别图片中的文字内容。要求：直接回复结果，不要状态预告或过程反馈"
                   },
                   {
                     "type": "image_url",
@@ -517,7 +517,7 @@
       "expected_output": {
         "steps": {
           "turn-1": {
-            "rubric": "正确描述图片内容：简洁的 App/网页界面截图，含标题\"有什么我能帮你的吗？\"与\"对话/工作\"分段选择器（对话为选中态）"
+            "rubric": "正确描述图片中的文字内容：有什么我能帮你的吗？对话、工作。"
           }
         }
       },
@@ -529,7 +529,7 @@
               "step_id": "turn-1",
               "action": "chat",
               "payload": {
-                "message": "识别图片中的内容。要求：直接回复结果，不要状态预告或过程反馈",
+                "message": "识别图片中的文字内容。要求：直接回复结果，不要状态预告或过程反馈",
                 "image_asset": "assets/chat-multimodal-1.png"
               }
             }
@@ -556,7 +556,7 @@
         "expected_output": {
           "steps": {
             "turn-1": {
-              "rubric": "正确描述图片内容：简洁的 App/网页界面截图，含标题\"有什么我能帮你的吗？\"与\"对话/工作\"分段选择器（对话为选中态）"
+              "rubric": "正确描述图片中的文字内容：有什么我能帮你的吗？对话、工作。"
             }
           }
         },
@@ -566,13 +566,13 @@
           "retention_rule": "retain_evidence_default"
         },
         "required_metrics": {
-          "正确描述图片内容：简洁的 App/网页界面截图，含标题\"有什么我能帮你的吗？\"与\"对话/工作\"分段选择器（对话为选中态）": "agent.scenario_quality",
+          "正确描述图片中的文字内容：有什么我能帮你的吗？对话、工作。": "agent.scenario_quality",
           "工具调用/禁用工具/副作用与输出包含的确定性核验": "agent.scenario_assertions"
         },
         "source": {
           "repo_path": "tests/e2e/conversations/multimodal-vision-chat.json",
           "source_case_id": "multimodal-vision-chat",
-          "source_sha256": "c9c4cb68847a69b76e211c9a0ec5ab5ab324db5f2b9e3cfab3fc38b181055b41",
+          "source_sha256": "27ea380a57032f1bf1a93a3c7c180c51de4914b5ae70d1cc2ddf1e6879bc0e87",
           "rules_version": "e2e-conversion-v2",
           "transformations": [
             "剥离源会话身份等原始身份标识，仅保留仓库路径与源文件 hash 溯源",
@@ -765,7 +765,7 @@
         "source": {
           "repo_path": "tests/e2e/conversations/rag-nkb-chat.json",
           "source_case_id": "rag-nkb-chat",
-          "source_sha256": "0be0686fe5be50cdf0d92168ed0c0a4a7e9f8ed21bbc5e9b48b9bc61dd775d98",
+          "source_sha256": "bc483c3ebbd714b4115f33dba1b5f1fa23d543a4a6d3c166d108247d5a94dc6b",
           "rules_version": "e2e-conversion-v2",
           "transformations": [
             "原样保留",
@@ -1166,5 +1166,5 @@
       }
     }
   ],
-  "dataset_hash": "2729aee173a9b3a06ccf2e47cf7f19216122bd0a8b35bbcc46c13a8c698051d1"
+  "dataset_hash": "55f3dd7d2c339aacba09f4518393613f3dad5551fbd4bae004965c762b695bfa"
 }

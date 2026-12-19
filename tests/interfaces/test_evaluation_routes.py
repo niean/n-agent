@@ -2487,23 +2487,10 @@ class TestProducerSampleDefinitionsResolution:
         harness = _Harness(tmp_path, _FakeAuthenticator())
         import asyncio as _asyncio
 
+        # 预设注册自动启用各评估器最新版，无需手动启用即可展开作业
         _asyncio.run(
             harness.evaluation_service.register_preset_definitions("judge-m")
         )
-        # T5 新语义（spec 4.3）：注册默认 disabled，usage 显式启用后才
-        # 展开作业（存量定义由一次性回填启用；此处模拟启用后的线上状态）
-        async def _enable_all() -> None:
-            for row in await harness.store.list_definitions_with_usage():
-                if row["method"] == "human" or row["usage"] is None:
-                    continue
-                await harness.store.upsert_definition_usage(
-                    row["definition_id"], row["version"],
-                    online_enabled=True,
-                    expected_revision=row["usage"]["revision"],
-                    updated_by="test",
-                )
-
-        _asyncio.run(_enable_all())
         msg = _sample_message(producer_event_id="evt-defs-1")
         resp = harness.post(msg)
         assert resp.status_code == 202, resp.text
@@ -3257,13 +3244,13 @@ class TestEvaluatorManagement:
         body = resp.json()
         assert body["definition"]["definition_id"] == "def-answer-relevance"
         assert body["definition"]["version"] == "v1"
-        assert body["usage"]["online_enabled"] is False
+        assert body["usage"]["online_enabled"] is True
         assert body["calibration"] is None
         missing = mgmt.get("/chat/evaluations/evaluators/missing/v1")
         assert missing.status_code == 404
         assert missing.json()["error"]["code"] == "not_found"
 
-    def test_create_evaluator_disabled_usage_then_enable_cas(
+    def test_create_evaluator_enabled_usage_then_disable_cas(
         self, mgmt: _ManagementHarness
     ) -> None:
         resp = mgmt.post(
@@ -3272,18 +3259,18 @@ class TestEvaluatorManagement:
         assert resp.status_code == 200
         body = resp.json()
         assert body["definition"]["version"] == "v2"
-        # spec 4.3：新增版本默认不用于线上
-        assert body["usage"]["online_enabled"] is False
+        # 最新版本注册后自动在线启用
+        assert body["usage"]["online_enabled"] is True
         usage_path = "/chat/evaluations/evaluators/kb.recall_at_5/v2/usage"
         ok = mgmt.patch(usage_path, {
-            "online_enabled": True,
+            "online_enabled": False,
             "expected_revision": body["usage"]["revision"],
         })
         assert ok.status_code == 200
-        assert ok.json()["usage"]["online_enabled"] is True
+        assert ok.json()["usage"]["online_enabled"] is False
         # 旧 revision 再写：409 conflict
         stale = mgmt.patch(usage_path, {
-            "online_enabled": False,
+            "online_enabled": True,
             "expected_revision": body["usage"]["revision"],
         })
         assert stale.status_code == 409
@@ -4133,6 +4120,15 @@ class TestRunScoresRoute:
             run_response = client.get("/chat/evaluations/run-scores?status=value")
             session_response = client.get("/chat/evaluations/session-scores")
             assert client.get("/chat/evaluations/session-scores?status=value").status_code == 422
+            # 评分筛选（20261220）：综合分 .9 —— 满分为空集且不携带计数，
+            # 非满分命中；非法值 422 protocol_invalid
+            full = client.get("/chat/evaluations/run-scores?score_filter=full")
+            not_full = client.get("/chat/evaluations/run-scores?score_filter=not_full")
+            invalid = client.get("/chat/evaluations/run-scores?score_filter=bogus")
+            session_full = client.get("/chat/evaluations/session-scores?score_filter=full")
+            session_not_full = client.get(
+                "/chat/evaluations/session-scores?score_filter=not_full")
+            session_invalid = client.get("/chat/evaluations/session-scores?score_filter=bogus")
         assert run_response.status_code == session_response.status_code == 200
         run_page = run_response.json()
         assert run_page["score_weights"]["agent.answer_relevance"] == 30
@@ -4142,6 +4138,24 @@ class TestRunScoresRoute:
         assert session_page["items"][0]["composite"] == {
             "status": "value", "value": .9, "scored_runs": 1, "total_runs": 2,
         }
+        assert full.status_code == 200
+        assert full.json()["items"] == []
+        assert full.json()["next_cursor"] is None
+        assert "total_count" not in full.json() and "total_pages" not in full.json()
+        assert not_full.status_code == 200
+        assert [item["run_id"] for item in not_full.json()["items"]] == ["weighted-run"]
+        assert not_full.json()["next_cursor"] is None
+        assert invalid.status_code == 422
+        assert invalid.json()["error"]["code"] == "protocol_invalid"
+        assert session_full.status_code == 200
+        assert session_full.json()["items"] == []
+        assert "total_count" not in session_full.json()
+        assert session_not_full.status_code == 200
+        assert [item["session_id"] for item in session_not_full.json()["items"]] == [
+            "weighted-session",
+        ]
+        assert session_invalid.status_code == 422
+        assert session_invalid.json()["error"]["code"] == "protocol_invalid"
 
     def test_run_scores_endpoint_shape_and_whitelist(
         self, mgmt: _ManagementHarness
@@ -4230,9 +4244,11 @@ class TestRunScoresRoute:
         # metrics 按 created_at DESC
         assert [m["result_id"] for m in run1["metrics"]] == [ts2, ts1]
         for metric in run1["metrics"]:
+            # T8 投影：成员行带 skip_reason/detail_code（值行为 None）
             assert set(metric) == {
                 "result_id", "metric_name", "typed_value", "passed",
                 "status", "provenance", "created_at",
+                "skip_reason", "detail_code",
             }
             assert isinstance(metric["result_id"], str)
             assert isinstance(metric["metric_name"], str)
@@ -4575,6 +4591,10 @@ class TestSessionIdRouteFilters:
         assert body["total_count"] == 1
         # 回退路径无加权合成投影
         assert all("composite" not in row for row in body["items"])
+        # 回退路径接受 score_filter（综合分投影缺位，签名兼容、忽略不透传）
+        fallback_score = mgmt.get(
+            "/chat/evaluations/run-scores?session_id=sess-a&score_filter=full")
+        assert fallback_score.status_code == 200
         # session-scores 无评分服务：503 service_unavailable（带/不带参数一致）
         for query in ("", "?session_id=sess-a"):
             resp = mgmt.get("/chat/evaluations/session-scores" + query)

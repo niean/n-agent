@@ -3,7 +3,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/environment.sh"
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-run_id="${LANGFUSE_SMOKE_RUN_ID:-langfuse-smoke-$(date +%Y%m%d-%H%M%S)-$$}"
+run_id="${LANGFUSE_SMOKE_RUN_ID:-langfuse-smoke-$(bash "$(dirname "$0")/new_run_id.sh")}"
 report="$root/locals/e2e-reports/$run_id"
 mkdir -p "$report"
 if [ -z "${N_AGENT_E2E_ENVIRONMENT:-}" ]; then

@@ -55,6 +55,12 @@ e2e_environment default "$0" "$@"
   }
 
   cleanup() {
+    # N_AGENT_E2E_KEEP=1: 本次执行要求保留测试会话及其对应的所有资源，
+    # 跳过任务/制品/工作区文件的删除（仅清理临时目录）。
+    if [ "${N_AGENT_E2E_KEEP:-0}" = "1" ]; then
+      rm -rf "$TMP_DIR" 2>/dev/null || true
+      return 0
+    fi
     # Delete artifacts created during the run.
     for id in $CLEANUP_ARTIFACT_IDS; do
       if ! curl -fsS -X DELETE "$BASE_URL/chat/artifacts/$id" >/dev/null 2>&1; then

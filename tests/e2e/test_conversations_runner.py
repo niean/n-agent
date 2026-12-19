@@ -403,8 +403,14 @@ class TestRunId:
         assert cr.make_run_id(now) != cr.make_run_id(now)
 
     def test_format(self):
+        import datetime as dt
         rid = cr.make_run_id()
-        assert len(rid.rsplit("-", 1)[1]) == 6
+        stamp, suffix = rid.rsplit("-", 1)
+        assert len(suffix) == 6
+        # 时间戳必须为 UTC+8 墙钟（固定 +08:00，不依赖容器本地时区）
+        now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).replace(tzinfo=None)
+        parsed = dt.datetime.strptime(stamp, "%Y%m%d-%H%M%S")
+        assert abs((now - parsed).total_seconds()) < 5, rid
 
 
 class TestToolEvidence:
@@ -912,6 +918,30 @@ class TestChannelCli:
 
 
 class TestChannelAcp:
+    @pytest.mark.asyncio
+    async def test_shutdown_waits_for_eof_before_signaling(self):
+        import asyncio
+
+        eof = asyncio.Event()
+
+        class Connection:
+            async def close(self):
+                eof.set()
+
+        class Process:
+            async def wait(self):
+                await eof.wait()
+                return 0
+
+            def terminate(self):
+                pytest.fail("a process exiting on EOF should not be terminated")
+
+        driver = cr.AcpDriver("/workspace")
+        driver._conn = Connection()
+        driver._process = Process()
+        await driver._ashutdown()
+        assert driver._process is None
+
     def test_driver_initial_state(self):
         driver = cr.AcpDriver(cwd="/tmp/x")
         assert driver.session_id is None
@@ -3820,7 +3850,11 @@ class TestOrchestrationReplay:
         assert cr.main(["--dataset-dir", str(ds), "--report-dir", str(reports)], deps=deps) == 0
         report = _run_report(tmp_path, reports)
         assert report["cases"][0]["attempts"][0]["messages"][0]["traces"][0]["trace_id"] == "a" * 32
-        assert "a" * 32 in (reports / "testrun1" / "result.md").read_text()
+        markdown = (reports / "testrun1" / "result.md").read_text()
+        # Langfuse 列直达 Sessions（用户裁定 2026-12-20）：会话取自消息
+        # trace_context；Langfuse 链接不再包含 trace id。
+        assert "/sessions/e2e-testrun1-c1)" in markdown
+        assert "traces/" + "a" * 32 not in markdown
 
     def test_missing_trace_fails_and_retry_keeps_first_attempt(self, tmp_path):
         ds = tmp_path / "ds"

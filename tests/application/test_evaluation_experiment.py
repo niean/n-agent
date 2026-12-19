@@ -50,7 +50,7 @@ from app.domain.evaluation.models import (
 )
 from app.domain.evaluation.state import SkipReason
 from app.infrastructure.evaluation.store import SQLiteEvaluationStore
-from app.application.evaluation_source_projection import SOURCE_PROJECTION_VERSION
+from app.application.evaluation_source_projection import SOURCE_PROJECTION_VERSION_V3
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1960,7 +1960,7 @@ async def test_snapshot_carries_judge_slot_fields(tmp_path):
     # contexts 不合成来源证据），投影版本照常透传
     assert content["chunks"] is None
     assert content["contexts"] is None
-    assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
+    assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION_V3
     assert content["query"] is None
 
 
@@ -1999,14 +1999,15 @@ async def test_snapshot_judge_slots_from_retrievals(tmp_path):
     )
     content = evidence.saved[0][1].content
     assert content["chunks"] == ["chunk text one", "chunk text two"]
-    # contexts 改为来源投影（spec-261215）：条目无 kb_name/backend_type
-    # 且纯字符串片段无 source -> 条目仅 {"text": ...}，不补猜来源；
-    # chunks 槽保持旧 chunk_texts 纯文本不变
+    # contexts 改为来源投影（spec-261215，T7 升版 v3 范围投影）：条目无
+    # kb_name/backend_type 且纯字符串片段无 source -> 调用标记 + 条目仅
+    # {"call_id","text"}，不补猜来源；chunks 槽保持旧 chunk_texts 纯文本不变
     assert content["contexts"] == [
-        '{"text":"chunk text one"}',
-        '{"text":"chunk text two"}',
+        '{"call_id":"call-1","entries_total":2,"entries_visible":2,"complete":true}',
+        '{"call_id":"call-1","text":"chunk text one"}',
+        '{"call_id":"call-1","text":"chunk text two"}',
     ]
-    assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
+    assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION_V3
     assert content["query"] == "what is n-agent"
 
 
@@ -2398,10 +2399,20 @@ async def test_snapshot_retrievals_keep_source_metadata_and_project_contexts(tmp
     assert retrieval["kb_id"] == "legacy-n-kb"
     assert retrieval["kb_name"] == "Legacy N-KB"
     assert retrieval["backend_type"] == "n_kb"
-    assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
+    assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION_V3
     contexts = [json.loads(item) for item in content["contexts"]]
-    assert len(contexts) == 3
+    assert len(contexts) == 4
+    # T7 v3：调用标记先行（4 条登记、3 条可见、不完整——空白正文片段
+    # 计入总数但无可见条目）
     assert contexts[0] == {
+        "call_id": "call-1",
+        "entries_total": 4,
+        "entries_visible": 3,
+        "complete": False,
+    }
+    assert contexts[1] == {
+        "call_id": "call-1",
+        "rank": 1,
         "kb_name": "Legacy N-KB",
         "backend_type": "n_kb",
         "kb_alias": "N-KB",
@@ -2409,10 +2420,12 @@ async def test_snapshot_retrievals_keep_source_metadata_and_project_contexts(tmp
         "text": "text body",
     }
     # text 空白 -> 取 excerpt；source 提取安全文件名
-    assert contexts[1]["source"] == "report-b.pdf"
-    assert contexts[1]["text"] == "excerpt body"
+    assert contexts[2]["source"] == "report-b.pdf"
+    assert contexts[2]["text"] == "excerpt body"
     # 无 source 片段：不补猜来源
-    assert contexts[2] == {
+    assert contexts[3] == {
+        "call_id": "call-1",
+        "rank": 3,
         "kb_name": "Legacy N-KB",
         "backend_type": "n_kb",
         "kb_alias": "N-KB",
@@ -2436,7 +2449,13 @@ async def test_snapshot_legacy_entries_project_text_only(tmp_path):
         },
     ])
     assert [json.loads(item) for item in content["contexts"]] == [
-        {"text": "legacy body"},
+        {
+            "call_id": "call-1",
+            "entries_total": 1,
+            "entries_visible": 1,
+            "complete": True,
+        },
+        {"call_id": "call-1", "rank": 1, "text": "legacy body"},
     ]
 
 
@@ -2474,8 +2493,22 @@ async def test_snapshot_filters_scenario_entries_without_retrieval_id(tmp_path):
     assert [entry["retrieval_id"] for entry in content["retrievals"]] == [
         "call-1",
     ]
-    assert [json.loads(item)["text"] for item in content["contexts"]] == [
-        "kept body",
+    assert [json.loads(item) for item in content["contexts"]] == [
+        {
+            "call_id": "call-1",
+            "entries_total": 1,
+            "entries_visible": 1,
+            "complete": True,
+        },
+        {
+            "call_id": "call-1",
+            "rank": 1,
+            "kb_name": "Legacy N-KB",
+            "backend_type": "n_kb",
+            "kb_alias": "N-KB",
+            "source": "a.pdf",
+            "text": "kept body",
+        },
     ]
 
 
@@ -2493,6 +2526,14 @@ async def test_snapshot_projection_falls_back_to_results_when_chunks_empty(tmp_p
     ])
     assert [json.loads(item) for item in content["contexts"]] == [
         {
+            "call_id": "call-1",
+            "entries_total": 1,
+            "entries_visible": 1,
+            "complete": True,
+        },
+        {
+            "call_id": "call-1",
+            "rank": 1,
             "kb_name": "KB Two",
             "backend_type": "n_kb",
             "source": "b.pdf",
@@ -2596,13 +2637,16 @@ async def test_experiment_contexts_byte_equal_online_projection(tmp_path):
     )
     tool_records = [
         {
-            "id": "call-eq-1", "run_id": "run-eq",
+            # T7 v3：调用隔离 ID 进入投影输出，三路同源记录的检索调用
+            # 身份必须一致（与线上 retrieval_record 的 ret-1/ret-2 对齐）
+            # 才能保持 contexts 逐字节一致
+            "id": "ret-1", "run_id": "run-eq",
             "tool_name": "search_knowledge", "status": "success",
             "result": _tool_payload(1, "legacy-n-kb", "Legacy N-KB",
                                     call_one_snippets),
         },
         {
-            "id": "call-eq-2", "run_id": "run-eq",
+            "id": "ret-2", "run_id": "run-eq",
             "tool_name": "search_knowledge", "status": "success",
             "result": serialized_two,
         },
@@ -2667,22 +2711,36 @@ async def test_experiment_contexts_byte_equal_online_projection(tmp_path):
     # 逐字节一致：同源记录经同一投影规则（脱敏后编码）
     assert scenario_content["contexts"] == online_contexts
     assert direct_content["contexts"] == online_contexts
-    # 结构抽查：重复正文两条同文、空正文跳过、长正文按线上预算限长、
+    # 结构抽查（T7 v3：调用标记先行）：调用一 4 条登记、3 条可见（空正文
+    # 片段计入总数）；重复正文两条同文、长正文按线上预算限长并带截断标记、
     # URL 来源提取安全文件名、legacy 三元组派生别名
-    assert len(online_contexts) == 5
+    assert len(online_contexts) == 7
     contexts = [json.loads(item) for item in online_contexts]
-    assert contexts[0] == contexts[1] == {
+    assert contexts[0] == {
+        "call_id": "call-1", "entries_total": 4,
+        "entries_visible": 3, "complete": False,
+    }
+    assert contexts[1] == {
+        "call_id": "call-1", "rank": 1,
         "kb_name": "Legacy N-KB", "backend_type": "n_kb",
         "kb_alias": "N-KB", "source": "report-a.pdf",
         "text": "faithful fact one",
     }
-    assert contexts[2]["text"] == "content only body"
-    assert "source" not in contexts[2]
-    assert contexts[3] == {
-        "kb_name": "KB Two", "backend_type": "n_kb",
-        "source": "notes v2.pdf", "text": "长" * 2048,
+    # 重复正文两条仅 rank 边界不同（rank 参与编码，重复正文可区分）
+    assert contexts[2] == {**contexts[1], "rank": 2}
+    assert contexts[3]["text"] == "content only body"
+    assert "source" not in contexts[3]
+    assert contexts[4] == {
+        "call_id": "call-2", "entries_total": 2,
+        "entries_visible": 2, "complete": True,
     }
-    assert contexts[4]["source"] == "other.pdf"
+    assert contexts[5] == {
+        "call_id": "call-2", "rank": 1,
+        "kb_name": "KB Two", "backend_type": "n_kb",
+        "truncated": True, "source": "notes v2.pdf", "text": "长" * 2048,
+    }
+    assert contexts[6]["source"] == "other.pdf"
+    assert contexts[6]["text"] == "url fact two"
     assert "chunk-eq" not in "\n".join(online_contexts)
     assert "chunk-1" not in "\n".join(online_contexts)
     # 两路旧 chunks 各自锁定：旧 chunk_texts 不读 content 键 -> None；

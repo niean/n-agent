@@ -22,10 +22,13 @@ SCENARIO_METRICS = {"agent.scenario_assertions", "agent.scenario_quality"}
 # 已发布版本字节冻结（发现漂移即说明有人改了历史版本而非新建版本）：
 # R1 四题 / R2 七题 / R3 十题 / R4 十二题。
 FROZEN_MANIFEST_SHA256 = {
-    "1": "3c98d8eda972093e91f49508f3dddd897ee7841454f1e960b2643fa79224a88e",
-    "2": "c03607483eb1d4971eff69c346c78eb9be06bc0ce9d3726aac0a47705bb86538",
-    "3": "3975217c63ca0e6702fce56fa4601976cb5051bfaf4560316d8084682b7a176e",
-    "4": "190b6bdd5ce47138da827237c477695f3d6ab968f62b9f8f4a4b71c91cfdc3cb",
+    # 2026-12-20：multimodal-vision-chat 源 rubric 改为只评文字内容（4 版
+    # manifest 同步拼接）+ rag-nkb-chat 既有源 hash 漂移 pin 修复 + 全量
+    # dataset_hash 重算（修复 c7421c0 未重算的陈旧值）。
+    "1": "c5caa967f185bcc9afb5520e2f7ace59e0ba1981fd893f6fe2cf9aac1c2f7796",
+    "2": "bd84033900dc3691ec5f967d7a1ae3b5d71e9fc833a4dc2a857f2f5e79d2767d",
+    "3": "c7d6a36348d4233bf6e041b3321932c49bd053391cc041ed63aa4c2ddf7ca91e",
+    "4": "611b18d36b463ff3ab92ac8559ba6c989280d1311915ab4bb9f06ba96e97114c",
 }
 
 EXPECTED_CASE_COUNTS = {"1": 4, "2": 7, "3": 10, "4": 12}

@@ -79,13 +79,19 @@ from app.domain.evaluation.metrics_deterministic import (
 from app.domain.evaluation.models import (
     EXPLANATION_MAX_BYTES,
     RUN_CONTEXT_POLICY_VISIBLE_V1,
+    VISION_POLICY_SAME_TURN_IMAGES_V1,
     EvaluatorDefinition,
     EvidenceSnapshot,
     EvaluationValue,
     EvaluationValidationError,
     validate_evaluation_value,
 )
-from app.domain.evaluation.state import EvaluationJobStatus, SkipReason
+from app.domain.evaluation.state import (
+    APPLICABILITY_CONSUMING_VERSIONS,
+    DETAIL_CODES,
+    EvaluationJobStatus,
+    SkipReason,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +106,16 @@ TRANSIENT_ERROR_TYPES: frozenset[str] = frozenset(
     {"network", "rate_limit", "timeout"}
 )
 
+# T9（spec-261216）：vision 作业 judge 侧跳过细分码到
+# vision_skipped_* 计数的封闭映射词表（与 CAPTURE_COUNTERS 白名单成员
+# 一一对应）。词表外细分收敛 vision_skipped_other，绝不白名单化任意值。
+VISION_SKIP_DETAIL_CODES: frozenset[str] = frozenset({
+    "image_missing", "image_invalid", "image_scope_mismatch",
+    "image_digest_mismatch", "image_limit_exceeded",
+    "capability_disabled", "policy_denied", "vision_unavailable",
+    "image_expired",
+})
+
 DEFAULT_LEASE_SECONDS: int = 180
 DEFAULT_JOB_TOTAL_DEADLINE_SECONDS: float = 180.0
 DEFAULT_LLM_CONCURRENCY: int = 1
@@ -108,6 +124,17 @@ DEFAULT_LLM_CONCURRENCY: int = 1
 # 不再保留独立数值上限（避免 B_max > 旧 4 上限时 C∈5..B_max 的合法配置
 # 在两层校验间被缝隙拒绝）；worker 构造只要求 >= 1。
 DEFAULT_CLAIMANT: str = "evaluation-worker"
+
+# T3（spec-261216 准入与适用性 1）：消费快照 applicability 块的定义版本
+# 集合。版本单源为 domain ``APPLICABILITY_CONSUMING_VERSIONS``（适用性
+# 语义随定义版本冻结，与 evaluation_service 预设注册升版同源，禁止在此
+# 复制版本字面量）：仅这些 (definition_id, version) 在 evaluator 分派前
+# 消费 applicability 块（not_applicable -> skipped，unknown 或缺判定 ->
+# skipped(evidence_missing)）；旧版本与冻结实验绕过（重放行为与今日完全
+# 一致，spec 1 旧快照重放规则）。
+APPLICABILITY_CONSUMING_DEFINITIONS: frozenset[tuple[str, str]] = frozenset(
+    APPLICABILITY_CONSUMING_VERSIONS.items()
+)
 
 
 async def _deny_run_context_send() -> bool:
@@ -365,6 +392,11 @@ class EvaluationWorker:
         per_call_token_estimate: int | None = None,
         daily_call_ceiling: int | None = None,
         daily_call_ceiling_provider: Callable[[], int | None] | None = None,
+        vision_price_provider: Callable[[], Any] | None = None,
+        vision_authorized: Callable[[], Any] | None = None,
+        image_copy_releaser: Callable[[str], Any] | None = None,
+        counters: Any = None,
+        result_commit_hook: Callable[..., Any] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not isinstance(llm_concurrency, int) or isinstance(
@@ -427,6 +459,26 @@ class EvaluationWorker:
         self._daily_token_ceiling = daily_token_ceiling
         self._per_call_token_estimate = per_call_token_estimate
         self._daily_call_ceiling = daily_call_ceiling
+        # vision 价格上界 provider（T4）：vision 策略作业的单次调用图片
+        # 价格上界（USD Decimal/数值），未知返回 None——vision 作业价格
+        # 未知即 skipped(budget_exhausted, price_unknown)，绝不无上限调用
+        # 视觉模型。上界并入文本预留量（重试共享同预留与结算）。
+        self._vision_price_provider = vision_price_provider
+        # vision 四条件授权门（与 Judge 同源闭包）：vision 作业在价格门
+        # 前消费该门，部署级关闭/策略拒绝/供给未就绪按固定码跳过，不误
+        # 归属 price_unknown。未注入时保持原价格门行为（旧装配兼容）。
+        self._vision_authorized = vision_authorized
+        # T9（spec 92 早期释放）：图片受控副本释放端口（鸭子类型
+        # EvaluationImageStore.release，(copy_id) -> None | awaitable）。
+        # 作业成功/终止（skipped/error）结果落库后立即释放快照引用的
+        # 副本，不等待 24h TTL；未注入时零行为（TTL sweep 兜底）。
+        self._image_copy_releaser = image_copy_releaser
+        # T9（spec-261216）：producer 计数（鸭子类型 EvaluationCaptureCounters；
+        # None = 计数未接线）。仅用于 vision 跳过细分码（vision_skipped_*）
+        # ——计数绝不影响作业结果与投递语义。
+        self._counters = counters
+        # T5：result commit 后释放钩子占位（T6 接线；None = 零行为）
+        self._result_commit_hook = result_commit_hook
         # C 类日调用上限热读 provider（#11）：每次预留时读取当前 C 类配置
         # （Dashboard 编辑+热重载语义）；None 时退回构造期静态值（并发
         # 仍为启动期绑定，见 Dashboard 标签"重启后生效"）
@@ -695,12 +747,57 @@ class EvaluationWorker:
     ) -> None:
         job_id = job["job_id"]
         token = job["lease_token"]
+        # T3 适用性判定（spec-261216 准入与适用性 1）：进入 evaluator 分派
+        # 与预算预留前消费采集端 applicability 块。not_applicable/unknown
+        # 直接 skipped 终态——不预留预算、不调用 Judge、不投数值；判定
+        # 绕过（旧定义/冻结实验）保持原路径。
+        applicability_skip = self._applicability_skip(job, definition, snapshot)
+        if applicability_skip is not None:
+            await self._commit_applicability_skipped(
+                job, definition, snapshot, applicability_skip,
+            )
+            return
+        # T4 视觉预算门（spec 组件 2 第四条件）：vision 策略定义且快照
+        # 携带 images 块的作业必须先有已知的图片价格上界（未知即
+        # skipped(budget_exhausted, price_unknown)，绝不无上限调用视觉
+        # 模型）；上界并入文本预留量（重试共享同预留与结算）。纯文本
+        # 快照即使落在 vision 策略定义下也走原文本路径（judge 侧同规
+        # 则），不要求图片价格上界——否则 v4 在线启用后纯文本作业会被
+        # 静默禁用。
+        vision_price: Decimal | None = None
+        is_vision_job = self._is_vision_image_job(definition, snapshot)
+        if is_vision_job:
+            gate_denial = await self._vision_gate_denial()
+            if gate_denial is not None:
+                if gate_denial == "budget_insufficient":
+                    self._bump_counter("vision_skipped_budget_insufficient")
+                    await self._commit_budget_skipped(
+                        job, definition, snapshot,
+                        detail_code="budget_insufficient",
+                        explanation="vision gate budget insufficient",
+                    )
+                else:
+                    self._bump_vision_skip_detail(gate_denial)
+                    await self._commit_vision_gate_skipped(
+                        job, definition, snapshot, gate_denial,
+                    )
+                return
+            vision_price = self._vision_price_upper_bound()
+            if vision_price is None:
+                self._bump_counter("vision_skipped_price_unknown")
+                await self._commit_budget_skipped(
+                    job, definition, snapshot, detail_code="price_unknown",
+                    explanation="vision judge image price unknown",
+                )
+                return
         date_key = self._clock().date().isoformat()
         # C 类日调用上限同读数贯通预留量与预留上限（#11 热重载；同一
         # 次执行内读一次，避免两次读取间配置翻转造成量/限不一致）
         call_ceiling = self._current_call_ceiling()
         reservation = self._budget_reservation(
-            definition, call_ceiling=call_ceiling
+            definition,
+            call_ceiling=call_ceiling,
+            vision_price=vision_price,
         )
         # 预留仅在 reserve_daily_budget 真正成功后才有结算资格：预留被拒
         # （预算耗尽）路径账本未变，绝不能进入保守结算（C1）
@@ -710,7 +807,14 @@ class EvaluationWorker:
                 job, date_key, reservation, call_ceiling=call_ceiling
             )
             if not reserved:
-                await self._commit_budget_skipped(job, definition, snapshot)
+                # vision 作业预留被拒细分 budget_insufficient（区别于
+                # 价格未知）；非 vision 作业保持既有语义（无细分）
+                if is_vision_job:
+                    self._bump_counter("vision_skipped_budget_insufficient")
+                await self._commit_budget_skipped(
+                    job, definition, snapshot,
+                    detail_code="budget_insufficient" if is_vision_job else None,
+                )
                 return
         heartbeat_task: asyncio.Task | None = None
         if self._heartbeat_interval is not None:
@@ -718,14 +822,24 @@ class EvaluationWorker:
                 self._heartbeat_loop(job_id, token)
             )
         try:
-            value, judge_provenance = await self._evaluate_claimed(
-                job, definition, snapshot
+            value, judge_provenance, judge_detail_code = (
+                await self._evaluate_claimed(job, definition, snapshot)
             )
             if value is None:
                 return  # skipped 已提交，或 error 终态已由 _fail 落库
-            await self._commit_if_still_running(
-                job, definition, snapshot, value, judge_provenance
+            # T9：vision 作业的 judge 侧零成本 skip 细分码计数必须反映
+            # "提交被接受"——被拒提交（租约丢失/删除冲突）不得计数，因此
+            # 在 _commit_if_still_running 返回 True（结果已落库）后再计数
+            # （24 项质量复审 #2）。价格/预算门路径已在上方各自计数，此处
+            # 不重复。
+            committed = await self._commit_if_still_running(
+                job, definition, snapshot, value, judge_provenance,
+                detail_code=judge_detail_code,
             )
+            if committed:
+                self._bump_vision_judge_skip(
+                    is_vision_job, value, judge_detail_code,
+                )
         finally:
             if heartbeat_task is not None:
                 heartbeat_task.cancel()
@@ -749,16 +863,162 @@ class EvaluationWorker:
                         "evaluation budget settlement failed: job=%s", job_id
                     )
 
+    # -- producer 计数（T9：vision_skipped_* 细分，绝不影响作业语义） ------
+
+    def _bump_counter(self, name: str) -> None:
+        """producer 计数（未接线或计数故障一律静默——观测不反噬业务）。"""
+        counters = self._counters
+        if counters is None:
+            return
+        try:
+            counters.bump(name)
+        except Exception:
+            pass
+
+    async def _vision_gate_denial(self) -> str | None:
+        """vision 四条件授权门的 worker 侧消费（与 Judge 同源闭包）。
+
+        返回拒绝细分码；None = 授权通过或未注入授权门（旧装配保持原
+        价格门行为）。闭包支持 bool 或 (allowed, code, ...) 形态（awaitable
+        一并支持）；异常 fail-closed 为 policy_denied。"""
+        check = self._vision_authorized
+        if check is None:
+            return None
+        try:
+            verdict = check()
+            if hasattr(verdict, "__await__"):
+                verdict = await verdict
+        except Exception:
+            logger.warning(
+                "vision authorization check failed in worker; fail-closed",
+                exc_info=True,
+            )
+            return "policy_denied"
+        if isinstance(verdict, tuple):
+            allowed = bool(verdict[0]) if verdict else False
+            code = verdict[1] if len(verdict) > 1 else None
+        else:
+            allowed = bool(verdict)
+            code = None
+        if allowed:
+            return None
+        if isinstance(code, str) and code in DETAIL_CODES:
+            return code
+        return "policy_denied"
+
+    def _bump_vision_skip_detail(self, detail_code: str) -> None:
+        """vision 侧跳过细分码计数（封闭词表，词表外汇聚 other）。"""
+        if detail_code in VISION_SKIP_DETAIL_CODES:
+            self._bump_counter(f"vision_skipped_{detail_code}")
+        else:
+            self._bump_counter("vision_skipped_other")
+
+    async def _commit_vision_gate_skipped(
+        self,
+        job: Mapping[str, Any],
+        definition: EvaluatorDefinition,
+        snapshot: EvidenceSnapshot | None,
+        detail_code: str,
+    ) -> None:
+        """vision 授权门拒绝终态：skipped(evidence_missing) + 固定码，
+        不预留预算、不调用 Judge、不投数值。"""
+        await self._commit_result(
+            job,
+            definition,
+            snapshot,
+            EvaluationValue(
+                typed_value=None,
+                status="skipped",
+                skip_reason=SkipReason.evidence_missing,
+                explanation=(
+                    f"视觉出站四条件门未通过（固定码: {detail_code}）"
+                ),
+            ),
+            terminal_status=EvaluationJobStatus.skipped.value,
+            provenance=self._skip_provenance(definition),
+            detail_code=detail_code,
+        )
+
+    def _bump_vision_judge_skip(
+        self,
+        is_vision_job: bool,
+        value: Any,
+        detail_code: Any,
+    ) -> None:
+        """judge 侧零成本 skip 的 vision 细分码计数（仅 vision 作业）。
+
+        词表成员按 vision_skipped_{detail} 计数；词表外或缺失细分收敛
+        vision_skipped_other（跳过却无细分码也必须可观测）。"""
+        if not is_vision_job:
+            return
+        if getattr(value, "status", "") != "skipped":
+            return
+        if (
+            isinstance(detail_code, str)
+            and detail_code in VISION_SKIP_DETAIL_CODES
+        ):
+            self._bump_counter(f"vision_skipped_{detail_code}")
+            return
+        self._bump_counter("vision_skipped_other")
+
+    # -- 图片副本早期释放（T9，spec 92：成功/终止立即释放） -------------------
+
+    @staticmethod
+    def _snapshot_image_copy_ids(snapshot: Any) -> list[str]:
+        """从快照 images 块反查受控副本 copy_id（仅真实受控引用；
+        ``eimage:missing-*`` 哨兵条目无副本可释放）。"""
+        content = getattr(snapshot, "content", None)
+        images = (
+            content.get("images")
+            if isinstance(content, Mapping) else None
+        )
+        if not isinstance(images, (list, tuple)):
+            return []
+        copy_ids: list[str] = []
+        for entry in images:
+            if not isinstance(entry, Mapping):
+                continue
+            ref = entry.get("ref")
+            if not isinstance(ref, str) or not ref.startswith("eimage:"):
+                continue
+            copy_id = ref.split(":", 1)[1]
+            if not copy_id or copy_id.startswith("missing-"):
+                continue
+            if copy_id not in copy_ids:
+                copy_ids.append(copy_id)
+        return copy_ids
+
+    async def _release_image_copies_after_commit(self, snapshot: Any) -> None:
+        """终态结果落库后立即释放快照引用的图片受控副本。
+
+        调用点已按 vision 作业门控（_is_vision_image_job，门 a）：纯文本
+        兄弟作业不消费 images 块，text 先提交不会夺走 vision 作业仍需的
+        副本。逐副本隔离：单副本失败计数 image_release_failed（其他副本
+        照常释放），任何异常绝不影响已落库结果与投递语义；未注入释放端口
+        或快照无 images 块（T6 终态快照）时零行为。"""
+        releaser = self._image_copy_releaser
+        if releaser is None or snapshot is None:
+            return
+        for copy_id in self._snapshot_image_copy_ids(snapshot):
+            try:
+                outcome = releaser(copy_id)
+                if hasattr(outcome, "__await__"):
+                    await outcome
+            except Exception:
+                self._bump_counter("image_release_failed")
+
     async def _evaluate_claimed(
         self,
         job: Mapping[str, Any],
         definition: EvaluatorDefinition,
         snapshot: EvidenceSnapshot | None,
-    ) -> tuple[EvaluationValue | None, Mapping[str, Any] | None]:
-        """按定义 method 执行评估；返回 (value, judge_provenance)。
-        value 为 None 表示已直接落终态（skipped 提交或 error 终结），
-        调用方无需再提交；judge_provenance 是 Judge 适配器输出携带的
-        provenance 信息（self_judge 等），供结果行 provenance 判定。"""
+    ) -> tuple[EvaluationValue | None, Mapping[str, Any] | None, str | None]:
+        """按定义 method 执行评估；返回 (value, judge_provenance,
+        detail_code)。value 为 None 表示已直接落终态（skipped 提交或
+        error 终结），调用方无需再提交；judge_provenance 是 Judge 适配器
+        输出携带的 provenance 信息（self_judge 等），供结果行 provenance
+        判定；detail_code 是 evaluator skipped 输出的细分码（T4 视觉
+        路径等，DETAIL_CODES 词表成员或 None）。"""
         job_id = job["job_id"]
         token = job["lease_token"]
         if definition.method == "llm_judge" and snapshot is None:
@@ -775,10 +1035,10 @@ class EvaluationWorker:
                 terminal_status=EvaluationJobStatus.skipped.value,
                 provenance=self._skip_provenance(definition),
             )
-            return None, None
+            return None, None, None
         if definition.method == "deterministic":
             try:
-                return self._evaluate_deterministic(definition, snapshot), None
+                return self._evaluate_deterministic(definition, snapshot), None, None
             except Exception:
                 # 快照内容与指标契约不符等：error 终结，不留悬挂 running
                 logger.exception(
@@ -788,8 +1048,95 @@ class EvaluationWorker:
                     job, token, "deterministic_error",
                     definition=definition, snapshot=snapshot,
                 )
-                return None, None
+                return None, None, None
         return await self._evaluate_with_retries(job, definition, snapshot)
+
+    def _applicability_skip(
+        self,
+        job: Mapping[str, Any],
+        definition: EvaluatorDefinition,
+        snapshot: EvidenceSnapshot | None,
+    ) -> tuple[SkipReason, str | None] | None:
+        """采集端 applicability 块的消费判定（T3，spec-261216 准入与适用性）。
+
+        按 (definition_id, definition_version) 版本门控：仅
+        ``APPLICABILITY_CONSUMING_DEFINITIONS`` 内的定义版本消费；冻结实验
+        （experiment_id 非空）与旧定义版本绕过，重放行为与今日完全一致。
+
+        返回 (SkipReason, detail_code) 表示跳过（调用方直接落 skipped 终态，
+        不预留预算不调用 Judge）；返回 None 表示继续执行：
+        - 快照判定 applicable -> None；
+        - 块缺失或缺本定义条目 + 新定义 -> unknown（缺必要字段记
+          evidence_missing，绝不凭缺字段推断 not_applicable，spec 1）；
+        - not_applicable -> skipped(not_applicable)；
+        - unknown -> skipped(evidence_missing) + 可选 detail_code。
+        """
+        if job.get("experiment_id") is not None:
+            return None  # 冻结实验：原规则不变（spec 1）
+        if (definition.definition_id, definition.version) not in (
+            APPLICABILITY_CONSUMING_DEFINITIONS
+        ):
+            return None  # 旧定义版本：适用性语义未随版本冻结，绕过
+        content = snapshot.content if snapshot is not None else {}
+        block = (
+            content.get("applicability")
+            if isinstance(content, Mapping)
+            else None
+        )
+        verdict: Any = None
+        detail: Any = None
+        if isinstance(block, Mapping) and definition.definition_id in block:
+            entry = block[definition.definition_id]
+            if isinstance(entry, str):
+                verdict = entry
+            elif isinstance(entry, Mapping):
+                verdict = entry.get("applicability")
+                detail = entry.get("detail")
+        if verdict is None:
+            # 新定义重放缺 applicability 判定的快照：按证据缺失处理
+            return (SkipReason.evidence_missing, None)
+        if verdict == "applicable":
+            return None
+        if verdict == "not_applicable":
+            return (SkipReason.not_applicable, self._clean_detail(detail))
+        # unknown（含非法判定防御：按缺证处理，不投数值）
+        return (SkipReason.evidence_missing, self._clean_detail(detail))
+
+    @staticmethod
+    def _clean_detail(detail: Any) -> str | None:
+        """applicability detail 子码透传前按 DETAIL_CODES 词表校验
+        （词表外值不落结果行；快照构造期已校验，此处兜底防御）。"""
+        if isinstance(detail, str) and detail in DETAIL_CODES:
+            return detail
+        return None
+
+    async def _commit_applicability_skipped(
+        self,
+        job: Mapping[str, Any],
+        definition: EvaluatorDefinition,
+        snapshot: EvidenceSnapshot | None,
+        skip: tuple[SkipReason, str | None],
+    ) -> None:
+        """适用性跳过终态：结果行 skipped + detail_code、job skipped、
+        delivery（pending，不投数值）；不预留预算、不调用 Judge。"""
+        skip_reason, detail_code = skip
+        await self._commit_result(
+            job,
+            definition,
+            snapshot,
+            EvaluationValue(
+                typed_value=None,
+                status="skipped",
+                skip_reason=skip_reason,
+                explanation=(
+                    f"applicability {skip_reason.value}"
+                    + (f" ({detail_code})" if detail_code else "")
+                ),
+            ),
+            terminal_status=EvaluationJobStatus.skipped.value,
+            provenance=self._skip_provenance(definition),
+            detail_code=detail_code,
+        )
 
     async def _reserve_budget(
         self,
@@ -827,6 +1174,9 @@ class EvaluationWorker:
         job: Mapping[str, Any],
         definition: EvaluatorDefinition,
         snapshot: EvidenceSnapshot | None,
+        *,
+        detail_code: str | None = None,
+        explanation: str = "daily evaluation budget exhausted",
     ) -> None:
         await self._commit_result(
             job,
@@ -836,10 +1186,11 @@ class EvaluationWorker:
                 typed_value=None,
                 status="skipped",
                 skip_reason=SkipReason.budget_exhausted,
-                explanation="daily evaluation budget exhausted",
+                explanation=explanation,
             ),
             terminal_status=EvaluationJobStatus.skipped.value,
             provenance=self._skip_provenance(definition),
+            detail_code=detail_code,
         )
 
     async def _commit_if_still_running(
@@ -849,9 +1200,14 @@ class EvaluationWorker:
         snapshot: EvidenceSnapshot | None,
         value: EvaluationValue,
         judge_provenance: Mapping[str, Any] | None = None,
-    ) -> None:
+        detail_code: str | None = None,
+    ) -> bool:
         """取消检查 + 提交：cancel 清空 lease token，即使 evaluator 已返回
-        也不得提交 succeeded；已发生的费用与 attempts 保留。"""
+        也不得提交 succeeded；已发生的费用与 attempts 保留。detail_code
+        为 evaluator skipped 输出的细分码（T4）。返回 True 表示结果已
+        成功落库；False 表示作业已不在 running（结果被丢弃）或提交被
+        存储层拒绝——调用方据此决定是否进行提交后动作（如 vision skip
+        计数）。"""
         job_id = job["job_id"]
         current = await self._store.get_job(job_id)
         if current["status"] != EvaluationJobStatus.running.value:
@@ -861,11 +1217,11 @@ class EvaluationWorker:
                 current["status"],
                 job_id,
             )
-            return
+            return False
         provenance = await self._resolve_provenance(
             definition, judge_provenance
         )
-        await self._commit_result(
+        return await self._commit_result(
             job,
             definition,
             snapshot,
@@ -876,6 +1232,7 @@ class EvaluationWorker:
                 else EvaluationJobStatus.skipped.value
             ),
             provenance=provenance,
+            detail_code=detail_code,
         )
 
     async def _heartbeat_loop(self, job_id: str, lease_token: str) -> None:
@@ -902,9 +1259,9 @@ class EvaluationWorker:
         job: Mapping[str, Any],
         definition: EvaluatorDefinition,
         snapshot: EvidenceSnapshot | None,
-    ) -> tuple[EvaluationValue | None, Mapping[str, Any] | None]:
-        """执行 Judge 调用（含重试）；返回 (value, judge_provenance)。
-        value 为 None 表示 job 已被 _fail 终结。"""
+    ) -> tuple[EvaluationValue | None, Mapping[str, Any] | None, str | None]:
+        """执行 Judge 调用（含重试）；返回 (value, judge_provenance,
+        detail_code)。value 为 None 表示 job 已被 _fail 终结。"""
         job_id = job["job_id"]
         token = job["lease_token"]
         loop = asyncio.get_running_loop()
@@ -917,7 +1274,7 @@ class EvaluationWorker:
                 job, token, "attempt_cap_exceeded",
                 definition=definition, snapshot=snapshot,
             )
-            return None, None
+            return None, None, None
         transient_used = 0
         format_used = 0
         # T7：run_context 策略作业的本次调用专属发送前检查（可选关键字）。
@@ -931,7 +1288,7 @@ class EvaluationWorker:
                     job, token, "deadline_exceeded",
                     definition=definition, snapshot=snapshot,
                 )
-                return None, None
+                return None, None, None
             call_timeout = min(float(definition.timeout_seconds), remaining)
             started_at = self._clock()
             error_type: str | None = None
@@ -958,15 +1315,18 @@ class EvaluationWorker:
                 error_model = getattr(exc, "model", None)
             value: EvaluationValue | None = None
             judge_provenance: Mapping[str, Any] | None = None
+            judge_detail_code: str | None = None
             if error_type is None:
                 if isinstance(raw, Mapping) and isinstance(
                     raw.get("provenance"), Mapping
                 ):
                     judge_provenance = raw["provenance"]
                 try:
-                    value = self._parse_output(definition, raw)
+                    value, judge_detail_code = self._parse_output(definition, raw)
                 except _JudgeFormatError:
                     error_type = "format_error"
+                if isinstance(judge_detail_code, str) and judge_detail_code not in DETAIL_CODES:
+                    judge_detail_code = None
             await self._record_call(
                 job,
                 definition,
@@ -980,7 +1340,7 @@ class EvaluationWorker:
                 error_model=error_model,
             )
             if value is not None:
-                return value, judge_provenance
+                return value, judge_provenance, judge_detail_code
             assert error_type is not None
             # 类别互斥（spec 6.4"任一类用尽后另一类不得再调用"）：一旦任一
             # 类的重试额度已被消耗，另一类不得再触发重试——重试类别由首次
@@ -1006,14 +1366,14 @@ class EvaluationWorker:
                     job, token, "deadline_exceeded",
                     definition=definition, snapshot=snapshot,
                 )
-                return None, None
+                return None, None, None
             if backoff > 0:
                 await asyncio.sleep(backoff)
         await self._fail(
             job, token, error_type or "unknown",
             definition=definition, snapshot=snapshot,
         )
-        return None, None
+        return None, None, None
 
     # ------------------------------------------------------------------
     # run_context（visible.v1）策略作业的发送前检查（T7）
@@ -1036,6 +1396,86 @@ class EvaluationWorker:
             and definition.metric_name == "agent.answer_relevance"
             and params.get("context_policy") == RUN_CONTEXT_POLICY_VISIBLE_V1
         )
+
+    @staticmethod
+    def _is_vision_policy_definition(
+        definition: EvaluatorDefinition,
+    ) -> bool:
+        """显式携带 vision_policy=same_turn_images.v1 的 llm_judge 定义
+        （T4）：vision 作业走图片价格上界与预算共享预留路径（启用由定义
+        显式策略决定，禁止依据版本数字猜测）。"""
+        params = (
+            definition.judge_params
+            if isinstance(definition.judge_params, Mapping)
+            else {}
+        )
+        return (
+            definition.method == "llm_judge"
+            and params.get("vision_policy") == VISION_POLICY_SAME_TURN_IMAGES_V1
+        )
+
+    @staticmethod
+    def _snapshot_has_images(snapshot: EvidenceSnapshot | None) -> bool:
+        """快照是否携带至少一个真实图片受控引用（T4）：vision 预算门只
+        对真实图片作业生效。采集端边界核验标记（ref=eimage:missing-* 或
+        携带 detail_code 的条目）不计——这类快照 judge 侧零成本 skip
+        （evidence_missing/image_missing），若计价会把 skip 误归属为
+        budget_exhausted/price_unknown。纯文本快照（无 images 块/旧快照）
+        同样不触发价格上界检查。"""
+        if snapshot is None:
+            return False
+        content = snapshot.content
+        images = content.get("images") if isinstance(content, Mapping) else None
+        if not isinstance(images, (list, tuple)):
+            return False
+        for entry in images:
+            if not isinstance(entry, Mapping) or "detail_code" in entry:
+                continue
+            ref = entry.get("ref")
+            if (
+                isinstance(ref, str)
+                and ref.startswith("eimage:")
+                and not ref.startswith("eimage:missing-")
+            ):
+                return True
+        return False
+
+    def _is_vision_image_job(
+        self,
+        definition: EvaluatorDefinition,
+        snapshot: EvidenceSnapshot | None,
+    ) -> bool:
+        """vision 作业判定（T9 早期释放门 a，24 项质量复审 #1）：vision
+        策略定义且快照携带真实图片受控引用。与 _execute_scoped 的
+        is_vision_job 同一判定（提交点从 definition+snapshot 现算，避免
+        跨层透传参数）；早期释放只对这类作业终态提交生效。"""
+        return self._is_vision_policy_definition(
+            definition
+        ) and self._snapshot_has_images(snapshot)
+
+    def _vision_price_upper_bound(self) -> Decimal | None:
+        """vision 作业的单次调用图片价格上界（provider 注入；None/非法值
+        = 价格未知 -> 调用方 skipped(budget_exhausted, price_unknown)）。
+        provider 异常按价格未知处理（fail-closed）。"""
+        if self._vision_price_provider is None:
+            return None
+        try:
+            value = self._vision_price_provider()
+        except Exception:
+            logger.warning(
+                "vision price provider failed (treated as price unknown)",
+                exc_info=True,
+            )
+            return None
+        if value is None:
+            return None
+        try:
+            price = Decimal(str(value))
+        except Exception:
+            return None
+        if not price.is_finite() or price < 0:
+            return None
+        return price
 
     async def _run_context_evaluate_kwargs(
         self, job: Mapping[str, Any], definition: EvaluatorDefinition
@@ -1189,7 +1629,11 @@ class EvaluationWorker:
 
     def _parse_output(
         self, definition: EvaluatorDefinition, raw: Any
-    ) -> EvaluationValue:
+    ) -> tuple[EvaluationValue, str | None]:
+        """解析 evaluator 输出：返回 (EvaluationValue, detail_code)。
+        detail_code 仅 skipped 状态从输出透传（T4 视觉细分码等；词表校验
+        在调用方兜底），value 状态恒 None（detail_code 不进
+        EvaluationValue，仅落结果行）。"""
         if not isinstance(raw, Mapping):
             raise _JudgeFormatError(f"evaluator 输出必须是 Mapping: {type(raw)!r}")
         status = raw.get("status", "value")
@@ -1202,12 +1646,15 @@ class EvaluationWorker:
                 skip_reason = SkipReason(reason)
             except ValueError:
                 raise _JudgeFormatError(f"非法 skip_reason: {reason!r}") from None
+            detail_code = raw.get("detail_code")
+            if not isinstance(detail_code, str):
+                detail_code = None
             return EvaluationValue(
                 typed_value=None,
                 status="skipped",
                 skip_reason=skip_reason,
                 explanation=explanation,
-            )
+            ), detail_code
         if "value" not in raw:
             raise _JudgeFormatError("evaluator 输出缺少 value 字段")
         value = raw["value"]
@@ -1217,7 +1664,7 @@ class EvaluationWorker:
             raise _JudgeFormatError(str(exc)) from exc
         return EvaluationValue(
             typed_value=value, status="value", explanation=explanation
-        )
+        ), None
 
     # ------------------------------------------------------------------
     # deterministic 分派（预算不消耗）
@@ -1255,16 +1702,28 @@ class EvaluationWorker:
     def _budget_reservation(
         self, definition: EvaluatorDefinition, *,
         call_ceiling: int | None,
+        vision_price: Decimal | None = None,
     ) -> tuple[Decimal, int, int] | None:
         """claim 时的预留量（USD, tokens, calls），覆盖全部重试；非 llm
         方法不消耗预算。返回 None 表示无需预留（预算全禁用或非 llm）。
         日调用上限由调用方先经 ``_current_call_ceiling`` 热读后传入，
-        保证预留量与预留上限同值（C 类配置热重载，#11）。"""
+        保证预留量与预留上限同值（C 类配置热重载，#11）。vision_price
+        （T4）：vision 作业的图片价格上界并入 USD 预留（与文本及输出
+        上限共享同一预留、重试与结算）。"""
         if definition.method != "llm_judge":
             return None
-        usd = (
-            self._per_call_cost_estimate * MAX_TOTAL_ATTEMPTS
+        per_call_usd = (
+            self._per_call_cost_estimate
             if self._daily_budget_usd is not None
+            else None
+        )
+        if vision_price is not None and per_call_usd is None:
+            per_call_usd = Decimal("0")  # 文本估价未启用时图片上界仍并入预留
+        if vision_price is not None and per_call_usd is not None:
+            per_call_usd = per_call_usd + vision_price
+        usd = (
+            per_call_usd * MAX_TOTAL_ATTEMPTS
+            if per_call_usd is not None
             else Decimal("0")
         )
         tokens = (
@@ -1388,13 +1847,18 @@ class EvaluationWorker:
         *,
         terminal_status: str,
         provenance: str,
-    ) -> None:
+        detail_code: str | None = None,
+    ) -> bool:
         """result + 终态 job + 各 sink delivery（pending）单事务提交。
 
         provenance 按 ``_resolve_provenance`` 判定结果落库（T8：未校准
         judge 结果为 calibration、self_judge 透传为 self_judge）；
         explanation（Judge 解释正文）按 spec 13 限长 2000 UTF-8 字节落
         结果行（Langfuse 投影经 T9 comment 路径脱敏后消费）。
+        detail_code（T3）：skip_reason 之外的低基数细分原因，随结果行落库
+        （DETAIL_CODES 词表成员；None = 无细分）。返回 True 表示结果已
+        成功落库；False 表示提交被存储层拒绝（租约丢失/删除冲突，无任何
+        行落库）。
 
         携带领取时的 lease token：租约丢失（被重新领取或取消）时存储层
         CAS 拒绝，本 worker 丢弃结果不重试（新持有者负责终态）。"""
@@ -1409,6 +1873,7 @@ class EvaluationWorker:
             "skip_reason": (
                 value.skip_reason.value if value.skip_reason else None
             ),
+            "detail_code": detail_code,
             "typed_value": value.typed_value,
             "passed": (
                 value.typed_value
@@ -1457,7 +1922,7 @@ class EvaluationWorker:
                 "discarding: job=%s",
                 job_id,
             )
-            return
+            return False
         except EvaluationDeletionConflictError:
             # T18 删除传播：删除期间运行中 Judge 返回不得提交或复活内容。
             # 结果整体丢弃（存储层拒绝，无任何行落库），job 以 error 终结
@@ -1474,7 +1939,7 @@ class EvaluationWorker:
                     "evaluation job fail after deletion conflict: job=%s",
                     job_id,
                 )
-            return
+            return False
         logger.info(
             "evaluation result committed: job=%s metric=%s status=%s "
             "result_id=%s",
@@ -1515,6 +1980,39 @@ class EvaluationWorker:
                 result_id,
                 exc_info=True,
             )
+        # T5：result commit 后的释放钩子占位（T6 任务终态 reconciler 接线：
+        # 终态结果落库后按需唤醒 pending 任务关联）。未注入时零行为；
+        # 任何异常隔离为 debug 日志，绝不影响评估主流程。
+        if self._result_commit_hook is not None:
+            try:
+                hook = self._result_commit_hook
+                outcome = hook(
+                    job=job,
+                    definition=definition,
+                    value=value,
+                    result_id=result_id,
+                )
+                if hasattr(outcome, "__await__"):
+                    await outcome
+            except Exception:  # noqa: BLE001 - 钩子绝不阻塞评估主流程
+                logger.debug(
+                    "evaluation result commit hook failed: result=%s",
+                    result_id,
+                    exc_info=True,
+                )
+        # T9（spec 92 早期释放，24 项质量复审 #1）：value/skipped 终态已
+        # 落库——仅 vision 作业（vision 策略定义 + 快照携带真实图片引用）
+        # 立即释放快照引用的图片受控副本（门 a），不等待 24h TTL。不变式：
+        # 绝不释放同一样本仍处于 pending/claimed 的兄弟作业可能需要的副
+        # 本——纯文本兄弟作业（如忠实性 v2）不消费 images 块，因此"text
+        # 先提交/vision 后提交"顺序下副本始终可用；已知边缘是同一样本启
+        # 用两个 vision 定义：先终态的 vision 作业释放副本后，后执行的
+        # vision 作业 judge 侧 fail-closed skipped(evidence_missing,
+        # image_missing)，绝不会产出错误分数（生产预置恰好一个 vision
+        # 定义——answer_relevance v4，该边缘当前不出现）。
+        if self._is_vision_image_job(definition, snapshot):
+            await self._release_image_copies_after_commit(snapshot)
+        return True
 
     async def _fail(
         self,
@@ -1652,4 +2150,9 @@ class EvaluationWorker:
                 job_id,
                 exc_info=True,
             )
+        # T9（spec 92 早期释放，24 项质量复审 #1）：error 终态已落库——
+        # 仅 vision 作业立即释放快照引用的图片受控副本（与 _commit_result
+        # 同口径同边缘语义，见该处注释），不等待 24h TTL
+        if self._is_vision_image_job(definition, snapshot):
+            await self._release_image_copies_after_commit(snapshot)
         return True

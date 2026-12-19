@@ -9,6 +9,8 @@ skipped 必须携带 SkipReason 明确原因（缺证据不是数值 0）。
 from __future__ import annotations
 
 from enum import Enum
+from types import MappingProxyType
+from typing import Mapping
 
 
 class EvaluationJobStatus(str, Enum):
@@ -159,6 +161,74 @@ _TERMINAL_DELIVERY_STATUSES = frozenset(
 # 无此标记不受自愈影响）。常量在 domain 层定义：infrastructure worker 与
 # application 删除传播服务共用同一权威值（依赖方向单向可用）。
 SWEEP_DISABLE_REASON = "deletion_sweep"
+
+# 结果行 detail_code 封闭词表（spec 评估对账）：skip_reason 之外的低基数
+# 细分原因，随结果行落库并进入投递/对账投影，不进 EvaluationValue（缺
+# 细分不改变"缺证据不是数值 0"的既有语义）。封闭集合：新增原因必须
+# 修改本词表，禁止消费方自造码。与 SkipReason 正交：同一 skip_reason
+# 可对应多个 detail_code（如 evidence_missing 细分为 image_missing /
+# vision_unavailable / retrieval_lost 等）。
+DETAIL_CODES: frozenset[str] = frozenset(
+    {
+        "capability_disabled",
+        "policy_denied",
+        "vision_unavailable",
+        "image_missing",
+        "image_invalid",
+        "image_scope_mismatch",
+        "image_digest_mismatch",
+        "image_limit_exceeded",
+        "image_expired",
+        "price_unknown",
+        "budget_insufficient",
+        "run_context_invalid",
+        "constraint_unparsed",
+        "retrieval_failed",
+        "retrieval_empty",
+        "retrieval_lost",
+        "intent_unknown",
+        "scenario_evidence_missing",
+        "manifest_unknown",
+        "artifact_unreadable",
+        "ownership_unknown",
+        "revision_unknown",
+    }
+)
+
+# T3（spec-261216 准入与适用性）：消费快照 applicability 块的定义版本
+# 单源（版本 lockstep 权威表）。适用性语义随定义版本冻结：
+# - evaluation_service 预设注册按本表对适用性语义改变的确定性指标与
+#   场景定义升版（answer_relevance v4 随 T4 视觉判分、v5 随文本语义恢复、
+#   v6 随任务型请求判分语义以派生分支落地、faithfulness v3 已随 T7 范围
+#   校准以派生分支落地，
+#   消费本表版本）；
+# - evaluation_worker 仅对本表 (definition_id, version) 组合在 evaluator
+#   分派前消费 applicability 块（旧版本与冻结实验绕过）。
+# 两处消费方均从本表派生，禁止各自复制版本字面量（防止注册与消费
+# 漂移）。
+APPLICABILITY_CONSUMING_VERSIONS: Mapping[str, str] = MappingProxyType({
+    "agent.task_success": "v2",
+    "agent.scenario_assertions": "v2",
+    "agent.scenario_quality": "v3",
+    "agent.answer_relevance": "v6",
+    "agent.answer_faithfulness": "v3",
+})
+
+# 历史消费版本集合（读时收据校验 lockstep 权威表）：评估器升版不得追溯
+# 作废按旧消费版本产出的 not_applicable 收据（升版把单值表 v5->v6 会让
+# 历史回执 run 的综合分退化为证据不足）。语义约定：
+# - 每个指标的集合必须包含最新消费版本（与上方单值表 lockstep）和生产中
+#   曾按适用性链路产出结果的全部旧消费版本；
+# - 消费方仅 weighted_score._verified_receipt（读时投影按成员判定）；
+#   worker 派发与预设升版继续用上方最新版单值表；
+# - 升版时必须同步把新版本追加进本表，禁止消费方复制版本字面量。
+APPLICABILITY_CONSUMED_VERSIONS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "agent.task_success": ("v2",),
+    "agent.scenario_assertions": ("v2",),
+    "agent.scenario_quality": ("v3",),
+    "agent.answer_relevance": ("v4", "v5", "v6"),
+    "agent.answer_faithfulness": ("v3",),
+})
 
 # 允许以原始状态名做迁移查询的公开只读视图
 ALLOWED_JOB_TRANSITIONS = {

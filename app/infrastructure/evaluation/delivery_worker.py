@@ -174,6 +174,15 @@ class ScoreSink(Protocol):
         self, payload: Mapping[str, Any], read_back: Mapping[str, Any] | None
     ) -> bool: ...
 
+    async def verify_detailed(
+        self,
+        payload: Mapping[str, Any],
+        read_back: Mapping[str, Any] | None,
+        *,
+        result_id: str | None = None,
+        projection_version: str | None = None,
+    ) -> tuple[bool, str]: ...
+
 
 class EvaluationDeliveryWorker:
     """可恢复投递调度器（claim / 冻结 payload / 发送 / 回读核验 / 退避）。"""
@@ -613,13 +622,23 @@ class EvaluationDeliveryWorker:
                 # 不进入 verified 轮询（read_back 恒 None 会让全部投递
                 # 误入 verify_pending 退避循环）
                 return
-            # 有界回读核验：同 ID/目标/类型/value/config 完全匹配才
-            # verified
+            # 有界回读核验（spec 决策 7）：结构化核验显式解包
+            # （禁止对元组判真）；缺绑定字段 unverifiable / 同 ID 多条
+            # 独立记录 duplicate / 值或身份不符 mismatch / 游标重复
+            # readback_failed / 暂不可见 missing——全部按既有策略保留
+            # 同 ID 退避重试，不 verified、不 dead_letter
             for _ in range(self._verify_poll_attempts):
                 if self._verify_poll_interval > 0:
                     await asyncio.sleep(self._verify_poll_interval)
                 read_back = await sink.read_back(external_id)
-                if await sink.verify(payload, read_back):
+                verified, reason = await self._verify_readback(
+                    sink,
+                    payload,
+                    read_back,
+                    result_id=result.get("result_id"),
+                    projection_version=delivery.get("projection_version"),
+                )
+                if verified:
                     await self._store.record_delivery_transition(
                         delivery_id,
                         EvaluationDeliveryStatus.verified.value,
@@ -627,6 +646,13 @@ class EvaluationDeliveryWorker:
                         now=self._clock(),
                     )
                     return
+                logger.info(
+                    "evaluation delivery read-back not verified: "
+                    "delivery=%s sink=%s reason=%s",
+                    delivery_id,
+                    sink_name,
+                    reason,
+                )
             # 回读超窗（如 Score 先于 Trace 到达）：退避重试，重试复用同
             # ID/payload（冻结不可变）
             await self._schedule_retry(
@@ -671,6 +697,31 @@ class EvaluationDeliveryWorker:
             sample.get("target") or {},
             definition,
             str(sample.get("mode") or "online"),
+        )
+
+    async def _verify_readback(
+        self,
+        sink: ScoreSink,
+        payload: Mapping[str, Any],
+        read_back: Mapping[str, Any] | None,
+        *,
+        result_id: str | None,
+        projection_version: str | None,
+    ) -> tuple[bool, str]:
+        """结构化回读核验（spec 决策 7）：优先 ``verify_detailed`` 并
+        显式解包 (verified, reason)（禁止对元组判真）；未实现结构化方法
+        的 sink 适配器回退布尔 ``verify``，reason 记 "unknown"。
+        ``result_id``/``projection_version`` 供 sink 重算外部 ID 双向
+        比对（冻结项目 + result_id + 投影版本）。"""
+        detailed = getattr(sink, "verify_detailed", None)
+        if detailed is None:
+            ok = await sink.verify(payload, read_back)
+            return (bool(ok), "verified" if ok else "unknown")
+        return await detailed(
+            payload,
+            read_back,
+            result_id=result_id,
+            projection_version=projection_version,
         )
 
     async def _schedule_retry(

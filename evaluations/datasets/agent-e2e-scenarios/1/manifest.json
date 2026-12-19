@@ -11,7 +11,7 @@
         "turns": [
           {
             "step_id": "turn-1",
-            "message": "识别图片中的内容。要求：直接回复结果，不要状态预告或过程反馈",
+            "message": "识别图片中的文字内容。要求：直接回复结果，不要状态预告或过程反馈",
             "image_asset": "assets/chat-multimodal-1.png",
             "messages": [
               {
@@ -19,7 +19,7 @@
                 "content": [
                   {
                     "type": "text",
-                    "text": "识别图片中的内容。要求：直接回复结果，不要状态预告或过程反馈"
+                    "text": "识别图片中的文字内容。要求：直接回复结果，不要状态预告或过程反馈"
                   },
                   {
                     "type": "image_url",
@@ -37,7 +37,7 @@
       "expected_output": {
         "steps": {
           "turn-1": {
-            "rubric": "正确描述图片内容：简洁的 App/网页界面截图，含标题\"有什么我能帮你的吗？\"与\"对话/工作\"分段选择器（对话为选中态）"
+            "rubric": "正确描述图片中的文字内容：有什么我能帮你的吗？对话、工作。"
           }
         }
       },
@@ -49,7 +49,7 @@
               "step_id": "turn-1",
               "action": "chat",
               "payload": {
-                "message": "识别图片中的内容。要求：直接回复结果，不要状态预告或过程反馈",
+                "message": "识别图片中的文字内容。要求：直接回复结果，不要状态预告或过程反馈",
                 "image_asset": "assets/chat-multimodal-1.png"
               }
             }
@@ -76,7 +76,7 @@
         "expected_output": {
           "steps": {
             "turn-1": {
-              "rubric": "正确描述图片内容：简洁的 App/网页界面截图，含标题\"有什么我能帮你的吗？\"与\"对话/工作\"分段选择器（对话为选中态）"
+              "rubric": "正确描述图片中的文字内容：有什么我能帮你的吗？对话、工作。"
             }
           }
         },
@@ -86,13 +86,13 @@
           "retention_rule": "retain_evidence_default"
         },
         "required_metrics": {
-          "正确描述图片内容：简洁的 App/网页界面截图，含标题\"有什么我能帮你的吗？\"与\"对话/工作\"分段选择器（对话为选中态）": "agent.scenario_quality",
+          "正确描述图片中的文字内容：有什么我能帮你的吗？对话、工作。": "agent.scenario_quality",
           "工具调用/禁用工具/副作用与输出包含的确定性核验": "agent.scenario_assertions"
         },
         "source": {
           "repo_path": "tests/e2e/conversations/multimodal-vision-chat.json",
           "source_case_id": "multimodal-vision-chat",
-          "source_sha256": "c9c4cb68847a69b76e211c9a0ec5ab5ab324db5f2b9e3cfab3fc38b181055b41",
+          "source_sha256": "27ea380a57032f1bf1a93a3c7c180c51de4914b5ae70d1cc2ddf1e6879bc0e87",
           "rules_version": "e2e-conversion-v1",
           "transformations": [
             "剥离源会话身份等原始身份标识，仅保留仓库路径与源文件 hash 溯源",
@@ -356,5 +356,5 @@
       }
     }
   ],
-  "dataset_hash": "e8c8d93d4849236121e5d7b8767d243291166065a0ec0f1f90f06570fd73ec58"
+  "dataset_hash": "5357465d6fd0be3b2dede0119f8747236ea3737b1961c1c1e4b20b107679f5bf"
 }

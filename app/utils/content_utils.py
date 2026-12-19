@@ -43,6 +43,56 @@ def parse_data_url(url: str) -> tuple[str | None, str | None]:
     return m.group(1).lower(), m.group(2)
 
 
+def extract_image_parts(content: Any) -> tuple[tuple[int, str | None, bytes | None], ...]:
+    """按 content 顺序提取归一 image_url parts 的图片条目（plan T2）。
+
+    返回 (ordinal_in_content, media_type, bytes) 有序元组：
+    - 内嵌 data URL 图片解码为原始字节（解码前先限编码长度——超过
+      ``MAX_IMAGE_DATA_URL_CHARS`` 的编码串拒绝解码，防无界解码）；
+    - 外链 http(s) URL、非法 URL/结构、非 image/* 模态、解码失败与超
+      编码上限的条目拒绝采集，返回 (ordinal, None, None)——受控副本仅
+      支持本轮内嵌 data 图，外链图由采集端记 image_missing（保留位置与
+      原图数，不外泄 URL）。
+    """
+    if not isinstance(content, list):
+        return ()
+    result: list[tuple[int, str | None, bytes | None]] = []
+    for ordinal, part in enumerate(content):
+        if not isinstance(part, dict) or part.get("type") not in ("image_url", "input_image"):
+            continue
+        image_url = part.get("image_url")
+        if part.get("type") == "input_image":
+            url = image_url or part.get("url")
+        else:
+            url = image_url.get("url") if isinstance(image_url, dict) else None
+        if not isinstance(url, str):
+            result.append((ordinal, None, None))
+            continue
+        if url.startswith(("http://", "https://")):
+            result.append((ordinal, None, None))
+            continue
+        media_type, b64 = parse_data_url(url)
+        if media_type is None or b64 is None:
+            result.append((ordinal, None, None))
+            continue
+        # 防御纵深（质量复审 #8）：与入站校验同一模态白名单，
+        # 拒绝 image/svg+xml 等非位图模态进入受控副本链路
+        if media_type not in ALLOWED_IMAGE_MIME:
+            result.append((ordinal, None, None))
+            continue
+        # 解码前先限编码长度（与入站校验同一上限；base64 膨胀约 4/3）
+        if len(url) > MAX_IMAGE_DATA_URL_CHARS:
+            result.append((ordinal, None, None))
+            continue
+        try:
+            data = base64.b64decode(b64, validate=True)
+        except Exception:
+            result.append((ordinal, None, None))
+            continue
+        result.append((ordinal, media_type, data))
+    return tuple(result)
+
+
 def normalize_content(content: Any) -> str | list[dict[str, Any]]:
     if isinstance(content, str):
         return content

@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 class Element {
-  constructor(tag) { this.tag = tag; this.children = []; this.handlers = {}; this.classList = { contains: () => true }; }
+  constructor(tag) { this.tag = tag; this.children = []; this.handlers = {}; this.classList = { contains: () => true, add: () => {}, remove: () => {} }; }
   set textContent(value) { this.text = value; this.children = []; }
   get textContent() { return (this.text || '') + this.children.map(n => n.textContent).join(''); }
   appendChild(node) { this.children.push(node); node.parentElement = this; return node; }

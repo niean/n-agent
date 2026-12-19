@@ -297,3 +297,35 @@ async def test_multi_target_definition_without_experiment_item_rejected(configur
         await service.submit({**payload(), "evaluator_set": [
             {"definition_id": "agent.only_online", "definition_version": "v1"}]})
     assert runner.calls == 0
+
+
+async def test_capabilities_and_submit_only_accept_latest_evaluator_version(configured):
+    """现有数据集发起实验只暴露并接受评估器最新版本，旧版本仅供冻结实验重放。"""
+    from dataclasses import replace
+
+    from app.application.evaluation_service import definition_from_mapping
+    from app.domain.evaluation.models import EvaluationValidationError
+
+    service, runner, _, _ = configured
+    row = await service.ledger.get_definition("agent.answer_correctness", "v1")
+    definition = replace(definition_from_mapping(row["definition"]), version="v2")
+    await EvaluationService(service.ledger, enabled=True).register_definition(definition)
+
+    entries = (await service.capabilities())["definitions"]
+    versions = [
+        (item["definition_id"], item["definition_version"])
+        for item in entries
+        if item["definition_id"] == "agent.answer_correctness"
+    ]
+    assert versions == [("agent.answer_correctness", "v2")]
+
+    with pytest.raises(EvaluationValidationError, match="评估器非最新版本"):
+        await service.submit(payload())
+    assert runner.calls == 0
+
+    latest = await service.submit({
+        **payload(),
+        "request_key": "submission-latest",
+        "evaluator_set": [{"definition_id": "agent.answer_correctness", "definition_version": "v2"}],
+    })
+    assert latest["phase"] == "queued"

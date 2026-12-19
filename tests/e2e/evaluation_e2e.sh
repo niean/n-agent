@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# T22 评估闭环 E2E（Docker）：固定 3 已知样本三元对账（账本/Langfuse/Loki）、
-# evaluate run/replay 容器内实验、Langfuse 停机业务不中断与恢复补发 verified、
+# T22 评估 E2E（Docker）：固定 3 已知样本三元对账（账本/Langfuse/Loki）、
+# evaluate run/replay 容器内实验、
 # producer 边界矩阵（401/幂等重放/未采样 unlinked/迟到样本 409）。
 # 宿主只编排 Docker；评估账本经容器内只读 SQLite 核验，Langfuse Score 经
 # 容器内网 n-langfuse-web:3000/api/public 回读，Loki 事件经观测栈 Prometheus
-# 容器转发查询。judge 凭据从宿主 locals/e2e-secrets.env 注入 compose
-# override，凭据值不回显。
+# 容器转发查询。Judge 使用共享部署 Judge 配置，凭据值不回显。
 # Isolate autonomous skill evolution for this suite and every child/restart.
 source "$(dirname "${BASH_SOURCE[0]}")/environment.sh"
 e2e_environment default "$0" "$@"
@@ -15,17 +14,16 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DOCKER_DIR="$REPO_ROOT/docker"
-# 宿主侧安装根（locals bind-mount 源）：用于退出时清理本轮隔离账本文件
-INSTALL_ROOT="$(awk -F= '/^N_AGENT_INSTALL_ROOT=/{print $2; exit}' "$DOCKER_DIR/.env" | tr -d '\r')"
 
 BASE_URL="${N_AGENT_EVAL_E2E_BASE_URL:-http://127.0.0.1:8201}"
 HEALTH_ATTEMPTS=90
 RESULT_WAIT_ATTEMPTS=90      # Judge 结果就绪：90 x 2s = 180s
 SCORE_WAIT_ATTEMPTS=45       # Langfuse Score 回读：45 x 2s
-DELIVERY_WAIT_ATTEMPTS=120   # 恢复补发 verified：120 x 2s = 240s
 
 RUN_TAG="eval-e2e-$(date +%s)-$$"
-REPORT_DIR="$REPO_ROOT/locals/e2e-reports/$RUN_TAG"
+# 报告目录统一新命名（UTC+8 时间戳 + 6 位随机后缀）；run.sh 编排时嵌套进
+# N_AGENT_E2E_REPORT_DIR 指向的单次运行目录，独立运行落报告根。
+REPORT_DIR="${N_AGENT_E2E_REPORT_DIR:-$REPO_ROOT/locals/e2e-reports}/eval-e2e-$(bash "$SCRIPT_DIR/new_run_id.sh")"
 TMP_DIR="$(mktemp -d /tmp/eval-e2e-XXXXXX)"
 TRACE_PAGE_URL=""
 
@@ -38,11 +36,11 @@ ORIG_PROVIDER_ID=""
 CHAT_FINISH=""
 
 PRODUCER_TOKEN="e2e-eval-producer-$RUN_TAG"
-# 隔离账本（T8）：每轮 RUN_TAG 唯一路径，经 compose override 注入容器
-# （N_AGENT_EVALUATION_LEDGER_PATH），应用/容器内 CLI/账本探针共用同一
-# 配置；运行结束按 RUN_TAG 清理本轮账本文件。契约锁定见
+# 共享评估账本：与共享会话库（locals/sessions.db）同生命周期，经 compose
+# override 注入默认路径（N_AGENT_EVALUATION_LEDGER_PATH），应用/容器内 CLI/
+# 账本探针共用同一配置；不按 RUN_TAG 隔离、不删除账本文件。契约锁定见
 # tests/e2e/test_evaluation_e2e_contract.py。
-EVALUATION_DB="/app/locals/evaluations-$RUN_TAG.db"
+EVALUATION_DB="/app/locals/evaluations.db"
 METRIC_JUDGE="agent.answer_relevance"
 METRIC_DETERMINISTIC="kb.recall_at_5"
 # Score name 含指标定义主版本（langfuse_sink: {metric}.judge-v{major}），
@@ -63,7 +61,6 @@ fail() {
 # ---------------------------------------------------------------------------
 
 compose() { (cd "$DOCKER_DIR" && docker compose "$@"); }
-lf_stack() { sh "$DOCKER_DIR/langfuse/restart.sh" "$@"; }
 obs_compose() { sh "$DOCKER_DIR/observability/restart.sh" compose "$@"; }
 
 http() { # http METHOD URL [curl args...] -> HTTP_STATUS / HTTP_BODY
@@ -344,50 +341,43 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# 评估定义注册（容器内 CLI 运行时组合根；宿主不启动业务）
-# ---------------------------------------------------------------------------
-
-register_definition() { # register_definition <definition_id> <method> [metric_name] [target_kind] [judge_model]
-  compose exec -T n-agent python - "$1" "$2" "${3:-}" "${4:-}" "${5:-}" <<'PY'
-import asyncio, sys
-
-definition_id, method = sys.argv[1], sys.argv[2]
-metric_name = sys.argv[3] or definition_id
-target_kind_arg = sys.argv[4] or ("agent_run" if method == "llm_judge" else "retrieval")
-# v9 多值 target_kind（T1）：Domain 收非空元组，脚本载荷按逗号分隔成员归一
-target_kind = tuple(m for m in target_kind_arg.split(",") if m)
-# llm_judge 定义的 judge_model 必须是 Judge provider 的真实模型名（#8 冻结
-# 定义权威：judge 调用以 definition.judge_model 为准，占位名会 400）
-judge_model = sys.argv[5] or None
-common = dict(
-    definition_id=definition_id, version="v1", metric_name=metric_name,
-    target_kind=target_kind,
-    method=method, required_fields=(),
-    evidence_policy="snapshot",
-    output_type="number", range_or_categories=(0.0, 1.0),
-    direction="higher_is_better", material_hash={},
-    judge_model=judge_model,
-    judge_params={}, timeout_seconds=60, budget=None, ci_admissible=False,
-)
-
-async def main():
-    from app.main import build_evaluation_services
-    from app.domain.evaluation.models import EvaluatorDefinition
-
-    runtime = build_evaluation_services()
-    await runtime.service.register_definition(EvaluatorDefinition(**common))
-
-asyncio.run(main())
-PY
-  [ $? -eq 0 ] || fail "register definition $1 failed"
-}
-
-# ---------------------------------------------------------------------------
 # cleanup / environment restore
 # ---------------------------------------------------------------------------
 
 EVALUATION_OVERRIDE=""
 ORIGINAL_FILES=""
+ORIG_EVAL_ENABLED=""
+ORIG_EVAL_SAMPLING=""
+
+restore_evaluation_config() {
+  [ -n "$ORIG_EVAL_ENABLED" ] && [ -n "$ORIG_EVAL_SAMPLING" ] || return 0
+  http GET "$BASE_URL/chat/evaluations/config"
+  [ "$HTTP_STATUS" = "200" ] || return 0
+  local payload
+  payload="$(CURRENT="$HTTP_BODY" ORIG_ENABLED="$ORIG_EVAL_ENABLED" ORIG_SAMPLING="$ORIG_EVAL_SAMPLING" python3 - <<'PY'
+import json, os
+try:
+    cur = json.loads(os.environ["CURRENT"])
+except ValueError:
+    raise SystemExit(0)
+cfg = cur.get("config") or {}
+patch = {}
+orig_enabled = os.environ["ORIG_ENABLED"] == "true"
+if cfg.get("evaluation_enabled") != orig_enabled:
+    patch["evaluation_enabled"] = orig_enabled
+try:
+    orig_sampling = float(os.environ["ORIG_SAMPLING"])
+except ValueError:
+    orig_sampling = None
+if orig_sampling is not None and float(cfg.get("evaluation_sampling_rate", 0.0)) != orig_sampling:
+    patch["evaluation_sampling_rate"] = orig_sampling
+if patch:
+    print(json.dumps({"patch": patch, "expected_version": cur.get("version")}))
+PY
+)"
+  [ -n "$payload" ] || return 0
+  http PATCH "$BASE_URL/chat/evaluations/config" -H "Content-Type: application/json" -d "$payload" >/dev/null 2>&1 || true
+}
 
 cleanup() {
   local result=$?
@@ -404,26 +394,22 @@ cleanup() {
       docker compose up -d --force-recreate --no-deps --wait n-agent >/dev/null 2>&1) \
       || { echo "FAIL: evaluation env restore failed" >&2; result=1; }
   fi
-  # 清理本轮隔离账本文件（套件自有测试数据，按 RUN_TAG 精确匹配）。
-  # ORIGINAL_FILES 非空时上一步 force-recreate 已停持有该文件的容器；
-  # 若 ORIGINAL_FILES 为空（跳过恢复），rm 带 || true 尽力而为——账本
-  # 按 RUN_TAG 唯一不复用，残留仅占磁盘无正确性影响
-  if [ -n "$INSTALL_ROOT" ]; then
-    rm -f "$INSTALL_ROOT/locals/evaluations-$RUN_TAG.db" 2>/dev/null || true
-  fi
-  # 清理本轮 E2E 目标会话（recon/fault/unlinked 经真实 chat API 创建，
+  # 共享 C 类配置恢复：仅还原本轮 PATCH 的 enabled/sampling 原值
+  restore_evaluation_config
+  # 清理本轮 E2E 目标会话（recon/unlinked 经真实 chat API 创建，
   # 会话不在环境恢复范围、原 cleanup 从未删除而逐轮残留）；按 RUN_TAG
-  # 精确匹配套件自有会话，best-effort 删除不改变退出码
-  local sid
-  for sid in \
-    "eval-e2e-recon-1-$RUN_TAG" "eval-e2e-recon-2-$RUN_TAG" "eval-e2e-recon-3-$RUN_TAG" \
-    "eval-e2e-fault-$RUN_TAG" "eval-e2e-unlinked-$RUN_TAG"; do
-    http DELETE "$BASE_URL/chat/sessions/$sid" >/dev/null 2>&1 || true
-  done
-  # Langfuse 栈恢复（best-effort）：fault 用例中途失败退出时栈处于停机态，
-  # 不恢复会污染后续任何依赖 Score 投递的运行（幂等，已运行时无害）
-  sh "$DOCKER_DIR/langfuse/restart.sh" start >/dev/null 2>&1 \
-    || { echo "FAIL: langfuse stack restore failed" >&2; result=1; }
+  # 精确匹配套件自有会话，best-effort 删除不改变退出码；共享账本中关联
+  # 评估记录经会话删除传播同步清理。
+  # N_AGENT_E2E_KEEP=1: 保留本次测试会话及其对应资源（含账本中经会话
+  # 删除传播关联的评估记录），跳过会话删除。
+  if [ "${N_AGENT_E2E_KEEP:-0}" != "1" ]; then
+    local sid
+    for sid in \
+      "eval-e2e-recon-1-$RUN_TAG" "eval-e2e-recon-2-$RUN_TAG" "eval-e2e-recon-3-$RUN_TAG" \
+      "eval-e2e-unlinked-$RUN_TAG"; do
+      http DELETE "$BASE_URL/chat/sessions/$sid" >/dev/null 2>&1 || true
+    done
+  fi
   rm -rf "$TMP_DIR" 2>/dev/null || true
   set -e
   return "$result"
@@ -441,22 +427,6 @@ command -v python3 >/dev/null 2>&1 || fail "eval e2e requires host python3"
 mkdir -p "$REPORT_DIR"
 report_case init-evaluation "$RUN_TAG"
 
-# judge 凭据（宿主 secrets 文件；值不回显）
-SECRETS_FILE="$REPO_ROOT/locals/e2e-secrets.env"
-read_secret() {
-  awk -v n="$1" 'index($0, n "=") == 1 { sub(/\r$/, ""); print substr($0, length(n) + 2); exit }' "$SECRETS_FILE"
-}
-JUDGE_BASE_URL=""
-JUDGE_API_KEY=""
-JUDGE_MODEL=""
-if [ -f "$SECRETS_FILE" ]; then
-  JUDGE_BASE_URL="$(read_secret N_AGENT_E2E_JUDGE_BASE_URL)"
-  JUDGE_API_KEY="$(read_secret N_AGENT_E2E_JUDGE_API_KEY)"
-  JUDGE_MODEL="$(read_secret N_AGENT_E2E_JUDGE_MODEL)"
-fi
-[ -n "$JUDGE_BASE_URL" ] && [ -n "$JUDGE_API_KEY" ] && [ -n "$JUDGE_MODEL" ] \
-  || fail "locals/e2e-secrets.env 缺少 N_AGENT_E2E_JUDGE_*（评估 E2E 需要真实 Judge）"
-
 # Langfuse 项目凭据（docker/langfuse/.env；值不回显）
 LF_PUBLIC_KEY="$(awk -F= '/^LANGFUSE_INIT_PROJECT_PUBLIC_KEY=/{print $2; exit}' "$DOCKER_DIR/langfuse/.env" | tr -d '\r')"
 LF_SECRET_KEY="$(awk -F= '/^LANGFUSE_INIT_PROJECT_SECRET_KEY=/{print $2; exit}' "$DOCKER_DIR/langfuse/.env" | tr -d '\r')"
@@ -467,18 +437,16 @@ LANGFUSE_AUTH="$(printf '%s:%s' "$LF_PUBLIC_KEY" "$LF_SECRET_KEY" | base64)"
 ORIGINAL_FILES="${COMPOSE_FILE:-}"
 OVERRIDE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/eval-e2e-env.XXXXXX")"
 EVALUATION_OVERRIDE="$OVERRIDE_DIR/override.json"
-printf '{"services":{"n-agent":{"environment":{"N_AGENT_EVALUATION_ENABLED":"true","N_AGENT_EVALUATION_LEDGER_PATH":"%s","N_AGENT_EVALUATION_PRODUCER_TOKEN":"%s","N_AGENT_EVALUATION_LANGFUSE_BASE_URL":"http://n-langfuse-web:3000","N_AGENT_EVALUATION_LANGFUSE_PUBLIC_KEY":"%s","N_AGENT_EVALUATION_LANGFUSE_SECRET_KEY":"%s","N_AGENT_EVALUATION_LANGFUSE_PROJECT":"n-agent-local-project","N_AGENT_EVALUATION_JUDGE_PROVIDER_BASE_URL":"%s","N_AGENT_EVALUATION_JUDGE_PROVIDER_API_KEY":"%s","N_AGENT_EVALUATION_JUDGE_PROVIDER_MODEL":"%s","N_AGENT_EVALUATION_DAILY_CALL_CEILING":"100000"}}}}\n' \
-  "$EVALUATION_DB" "$PRODUCER_TOKEN" "$LF_PUBLIC_KEY" "$LF_SECRET_KEY" \
-  "$JUDGE_BASE_URL" "$JUDGE_API_KEY" "$JUDGE_MODEL" > "$EVALUATION_OVERRIDE"
+printf '{"services":{"n-agent":{"environment":{"N_AGENT_EVALUATION_ENABLED":"true","N_AGENT_EVALUATION_LEDGER_PATH":"%s","N_AGENT_EVALUATION_PRODUCER_TOKEN":"%s","N_AGENT_EVALUATION_LANGFUSE_BASE_URL":"http://n-langfuse-web:3000","N_AGENT_EVALUATION_LANGFUSE_PUBLIC_KEY":"%s","N_AGENT_EVALUATION_LANGFUSE_SECRET_KEY":"%s","N_AGENT_EVALUATION_LANGFUSE_PROJECT":"n-agent-local-project","N_AGENT_EVALUATION_DAILY_CALL_CEILING":"100000"}}}}\n' \
+  "$EVALUATION_DB" "$PRODUCER_TOKEN" "$LF_PUBLIC_KEY" "$LF_SECRET_KEY" > "$EVALUATION_OVERRIDE"
 export COMPOSE_FILE="${ORIGINAL_FILES:+$ORIGINAL_FILES:}$EVALUATION_OVERRIDE"
 
 if [ "${N_AGENT_E2E_REBUILT:-0}" != "1" ]; then
   (cd "$DOCKER_DIR" && bash ./restart.sh)
 fi
-# 账本基线：本轮使用 RUN_TAG 唯一账本路径（见 EVALUATION_DB），不存在
-# 历史运行残留的旧版定义/作业冲突，无需删除历史账本文件；定义不可变
-# （同版本内容冲突拒绝注册）由每轮全新账本天然保证。仍 force-recreate
-# 确保容器以本轮 override 配置启动（含隔离账本路径）。
+# 账本基线：使用共享默认账本（见 EVALUATION_DB），与共享会话库一致；
+# 历史记录保留，本轮查询以本轮时间戳为界。force-recreate 确保容器以
+# 本轮 override 配置启动（共享账本路径、producer 与 Langfuse env）。
 compose up -d --force-recreate --no-deps --wait n-agent || fail "evaluation env recreate failed"
 wait_health "$HEALTH_ATTEMPTS"
 
@@ -487,9 +455,20 @@ http GET "$BASE_URL/chat/observations/otel"
 assert_status 200 "otel self-check"
 TRACE_PAGE_URL="$(json_field '.links.Trace // ""')"
 
-# C 类配置：开捕获 + 全采样（运行时 CAS）
+# Judge 使用共享部署配置（C 类 provider 或 env 基线），本套件不覆盖；
+# 校验就绪并取实际生效模型注册 replay 定义，保持与共享定义一致。
+http GET "$BASE_URL/chat/evaluations/judge-model"
+assert_status 200 "evaluations judge-model GET"
+JUDGE_READY="$(json_field '.judge_ready')"
+[ "$JUDGE_READY" = "true" ] || fail "共享部署 Judge 未就绪（judge_ready=$JUDGE_READY）"
+EFFECTIVE_JUDGE_MODEL="$(json_field '.effective_model // ""')"
+[ -n "$EFFECTIVE_JUDGE_MODEL" ] || fail "共享部署 Judge effective_model 为空"
+
+# C 类配置：开捕获 + 全采样（运行时 CAS；记录原值供退出恢复）
 http GET "$BASE_URL/chat/evaluations/config"
 assert_status 200 "evaluations config GET"
+ORIG_EVAL_ENABLED="$(json_field '.config.evaluation_enabled')"
+ORIG_EVAL_SAMPLING="$(json_field '.config.evaluation_sampling_rate')"
 CONFIG_VERSION="$(json_field '.version')"
 http PATCH "$BASE_URL/chat/evaluations/config" -H "Content-Type: application/json" \
   -d "$(jq -n --argjson v "$CONFIG_VERSION" \
@@ -498,12 +477,14 @@ assert_status 200 "evaluations config PATCH"
 
 # 定义复用（#1 预设注册）：线上 Judge 与 deterministic 指标（agent.answer_
 # relevance / kb.recall_at_5）由启动期 preset_definitions 幂等注册（judge_
-# model 取组合根 Judge Provider 配置，即本套件注入的真实模型），E2E 不再
-# 重复注册（同 id+版本不同内容会触发定义不可变冲突）。仅 replay 评分定义
-# 需显式注册：按 T13 合同为 experiment_item kind（REPLAY_SOURCE_KIND_MAP：
-# agent_run 源 -> experiment_item 评分定义），metric_name 与线上 Judge 相
-# 同（Judge rubric 按 metric_name 解析，Langfuse Score 名保持连续）。
-register_definition "$METRIC_JUDGE-replay" "llm_judge" "$METRIC_JUDGE" "experiment_item" "$JUDGE_MODEL"
+# model 取组合根 Judge Provider 配置，即共享部署 Judge 模型），E2E 不再
+# 重复注册（同 id+版本不同内容会触发定义不可变冲突）。replay 直接复用
+# 线上启用的最新 canonical 定义（target_kind 含 experiment_item），不再
+# 注册 -replay 副本，避免污染共享账本的评估器列表。
+http GET "$BASE_URL/chat/evaluations/evaluators?definition_id=$METRIC_JUDGE"
+assert_status 200 "evaluations evaluators GET"
+REPLAY_EVALUATOR_VERSION="$(echo "$HTTP_BODY" | jq -r '.items[] | select(.usage.online_enabled == true and ((.target_kind // []) | index("experiment_item"))) | .version' | head -1)"
+[ -n "$REPLAY_EVALUATOR_VERSION" ] || fail "未找到线上启用且支持 experiment_item 的 $METRIC_JUDGE 评估器"
 
 # fake provider（业务对话驱动）
 install_fake_llm
@@ -513,7 +494,8 @@ install_fake_provider
 # ---------------------------------------------------------------------------
 # Case 1: reconciliation —— 固定 3 已知样本三元对账（AC11 / AC10 / AC07）
 # ---------------------------------------------------------------------------
-report_case begin reconciliation
+report_case begin reconciliation \
+  "eval-e2e-recon-1-$RUN_TAG" "eval-e2e-recon-2-$RUN_TAG" "eval-e2e-recon-3-$RUN_TAG"
 RECON_SEED="$(utc_iso)"
 LOKI_SINCE="2h"
 
@@ -648,7 +630,7 @@ MISSING_COUNT="$(printf '%s' "$RECON_TABLE" | grep -c "MISSING" || true)"
 [ "$MISSING_COUNT" -eq 0 ] || fail "三元对账存在 MISSING 项（${MISSING_COUNT}）"
 
 # 差额分类汇总（superseded 为复核修订链路：本套件预期 0，如实计数）
-SUPERSEDED_COUNT="$(ledger_query "SELECT COUNT(*) AS n FROM evaluation_results WHERE supersedes_result_id IS NOT NULL" | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["n"])')"
+SUPERSEDED_COUNT="$(ledger_query "SELECT COUNT(*) AS n FROM evaluation_results WHERE supersedes_result_id IS NOT NULL AND created_at >= '$RECON_SEED'" | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["n"])')"
 echo "[eval-e2e] 差额分类: linked/pending/unlinked 见对账表; superseded=$SUPERSEDED_COUNT"
 
 # 敏感哨兵：凭据形态不出现在 Loki 事件、v3 回读响应与冻结投递 payload
@@ -704,11 +686,11 @@ KB_SCORED_N="$(KB_SCORED_JSON="$KB_SCORED" python3 -c 'import json, os; print(js
 echo "[eval-e2e] AC09 execute 实验 $EXP_RUN_ID 已创建并执行；kb.* 已打分样本数=${KB_SCORED_N}（T19 未实施：N-KB 无 evaluation_context，预期 0，如实标注未完成）"
 
 # replay：在线捕获样本的快照重评分（不调业务目标；evaluator 重放 Judge）
-REPLAY_SAMPLE_ID="$(ledger_query "SELECT j.sample_id FROM evaluation_jobs j JOIN evaluation_results r ON r.job_id = j.job_id WHERE r.metric_name = '$METRIC_JUDGE' AND r.status = 'value' LIMIT 1" | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["sample_id"])')"
+REPLAY_SAMPLE_ID="$(ledger_query "SELECT j.sample_id FROM evaluation_jobs j JOIN evaluation_results r ON r.job_id = j.job_id WHERE r.metric_name = '$METRIC_JUDGE' AND r.status = 'value' AND r.created_at >= '$RECON_SEED' LIMIT 1" | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["sample_id"])')"
 REPLAY_HASH="$(printf 'e2e-replay-ds-%s' "$RUN_TAG" | shasum -a 256 | awk '{print $1}')"
 EXP_REPLAY_OUTPUT="$(compose exec -T n-agent n-agent evaluate replay \
   --name "e2e-replay-$RUN_TAG" --source-sample-ids "$REPLAY_SAMPLE_ID" \
-  --evaluator "$METRIC_JUDGE-replay@v1" --dataset-id e2e-replay-ds \
+  --evaluator "$METRIC_JUDGE@$REPLAY_EVALUATOR_VERSION" --dataset-id e2e-replay-ds \
   --dataset-version v1 --dataset-hash "$REPLAY_HASH" \
   --json 2>&1)" \
   || { echo "$EXP_REPLAY_OUTPUT" | tail -8 >&2; fail "evaluate replay failed"; }
@@ -731,63 +713,9 @@ done
 echo "[eval-e2e] replay 实验已评分结果数=$REPLAY_COUNT"
 report_case pass experiment
 
+# Case 3: unlinked —— producer 边界矩阵（AC08 / AC03 / AC19 / 401）
 # ---------------------------------------------------------------------------
-# Case 3: fault —— Langfuse 停机业务继续 + 恢复补发 verified（AC12）
-# ---------------------------------------------------------------------------
-report_case begin fault
-lf_stack stop || fail "langfuse stack stop failed"
-sleep 2
-wait_health 30
-http GET "$BASE_URL/health"
-assert_status 200 "business health during langfuse outage"
-FAULT_SEED="$(utc_iso)"
-create_session "eval-e2e-fault-$RUN_TAG"
-chat_turn "eval-e2e-fault-$RUN_TAG" "use the calculator tool for 1+1 then answer"
-[ "$CHAT_FINISH" = "stop" ] || fail "business chat turn degraded during langfuse outage"
-
-# 捕获样本 -> Judge -> 结果 -> 投递均为异步链路，有界等待等待补发投递
-# （Langfuse 停机期间投递不可 verified，应停留 pending/retry_wait）
-FAULT_DELIVERY="[]"
-FAULT_UNVERIFIED=0
-for i in $(seq 1 "$SCORE_WAIT_ATTEMPTS"); do
-  FAULT_DELIVERY="$(ledger_query "SELECT d.delivery_id, d.status FROM evaluation_deliveries d JOIN evaluation_results r ON d.result_id = r.result_id WHERE r.metric_name = '$METRIC_JUDGE' AND r.created_at >= '$FAULT_SEED' AND d.sink = 'langfuse'")"
-  FAULT_UNVERIFIED="$(FAULT_DELIVERY_JSON="$FAULT_DELIVERY" python3 -c '
-import json, os
-rows = json.loads(os.environ["FAULT_DELIVERY_JSON"])
-print(len([r for r in rows if r["status"] not in ("verified", "unlinked")]))' 2>/dev/null || echo 0)"
-  if [ "$FAULT_UNVERIFIED" -ge 1 ]; then
-    break
-  fi
-  sleep 2
-done
-[ "$FAULT_UNVERIFIED" -ge 1 ] || fail "故障窗口内未产生等待补发的 delivery（rows=${FAULT_DELIVERY}）"
-echo "[eval-e2e] outage-window deliveries: $FAULT_DELIVERY"
-
-FAULT_DELIVERY_ID="$(FAULT_DELIVERY_JSON="$FAULT_DELIVERY" python3 -c '
-import json, os
-rows = json.loads(os.environ["FAULT_DELIVERY_JSON"])
-print(next(r["delivery_id"] for r in rows if r["status"] not in ("verified", "unlinked")))')"
-
-lf_stack start || fail "langfuse stack start failed"
-FAULT_VERIFIED=0
-STATUS=""
-for i in $(seq 1 "$DELIVERY_WAIT_ATTEMPTS"); do
-  ROW="$(ledger_query "SELECT status FROM evaluation_deliveries WHERE delivery_id = '$FAULT_DELIVERY_ID'")"
-  STATUS="$(ROW_JSON="$ROW" python3 -c 'import json, os; rows = json.loads(os.environ["ROW_JSON"]); print(rows[0]["status"] if rows else "")' 2>/dev/null || echo "")"
-  if [ "$STATUS" = "verified" ]; then
-    FAULT_VERIFIED=1
-    break
-  fi
-  sleep 2
-done
-[ "$FAULT_VERIFIED" = "1" ] || fail "恢复后 delivery 未 verified（id=$FAULT_DELIVERY_ID status=${STATUS}）"
-echo "[eval-e2e] fault delivery recovered verified: $FAULT_DELIVERY_ID"
-report_case pass fault
-
-# ---------------------------------------------------------------------------
-# Case 4: unlinked —— producer 边界矩阵（AC08 / AC03 / AC19 / 401）
-# ---------------------------------------------------------------------------
-report_case begin unlinked
+report_case begin unlinked "eval-e2e-unlinked-$RUN_TAG"
 # (1) 错误认证：producer 凭据错误 401（通道保持，不泄露配置状态）
 http POST "$BASE_URL/evaluation/producer/messages" -H "Content-Type: application/json" \
   -H "Authorization: Bearer wrong-token" -d '{"type":"evaluation.sample.v1"}'

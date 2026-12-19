@@ -474,3 +474,10 @@ def test_build_system_prompt_escapes_untrusted_skill_names_as_code_spans():
     # Plan text asserts "never claim"; the section body renders it sentence-initial
     # ("Never claim ..."), so compare case-insensitively.
     assert "never claim" in activated.lower()
+
+
+def test_grounding_direct_reply_and_task_receipt_guidance():
+    prompt = build_system_prompt()
+    assert "user-supplied aliases" in prompt
+    assert "without progress narration" in prompt
+    assert "已创建后台任务（ID：`<task_id>`）。" in prompt

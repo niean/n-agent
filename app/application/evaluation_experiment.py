@@ -84,9 +84,9 @@ from typing import Any, Callable, Mapping, Sequence
 import asyncio
 
 from app.application.evaluation_source_projection import (
-    SOURCE_PROJECTION_VERSION,
+    SOURCE_PROJECTION_VERSION_V3,
     _chunk_text,
-    project_contexts,
+    project_contexts_v3,
 )
 from app.application.evaluation_service import (
     DefinitionKey,
@@ -1052,6 +1052,7 @@ class EvaluationExperimentRunner:
             _default_redact,
             _record_source,
             _truncate_record_text,
+            MAX_RECORD_FIELD_CHARS,
         )
 
         def _snapshot_redactor(text: str) -> str:
@@ -1059,7 +1060,7 @@ class EvaluationExperimentRunner:
 
         # contexts 来源投影（spec-261215，与线上 capture T2 同一规则）：
         # redact-then-project——先对检索条目的投影副本逐条走双层脱敏，
-        # 再经 project_contexts 生成最终 contexts。投影副本独立构造：正文
+        # 再经 project_contexts_v3 生成最终 contexts。投影副本独立构造：正文
         # 取 text/excerpt/content 首个非空字符串并按线上登记预算
         # （_truncate_record_text）限长，source 按 T1 清洗限长（与线上
         # 登记期同一 _record_source）；原实验记录（retrievals/chunks 键）
@@ -1072,27 +1073,46 @@ class EvaluationExperimentRunner:
         projection_records: list[dict[str, Any]] = []
         for entry in retrievals:
             projection_chunks: list[Any] = []
-            for chunk in entry["chunks"] or entry["results"]:
+            for rank, chunk in enumerate(entry["chunks"] or entry["results"], start=1):
                 if isinstance(chunk, Mapping):
                     text = _chunk_text(chunk)
-                    projection_chunks.append({
+                    projection_chunk: dict[str, Any] = {
                         "excerpt": (
                             _truncate_record_text(text)
                             if text is not None
                             else None
                         ),
                         "source": _record_source(chunk.get("source")),
-                    })
+                    }
+                    # T7 v3 边界标记：rank 与线上登记同规则——片段自带
+                    # 合法整数 rank 原值透传，缺失时按枚举序号补齐（与
+                    # 线上 retrieval_record_from_result 的 rank 同源）
+                    raw_rank = chunk.get("rank")
+                    if isinstance(raw_rank, int) and not isinstance(raw_rank, bool):
+                        projection_chunk["rank"] = raw_rank
+                    else:
+                        projection_chunk["rank"] = rank
+                    # T7 v3 完整性标记：投影副本限长截断时显式标注
+                    if text is not None and len(text) > MAX_RECORD_FIELD_CHARS:
+                        projection_chunk["excerpt_truncated"] = True
+                    projection_chunks.append(projection_chunk)
                 elif isinstance(chunk, str):
                     # 实验兼容纯字符串片段（字符串本身即正文）
-                    projection_chunks.append(_truncate_record_text(chunk))
+                    truncated_string = _truncate_record_text(chunk)
+                    if len(chunk) > MAX_RECORD_FIELD_CHARS:
+                        projection_chunks.append({
+                            "excerpt": truncated_string,
+                            "excerpt_truncated": True,
+                        })
+                    else:
+                        projection_chunks.append(truncated_string)
             projection_records.append({
                 "kb_id": entry.get("kb_id"),
                 "kb_name": entry.get("kb_name"),
                 "backend_type": entry.get("backend_type"),
                 "chunks": projection_chunks,
             })
-        projected_contexts = project_contexts(
+        projected_contexts = project_contexts_v3(
             _redact_experiment_value(
                 projection_records,
                 _snapshot_redactor,
@@ -1100,7 +1120,7 @@ class EvaluationExperimentRunner:
             )
         )
         content["contexts"] = projected_contexts or None
-        content["contexts_projection"] = SOURCE_PROJECTION_VERSION
+        content["contexts_projection"] = SOURCE_PROJECTION_VERSION_V3
 
         # 先做序列化预检（与 save_snapshot 的 canonical_json_bytes 同一
         # 判据）：不可序列化的证据按 evidence_missing 显式 skip，不得被

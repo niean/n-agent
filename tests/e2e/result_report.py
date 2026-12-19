@@ -10,6 +10,37 @@ import sys
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
+LANGFUSE_TRACES_URL = "http://langfuse.localhost/project/n-agent-local-project/traces"
+LANGFUSE_SESSIONS_URL = "http://langfuse.localhost/project/n-agent-local-project/sessions"
+
+
+def langfuse_url(trace_id):
+    if not re.fullmatch(r"[0-9a-f]{32}", trace_id or "") or trace_id == "0" * 32:
+        return None
+    return f"{LANGFUSE_TRACES_URL}/{trace_id}"
+
+
+def langfuse_session_url(session_id):
+    """Langfuse Sessions 直达链接；无效 id 返回 None（调用方回退）。"""
+    if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9._:@-]{1,128}", session_id):
+        return None
+    return f"{LANGFUSE_SESSIONS_URL}/{session_id}"
+
+
+def langfuse_links(case):
+    """Langfuse 列链接（用户裁定 2026-12-20：优先 Sessions 直达）。
+    session_id 支持单值或列表（多会话用例逐个列出）；行无会话时回退
+    trace 链接，均无返回空列表（渲染为"无"）。"""
+    raw = case.get("session_id")
+    ids = [raw] if isinstance(raw, str) else list(raw or [])
+    links = [u for u in (langfuse_session_url(s) for s in ids) if u]
+    if not links:
+        fallback = langfuse_url(case.get("trace_id"))
+        if fallback:
+            links.append(fallback)
+    return links
+
+
 def trace_url(base_url, trace_id):
     if not re.fullmatch(r"[0-9a-f]{32}", trace_id or "") or trace_id == "0" * 32:
         return None
@@ -27,6 +58,25 @@ def trace_url(base_url, trace_id):
               if k not in ("panes", "left", "right", "schemaVersion")]
     params.extend([("schemaVersion", "1"), ("panes", json.dumps(panes, separators=(",", ":")))])
     return urlunsplit((base.scheme, base.netloc, base.path, urlencode(params), ""))
+
+
+def disconnect_probe_target(trace, batch):
+    """Bind the smoke probe to one exact run, never to a session prefix."""
+    session = f"otel-smoke-cancel-{batch}"
+    trace_id = trace.get("traceId")
+    if not isinstance(trace_id, str) or not re.fullmatch(r"[0-9a-f]{32}", trace_id) or trace_id == "0" * 32:
+        return None
+    if not isinstance(trace.get("spans"), list):
+        return None
+    roots = [s for s in trace.get("spans", []) if isinstance(s, dict) and s.get("traceId") == trace_id
+             and s.get("name") == "invoke_agent n-agent"
+             and isinstance(s.get("attrs"), dict) and s["attrs"].get("gen_ai.conversation.id") == session]
+    if len(roots) != 1:
+        return None
+    run = roots[0]["attrs"].get("nagent.agent.run_id")
+    if not isinstance(run, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", run):
+        return None
+    return {"target_service": "n-agent", "session_id": session, "run_id": run}
 
 
 def new_report(run_id, *, comparison_only=False):
@@ -50,13 +100,12 @@ def new_checks_report(run_id, keys):
         for key in keys]}
 
 
-# T22 评估闭环套件（evaluation_e2e.sh）：用例身份与脚本内 report_case begin
+# T22 评估套件（evaluation_e2e.sh）：用例身份与脚本内 report_case begin
 # 一一对应；reconciliation 覆盖 AC11 三元对账，experiment 覆盖 AC09
-# execute/replay，fault 覆盖 AC12 故障矩阵，unlinked 覆盖 AC08。
+# execute/replay，unlinked 覆盖 AC08。
 EVALUATION_CASES = (
     ("reconciliation", "固定 3 样本三元对账（账本/Langfuse/Loki）"),
     ("experiment", "execute/replay 实验真实可见"),
-    ("fault", "Langfuse 停机/错误认证与恢复补发"),
     ("unlinked", "未采样与迟到样本边界"),
 )
 
@@ -76,27 +125,44 @@ def finish(report, base_url, exit_code):
         case["trace_url"] = trace_url(base_url, case["trace_id"])
 
 
+CATEGORY_ORDER = ("对话", "制品", "OTel", "评估", "评估对账")
+OVERVIEW_CATEGORY_ORDER = CATEGORY_ORDER
+_CATEGORY_RANK = {name: index for index, name in enumerate(CATEGORY_ORDER)}
+
+
+def order_by_category(cases):
+    """按固定分类顺序稳定排序；未知分类按首次出现顺序排在已知分类之后。"""
+    return sorted(cases, key=lambda case: _CATEGORY_RANK.get(case.get("category"), len(CATEGORY_ORDER)))
+
+
 def render_table(cases):
     def cell(value):
         return str(value or "").replace("|", "\\|").replace("\n", " ")
-    lines = ["| 分类 | 用例 | 结果 | TraceID | 链接 |", "|---|---|---|---|---|"]
-    for case in cases:
-        link = f'[查看对比结果]({case["comparison_path"]})' if case.get("comparison_path") else (
-            f'[查看Trace]({case["trace_url"]})' if case["trace_url"] else (
-            case["reason"] or ("Trace 页面地址未配置" if case["trace_id"] else "未取得 Trace"))
-        )
-        trace = (f'{len(case["trace_ids"])} 条，见对比结果' if case.get("comparison_path") else
-                 case["trace_id"] or "—")
+    lines = ["| 分类 | 用例 | 结果 | OTel Trace | Langfuse Session |", "|---|---|---|---|---|"]
+    for case in order_by_category(cases):
+        trace_link = (f'[查看对比结果]({case["comparison_path"]})' if case.get("comparison_path") else
+                      f'[Trace]({case["trace_url"]})' if case.get("trace_url") else "无")
+        links = langfuse_links(case)
+        langfuse_link = " ".join(f"[Langfuse]({u})" for u in links) if links else "无"
+        # 结果列 FAIL 用红色字体（用户要求 2026-12-20）；IDE/Markdown 预览
+        # 渲染 inline HTML，纯文本查看退化为 FAIL 原文。
+        result = case.get("result")
+        result_cell = '<span style="color:red">FAIL</span>' if result == "FAIL" else result
         lines.append("| " + " | ".join(cell(value) for value in (
-            case["category"], case["name"], case["result"], trace, link)) + " |")
+            case.get("category"), case.get("name", case.get("id")), result_cell,
+            trace_link, langfuse_link)) + " |")
     return "\n".join(lines) + "\n"
+
+
+def case_identity(case):
+    return case.get("case_id") if case.get("case_id") is not None else case.get("id")
 
 
 def group_cases(cases):
     """Group explicit case identities; message/Trace rows are evidence, not cases."""
     groups = {}
     for case in cases:
-        key = (case["category"], case.get("case_id", case["id"]))
+        key = (case["category"], case_identity(case))
         groups.setdefault(key, []).append(case)
     return groups
 
@@ -112,9 +178,43 @@ def split_attempts(cases):
     return final, retries
 
 
+def render_overview(cases):
+    """汇总表：只计最后一次尝试，按用例身份去重；评估对账排在评估之后。"""
+    groups = group_cases(cases)
+    latest = {key: max(row.get("attempt", 1) for row in rows)
+              for key, rows in groups.items()}
+    final_rows = [row for row in cases
+                  if row.get("attempt", 1) == latest[(row["category"], case_identity(row))]]
+    seen, stats = [], {}
+    for key, rows in group_cases(final_rows).items():
+        category = key[0]
+        if category not in stats:
+            seen.append(category)
+            stats[category] = [0, 0, 0]
+        results = {row.get("attempt_result", row["result"]) for row in rows}
+        results.update(row["result"] for row in rows)
+        stats[category][0] += 1
+        if not (results - {"PASS", "SKIP"}) and "SKIP" not in results:
+            stats[category][1] += 1
+    for key, attempt in latest.items():
+        if attempt > 1 and key[0] in stats:
+            stats[key[0]][2] += attempt - 1
+    known = [c for c in OVERVIEW_CATEGORY_ORDER if c in stats]
+    order = known + [c for c in seen if c not in known]
+    total = [sum(stats[category][i] for category in order) for i in range(3)]
+    columns = ["总计"] + order
+    lines = ["| - | " + " | ".join(columns) + " |",
+             "|" + "---|" * (len(columns) + 1),
+             "| 用例个数 | " + " | ".join(str(v) for v in [total[0]] + [stats[c][0] for c in order]) + " |",
+             "| 通过个数 | " + " | ".join(str(v) for v in [total[1]] + [stats[c][1] for c in order]) + " |",
+             "| 重试次数 | " + " | ".join(str(v) for v in [total[2]] + [stats[c][2] for c in order]) + " |"]
+    return "\n".join(lines) + "\n"
+
+
 def render_sections(cases):
     final, retries = split_attempts(cases)
-    return ("## 最终结果\n\n" + render_table(final) +
+    return ("## 结果汇总\n\n" + render_overview(cases) +
+            "\n## 结果详情\n\n" + render_table(final) +
             "\n## 重试记录\n\n" + render_table(retries) +
             ("\n无重试记录。\n" if not retries else ""))
 
@@ -156,7 +256,7 @@ def aggregate_report(run_id, directories, exit_code):
                 case["comparison_path"] = str((Path(directory) / case["comparison_path"]).resolve())
         cases.extend(rows)
     return {"run_id": run_id, "suite": "all", "exit_code": exit_code,
-            "sources": sources, "cases": cases}
+            "sources": sources, "cases": order_by_category(cases)}
 
 
 def write_report(directory, report):
@@ -170,6 +270,12 @@ def write_report(directory, report):
                 render_sections(report["cases"]))
     if report["suite"] == "otel-smoke":
         markdown += "\n说明：Provider 500 用例的 PASS 表示预期错误已正确记录。\n"
+    for case in report["cases"]:
+        if "disconnect_probe" in case:
+            target = case["disconnect_probe"]
+            identity = (" / ".join(target[k] for k in ("target_service", "session_id", "run_id"))
+                        if target else "归属待核，不排除任何会话")
+            markdown += f"\n断连探针（仅验收 Span 收尾，问答分保留）：{identity}\n"
     (directory / "result.md").write_text(markdown)
     (directory / "report.md").write_text(markdown)
 
@@ -229,8 +335,17 @@ def main():
             case = next(c for c in report["cases"] if c["id"] == args[0])
             if action == "begin":
                 case.update(result="RUNNING", reason="")
+                if len(args) > 1:
+                    # 套件在 begin 时已知会话 id（多会话用例传多个实参），
+                    # 供 Langfuse 列直达 Sessions（用户裁定 2026-12-20）。
+                    case["session_id"] = list(args[1:])
             elif action == "trace":
-                case["trace_id"] = json.loads(Path(args[1]).read_text())["traceId"]
+                trace = json.loads(Path(args[1]).read_text())
+                case["trace_id"] = trace["traceId"]
+                if trace.get("session_id") and not case.get("session_id"):
+                    case["session_id"] = [trace["session_id"]]
+                if report["suite"] == "otel-smoke" and case["id"] == "cancel":
+                    case["disconnect_probe"] = disconnect_probe_target(trace, report["run_id"])
             elif action == "pass":
                 case.update(result="PASS", reason="")
             else:

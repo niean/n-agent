@@ -169,7 +169,7 @@ async def test_scenario_snapshot_turns_carry_judge_slots_and_evidence(tmp_path):
     try:
         report = await runner.execute(ExecuteExperimentRequest(
             dataset=dataset, name="scenario-slot-contract", target_config={},
-            evaluator_set=(("agent.scenario_quality", "v2"),),
+            evaluator_set=(("agent.scenario_quality", "v3"),),
         ))
     finally:
         await target.aclose()

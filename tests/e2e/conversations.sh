@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# 会话数据集 E2E 宿主编排：重建服务 -> 解析容器挂载 -> 容器内执行 Runner。
+# 核心会话数据集 E2E 宿主编排：重建服务 -> 解析容器挂载 -> 容器内执行 Runner。
 # 容器内仓库路径不固定，必须用 docker inspect 实际 Mounts 解析，不硬编码。
+# 仅验证核心对话功能；评估注入与线上评估对账由 evaluation_reconciliation.sh
+# 独立入口触发，不默认注入评估 env、不改评估配置、不读评估账本。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -89,6 +91,12 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# N_AGENT_E2E_KEEP=1 等价于 --keep：由 run.sh 统一编排时无法向套件传参，
+# 通过环境变量透传"本次执行保留测试会话及其对应的所有资源"的要求。
+if [ "$MODE" = "replay" ] && [ "$SEEN_KEEP" -eq 0 ] && [ "${N_AGENT_E2E_KEEP:-0}" = "1" ]; then
+  SEEN_KEEP=1
+fi
+
 if [ "$SEEN_CLEANUP" -eq 1 ] && { [ "$SEEN_ONLY" -eq 1 ] || [ "$SEEN_KEEP" -eq 1 ] || [ "$SEEN_BASE_URL" -eq 1 ] || [ "$SEEN_MAX_RETRIES" -eq 1 ] || [ "$SEEN_PARALLEL" -eq 1 ]; }; then
   echo "conversations.sh: --cleanup-only 与 --base-url/--only/--keep/--max-retries/--parallel 互斥" >&2
   exit 2
@@ -111,10 +119,17 @@ MOUNTS_JSON="$(docker inspect "$CONTAINER_NAME" --format '{{json .Mounts}}')" \
 # ---- 宿主路径 realpath ----
 REPO_REAL="$(resolve_dir "$REPO_ROOT")"
 REPORTS_REAL=""
+RUN_REPORTS_REAL=""
 if [ "$MODE" = "replay" ]; then
   # 缺失报告目录先在合法宿主父路径（realpath 后的仓库 locals）下创建
   mkdir -p "$REPO_REAL/locals/e2e-reports"
   REPORTS_REAL="$(resolve_dir "$REPO_REAL/locals/e2e-reports")"
+  # run.sh 编排时导出 N_AGENT_E2E_REPORT_DIR：Runner 报告嵌套进单次运行目录，
+  # 不再落报告根顶层（单次运行内容全部收敛在一个目录）。
+  if [ -n "${N_AGENT_E2E_REPORT_DIR:-}" ]; then
+    mkdir -p "${N_AGENT_E2E_REPORT_DIR}"
+    RUN_REPORTS_REAL="$(resolve_dir "$N_AGENT_E2E_REPORT_DIR")"
+  fi
 else
   MANIFEST_HOST="$(resolve_file "$MANIFEST_HOST")"
   [ -f "$MANIFEST_HOST" ] || fail "清单不是普通文件: $MANIFEST_HOST"
@@ -167,9 +182,13 @@ PY
 
 CONTAINER_REPO="$(map_path "$REPO_REAL" 0)"
 CONTAINER_MANIFEST=""
+CONTAINER_RUN_REPORTS=""
 if [ "$MODE" = "replay" ]; then
   # 报告目录单独选 Mount：不能默认 <container_repo>/locals 与宿主 locals 同挂载
   CONTAINER_REPORTS="$(map_path "$REPORTS_REAL" 1)"
+  if [ -n "$RUN_REPORTS_REAL" ]; then
+    CONTAINER_RUN_REPORTS="$(map_path "$RUN_REPORTS_REAL" 1)"
+  fi
 else
   CONTAINER_MANIFEST="$(map_path "$MANIFEST_HOST" 0)"
 fi
@@ -185,6 +204,10 @@ container_test -r "$CONTAINER_REPO" "仓库目录"
 if [ "$MODE" = "replay" ]; then
   container_test -d "$CONTAINER_REPORTS" "报告目录"
   container_test -w "$CONTAINER_REPORTS" "报告目录"
+  if [ -n "$CONTAINER_RUN_REPORTS" ]; then
+    container_test -d "$CONTAINER_RUN_REPORTS" "运行报告目录"
+    container_test -w "$CONTAINER_RUN_REPORTS" "运行报告目录"
+  fi
 else
   container_test -r "$CONTAINER_MANIFEST" "清单文件"
 fi
@@ -208,13 +231,23 @@ if [ "$MODE" = "replay" ]; then
       EXEC_ENV+=(-e "$name")
     fi
   done
+  # 可选额外 env 透传（仅白名单变量名，值不回显）；独立入口按需设置。
+  for name in ${N_AGENT_E2E_EXTRA_EXEC_ENV:-}; do
+    case "$name" in
+      ''|*[!A-Za-z0-9_]*) continue ;;
+    esac
+    if [ -n "${!name:-}" ]; then
+      EXEC_ENV+=(-e "$name")
+    fi
+  done
 fi
 
 # ---- 独立 argv 数组执行 Runner，透传退出码 ----
 if [ "$MODE" = "replay" ]; then
   RUNNER_ARGS=(
     --dataset-dir "$CONTAINER_REPO/tests/e2e/conversations"
-    --report-dir "$CONTAINER_REPORTS"
+    # 编排模式下嵌套运行目录；独立运行落报告根（Runner 自建新命名目录）
+    --report-dir "${CONTAINER_RUN_REPORTS:-$CONTAINER_REPORTS}"
     --base-url "$BASE_URL"
   )
   [ "$SEEN_ONLY" -eq 1 ] && RUNNER_ARGS+=(--only "$ONLY_VALUE")

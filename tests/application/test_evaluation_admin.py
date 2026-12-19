@@ -246,7 +246,7 @@ class TestCapabilities:
 
 
 class TestCreateDefinition:
-    async def test_creates_definition_with_disabled_usage(self, admin, store):
+    async def test_creates_definition_with_latest_usage_enabled(self, admin, store):
         outcome = await admin.create_definition(deterministic_payload())
 
         definition = outcome["definition"]
@@ -261,21 +261,20 @@ class TestCreateDefinition:
         usage = outcome["usage"]
         assert usage["definition_id"] == "kb.recall_at_5"
         assert usage["definition_version"] == "v1"
-        assert usage["online_enabled"] is False
+        assert usage["online_enabled"] is True
         assert usage["revision"] == 1
         assert usage["updated_by"] == "dashboard"
         stored = await store.get_definition_usage("kb.recall_at_5", "v1")
         assert stored is not None
-        assert stored["online_enabled"] is False
+        assert stored["online_enabled"] is True
 
     async def test_upgrade_new_version_defaults_enabled_and_retires_old(
         self, admin, store
     ):
-        """升级到新版默认启用：同 definition_id 创建新版本后 usage 直接
-        enabled（revision=1），同 ID 老版本同事务自动停用；首次注册仍
-        默认停用。"""
+        """最新版本始终在线启用：首次注册与升级新版都自动启用，同 ID
+        旧版本同事务自动停用。"""
         first = await admin.create_definition(deterministic_payload())
-        assert first["usage"]["online_enabled"] is False
+        assert first["usage"]["online_enabled"] is True
 
         second = await admin.create_definition(
             deterministic_payload(version="v2", timeout_seconds=120)
@@ -284,6 +283,7 @@ class TestCreateDefinition:
         assert second["usage"]["revision"] == 1
         old_usage = await store.get_definition_usage("kb.recall_at_5", "v1")
         assert old_usage["online_enabled"] is False
+        assert old_usage["revision"] == 2
 
     async def test_upgrade_human_new_version_stays_disabled(self, admin, store):
         """human 方法升级到新版不默认启用（人工评估不进在线统计）。"""
@@ -616,7 +616,7 @@ class TestListDefinitions:
         assert page["next_cursor"] is None
         by_id = {i["definition_id"]: i for i in page["items"]}
         # 定义 + usage 联合投影
-        assert by_id["kb.recall_at_5"]["usage"]["online_enabled"] is False
+        assert by_id["kb.recall_at_5"]["usage"]["online_enabled"] is True
         assert by_id["kb.recall_at_5"]["method"] == "deterministic"
 
         retrieval = await admin.list_definitions(target_kind="retrieval")
@@ -977,7 +977,7 @@ class TestGetDefinitionDetail:
         assert definition["judge_model"] == "judge-model-a"
         assert definition["judge_params"] == {"temperature": 0}
         assert definition["required_fields"] == ["request", "answer"]
-        assert detail["usage"]["online_enabled"] is False
+        assert detail["usage"]["online_enabled"] is True
         # 未校准：calibration 为 None
         assert detail["calibration"] is None
 
@@ -1097,19 +1097,34 @@ class TestGetDefinitionDetail:
 class TestSetDefinitionUsage:
     async def test_enable_then_disable_with_revision_cas(self, admin, store):
         await admin.create_definition(deterministic_payload())
-        # 注册已写 revision=1 的 disabled usage 行：启停 CAS 从 1 起
+        # 注册已自动启用最新版（revision=1）；停用 CAS 从 1 起
         usage = await admin.set_definition_usage(
-            "kb.recall_at_5", "v1", online_enabled=True, expected_revision=1
-        )
-        assert usage["online_enabled"] is True
-        assert usage["revision"] == 2
-        usage = await admin.set_definition_usage(
-            "kb.recall_at_5", "v1", online_enabled=False, expected_revision=2
+            "kb.recall_at_5", "v1", online_enabled=False, expected_revision=1
         )
         assert usage["online_enabled"] is False
+        assert usage["revision"] == 2
+        usage = await admin.set_definition_usage(
+            "kb.recall_at_5", "v1", online_enabled=True, expected_revision=2
+        )
+        assert usage["online_enabled"] is True
         assert usage["revision"] == 3
         stored = await store.get_definition_usage("kb.recall_at_5", "v1")
-        assert stored["online_enabled"] is False
+        assert stored["online_enabled"] is True
+
+    async def test_enable_old_version_rejected(self, admin, store):
+        await admin.create_definition(deterministic_payload())
+        await admin.create_definition(
+            deterministic_payload(version="v2", timeout_seconds=120)
+        )
+        old_usage = await store.get_definition_usage("kb.recall_at_5", "v1")
+        assert old_usage["online_enabled"] is False
+        with pytest.raises(EvaluationValidationError, match="仅最新版本"):
+            await admin.set_definition_usage(
+                "kb.recall_at_5",
+                "v1",
+                online_enabled=True,
+                expected_revision=old_usage["revision"],
+            )
 
     async def test_human_enable_rejected(self, admin):
         await admin.create_definition(human_payload())

@@ -1973,8 +1973,10 @@
   const resultFiltersByView = {
     results: defaultResultsFilters(),
     'experiment-results': { ...defaultResultsFilters(), experiment_id: '' },
-    'session-scores': { created_from: '', created_to: '', session_id: '' },
-    'run-scores': defaultResultsFilters(),
+    'session-scores': {
+      created_from: '', created_to: '', session_id: '', score_filter: '',
+    },
+    'run-scores': { ...defaultResultsFilters(), score_filter: '' },
   };
   let resultsFilters = resultFiltersByView.results;
   let experimentResultExperiments = null;
@@ -2046,57 +2048,73 @@
     defIdInput.value = resultsFilters.definition_id;
     defIdInput.placeholder = 'DefinitionKey（如 kb.recall_at_5）';
     bindResultsFilter(defIdInput, 'definition_id', true);
-    const kindSelect = selectControl('results_target_kind', [
+    const kindSelect = searchSelectControl('results_target_kind', [
       ['', '全部目标'],
       ['agent_run', 'agent_run'],
       ['retrieval', 'retrieval'],
       ['session_feedback', 'session_feedback'],
-    ], resultsFilters.target_kind);
-    bindResultsFilter(kindSelect, 'target_kind', false);
-    const provenanceSelect = selectControl('results_provenance', [
+    ], resultsFilters.target_kind, (value) => {
+      resultsFilters.target_kind = value;
+      resetResultsPaging();
+      renderResults(body, renderToken);
+    });
+    const provenanceSelect = searchSelectControl('results_provenance', [
       ['', '全部来源'],
       ['automatic', 'automatic'],
       ['human', 'human'],
-    ], resultsFilters.provenance);
-    bindResultsFilter(provenanceSelect, 'provenance', false);
-    const statusSelect = selectControl('results_status', [
+    ], resultsFilters.provenance, (value) => {
+      resultsFilters.provenance = value;
+      resetResultsPaging();
+      renderResults(body, renderToken);
+    });
+    const statusSelect = searchSelectControl('results_status', [
       ['', '全部状态'],
       ['value', '有值'],
       ['error', '评估失败'],
       ['skipped', '跳过'],
-    ], resultsFilters.status);
-    bindResultsFilter(statusSelect, 'status', false);
+    ], resultsFilters.status, (value) => {
+      resultsFilters.status = value;
+      resetResultsPaging();
+      renderResults(body, renderToken);
+    });
     filterRow.append(
       filterControl('开始时间', createdFromInput),
       filterControl('结束时间', createdToInput),
     );
-    filterRow.append(filterControl('目标类型', kindSelect));
-    filterRow.append(
-      filterControl('DefinitionKey', defIdInput),
-      filterControl('来源', provenanceSelect),
-      filterControl('状态', statusSelect),
-    );
-    // 会话筛选（spec-261213 2.4）：仅线上明细渲染；空值“全部会话”，目录
-    // 异步回填标题，值不裁剪（会话 ID 是不透明字符串）
-    let sessionSelect = null;
+    // 会话筛选（spec-261213 2.4 + 20261220 搜索下拉）：仅线上明细渲染；
+    // 单控件搜索下拉支持输入标题/ID 筛选，空值“全部会话”，目录异步回填。
+    // 三视图共有筛选项（日期/会话）固定靠左（20261220 筛选顺序规范），
+    // 视图特化项靠右，保证跨视图一致的筛选认知
+    let sessionControl = null;
     if (!experimentView) {
-      const sessionInitialOptions = [['', '全部会话']];
-      if (resultsFilters.session_id) {
-        sessionInitialOptions.push([resultsFilters.session_id, resultsFilters.session_id]);
-      }
-      sessionSelect = selectControl('results_session_id', sessionInitialOptions,
-        resultsFilters.session_id);
-      bindResultsFilter(sessionSelect, 'session_id', false);
-      filterRow.appendChild(filterControl('会话', sessionSelect));
+      sessionControl = sessionSearchControl('results_session_id',
+        resultsFilters.session_id, (value) => {
+          resultsFilters.session_id = value;
+          resetResultsPaging();
+          renderResults(body, renderToken);
+        }, () => token !== renderToken || seq !== viewRequestSeq[seqKey]);
+      filterRow.appendChild(filterControl('会话', sessionControl));
     }
+    filterRow.append(filterControl('目标类型', kindSelect));
+    // 特化项顺序（20261220）：状态/来源依次排目标类型右侧，DefinitionKey
+    // 靠右收尾（与运行评分视图状态/来源位次对齐）
+    filterRow.append(
+      filterControl('状态', statusSelect),
+      filterControl('来源', provenanceSelect),
+      filterControl('DefinitionKey', defIdInput),
+    );
     if (experimentView) {
       const options = [['', '全部实验'], ...experimentResultExperiments.map(item =>
         [item.experiment_id, item.experiment_id + ' · ' + item.dataset_id + '/' + item.dataset_version])];
       if (resultsFilters.experiment_id && !options.some(option => option[0] === resultsFilters.experiment_id)) {
         options.push([resultsFilters.experiment_id, resultsFilters.experiment_id]);
       }
-      const experimentSelect = selectControl('results_experiment_id', options, resultsFilters.experiment_id);
-      bindResultsFilter(experimentSelect, 'experiment_id', false);
+      const experimentSelect = searchSelectControl('results_experiment_id', options,
+        resultsFilters.experiment_id, (value) => {
+          resultsFilters.experiment_id = value;
+          resetResultsPaging();
+          renderResults(body, renderToken);
+        });
       filterRow.appendChild(filterControl('实验', experimentSelect));
     }
     wrap.appendChild(filterRow);
@@ -2121,8 +2139,7 @@
       }
     };
     const listPromise = callListApi();
-    fillSessionSelectOptions(sessionSelect,
-      () => token !== renderToken || seq !== viewRequestSeq[seqKey]);
+    fillSessionCatalog(sessionControl);
     let data;
     try {
       data = await listPromise;
@@ -2260,28 +2277,208 @@
     evalAllowlistPromise = null;
   }
 
-  // 会话筛选下拉的目录回填（spec-261213 2.4 + 会话类型准入）：目录异步
-  // 解析后仅更新原 select 的选项并恢复当前值（保留监听器，不触发
-  // change、不重绘分页）。过期渲染由 isStale（token/seq 守卫）丢弃，迟到
-  // 目录不得重置选择、页码或追加评分请求。目录仅收录 allowlist 内来源的
-  // 会话，缺项补当前值兜底（历史数据可能来自已收窄的白名单）。
-  function fillSessionSelectOptions(select, isStale) {
-    if (!select) return;
-    const currentId = String(select.value || '');
+  // 会话搜索下拉（20261220）：单控件 combobox（输入框 + 过滤菜单合一），
+  // 支持输入文字（会话标题/ID）筛选。“全部会话”空值项常驻菜单首位；目录
+  // 可搜索下拉 combobox 核心（20261220 UI 规范：评估域筛选下拉必须允许
+  // 输入文字搜索选项，严禁仅选择）：输入框 + 过滤菜单合一，复用 select
+  // 边框/圆角与同源 chevron 外观。菜单内容始终渲染、可见性由 --open 类切
+  // 换；选项经 mousedown 提交（preventDefault 防失焦先于提交）；change 等
+  // 价原 select change（输入词与选项值/文案全等时提交，清空输入提交空值
+  // 项，未命中恢复当前值显示不触发查询）；未选择失焦恢复当前值显示；无
+  // 匹配渲染占位提示（无提交入口）；输入框携带 data-value 记录已提交值
+  // （测试与无障碍锚点），菜单当前选中项加 --selected 类。空值项（「全部
+  // X」）不入 options：菜单恒渲染首位、labelOf('') 恒为空串（输入框空值
+  // 时显示 placeholder）。目录型筛选（会话）经 updateComboboxOptions 异步
+  // 回填，迟到目录不重置已提交值，过期渲染由 isStale 丢弃。
+  const comboboxStates = new WeakMap();
+
+  function createCombobox(opts) {
+    const wrap = el('div', 'evaluations-combobox');
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.name = opts.name;
+    input.autocomplete = 'off';
+    input.placeholder = opts.placeholder || '';
+    if (opts.ariaLabel) input.setAttribute('aria-label', opts.ariaLabel);
+    const menu = el('div', 'evaluations-combobox__menu');
+    menu.setAttribute('role', 'listbox');
+    wrap.appendChild(input);
+    wrap.appendChild(menu);
+    const state = {
+      input: input,
+      menu: menu,
+      options: (opts.options || []).filter(option => option[0] !== ''),
+      emptyLabel: opts.emptyLabel || '',
+      emptyText: opts.emptyText || '无匹配选项',
+      value: String(opts.current || ''),
+      stale: opts.isStale || (() => false),
+    };
+    comboboxStates.set(wrap, state);
+    const labelOf = (value) => {
+      const known = state.options.find(option => String(option[0]) === String(value));
+      if (known) return known[1];
+      if (!value) return '';
+      return String(value);
+    };
+    const closeMenu = () => menu.classList.remove('evaluations-combobox__menu--open');
+    const openMenu = () => {
+      menu.classList.add('evaluations-combobox__menu--open');
+      renderComboboxMenu(wrap);
+    };
+    const commit = (value) => {
+      state.value = String(value || '');
+      input.value = labelOf(state.value);
+      input.setAttribute('data-value', state.value);
+      closeMenu();
+      if (opts.onCommit) opts.onCommit(state.value);
+    };
+    const matchTyped = () => {
+      const raw = String(input.value || '').trim();
+      if (!raw) return state.emptyLabel ? '' : null;
+      const lower = raw.toLowerCase();
+      const matched = state.options.find(option =>
+        String(option[0]) === raw || String(option[1]).toLowerCase() === lower);
+      return matched ? matched[0] : null;
+    };
+    state.labelOf = labelOf;
+    state.commit = commit;
+    input.addEventListener('input', openMenu);
+    input.addEventListener('focus', openMenu);
+    // change 等价原 select change：输入词命中选项（值/文案全等）或清空
+    // 输入（有「全部 X」空值项）时提交；未命中恢复当前值显示
+    input.addEventListener('change', () => {
+      const matched = matchTyped();
+      if (matched === null) {
+        input.value = labelOf(state.value);
+        closeMenu();
+        return;
+      }
+      commit(matched);
+    });
+    input.addEventListener('blur', () => {
+      closeMenu();
+      input.value = labelOf(state.value);
+    });
+    input.addEventListener('keydown', (e) => {
+      if (!e) return;
+      if (e.key === 'Escape') closeMenu();
+      if (e.key === 'Enter') {
+        const matched = matchTyped();
+        if (matched !== null) commit(matched);
+      }
+    });
+    renderComboboxMenu(wrap);
+    input.value = labelOf(state.value);
+    input.setAttribute('data-value', state.value);
+    return wrap;
+  }
+
+  // 菜单渲染：空值项（「全部 X」）常驻首位；输入词与当前值显示不同（编
+  // 辑态）时按选项文案/值子串大小写不敏感过滤；无匹配渲染占位提示（无
+  // data-value，不可提交）。
+  function renderComboboxMenu(wrap) {
+    const state = comboboxStates.get(wrap);
+    if (!state) return;
+    const query = String(state.input.value || '').trim().toLowerCase();
+    const isEditing = !!query
+      && query !== String(state.labelOf(state.value) || '').toLowerCase();
+    const menu = state.menu;
+    menu.textContent = '';
+    let visible = 0;
+    const appendOption = (value, label) => {
+      const option = el('div', 'evaluations-combobox__option');
+      option.setAttribute('role', 'option');
+      option.setAttribute('data-value', value);
+      option.textContent = label;
+      if (String(value) === String(state.value)) {
+        option.classList.add('evaluations-combobox__option--selected');
+      }
+      option.addEventListener('mousedown', (e) => {
+        if (e && e.preventDefault) e.preventDefault();
+        state.commit(value);
+      });
+      menu.appendChild(option);
+      visible += 1;
+    };
+    if (state.emptyLabel) appendOption('', state.emptyLabel);
+    state.options.forEach((option) => {
+      const value = option[0];
+      const label = option[1];
+      if (isEditing
+        && !(String(label) + ' ' + String(value)).toLowerCase().includes(query)) {
+        return;
+      }
+      appendOption(value, label);
+    });
+    const floorVisible = state.emptyLabel ? 1 : 0;
+    if (isEditing && visible === floorVisible) {
+      menu.appendChild(el('div', 'evaluations-combobox__empty', state.emptyText));
+    }
+  }
+
+  // 目录回填：列表请求发起后调用；迟到目录不重置已提交值，仅刷新菜单与
+  // 当前值显示（目录有标题则显示标题，缺项保持原 ID）。
+  function updateComboboxOptions(wrap, options) {
+    const state = comboboxStates.get(wrap);
+    if (!state) return;
+    state.options = (options || []).filter(option => option[0] !== '');
+    state.input.value = state.labelOf(state.value);
+    renderComboboxMenu(wrap);
+  }
+
+  // 通用可搜索筛选下拉（静态选项）：评估域筛选下拉统一入口，替代原
+  // selectControl 的筛选用途；空值项文案取选项表中 value='' 的文案（如
+  // 「全部目标」）。表单类提交值输入（评估开关/基线实验/评估器方法与目
+  // 标选择/发起实验数据集等）仍走 selectControl（原生 select）。
+  function searchSelectControl(name, options, current, onCommit) {
+    const empty = (options || []).find(option => option[0] === '');
+    return createCombobox({
+      name: name,
+      options: options,
+      current: current,
+      onCommit: onCommit,
+      emptyLabel: empty ? empty[1] : '',
+      emptyText: '无匹配选项',
+      // 未提交值时输入框显示空值项文案（如 全部来源/全部分数），与原
+      // select 默认项显示一致；无空值项的枚举（如标注原因）恒有选中值，
+      // placeholder 不可见
+      placeholder: empty ? empty[1] : '输入筛选',
+      ariaLabel: name,
+    });
+  }
+
+  // 会话搜索下拉（spec-261213 2.4 + 20261220）：目录型 combobox，目录
+  // 异步解析（列表请求发起后 fillSessionCatalog 触发，评分调用先于目录
+  // 请求），仅收录 allowlist 内来源的会话；当前值不在目录（历史白名单收
+  // 窄）时输入框显示原始 ID，值不丢失。
+  function sessionSearchControl(name, currentValue, onCommit, isStale) {
+    return createCombobox({
+      name: name,
+      options: [],
+      current: currentValue,
+      onCommit: onCommit,
+      isStale: isStale,
+      emptyLabel: '全部会话',
+      emptyText: '无匹配会话',
+      placeholder: '全部会话',
+      ariaLabel: '会话筛选',
+    });
+  }
+
+  function fillSessionCatalog(wrap) {
+    const state = comboboxStates.get(wrap);
+    if (!state) return;
     Promise.all([loadSessions(), loadSessionEvalAllowlist()]).then(
       ([sessions, allowlist]) => {
-        if (isStale()) return;
+        if (state.stale()) return;
         const allowed = new Set(allowlist);
-        const options = [['', '全部会话']];
+        const options = [];
         sessions.forEach((s) => {
           if (s && s.id && allowed.has(s.source)) {
             options.push([s.id, s.title || s.id]);
           }
         });
-        if (currentId && !options.some(([value]) => value === currentId)) {
-          options.push([currentId, currentId]);
-        }
-        setOptions(select, options, currentId);
+        updateComboboxOptions(wrap, options);
       });
   }
 
@@ -2307,7 +2504,7 @@
   // 展开会话键集再保留运行专用键。同一键集同时驱动请求构造与空态判定，
   // 日期专用逻辑仍只处理日期
   const SCORE_DATE_FILTERS = ['created_from', 'created_to'];
-  const SESSION_SCORES_FILTER_KEYS = [...SCORE_DATE_FILTERS, 'session_id'];
+  const SESSION_SCORES_FILTER_KEYS = [...SCORE_DATE_FILTERS, 'session_id', 'score_filter'];
   const RUN_SCORES_FILTER_KEYS = [
     ...SESSION_SCORES_FILTER_KEYS, 'definition_id', 'definition_version', 'provenance', 'status',
   ];
@@ -2337,10 +2534,25 @@
     return COMPOSITE_STATUS_LABELS[status] || COMPOSITE_STATUS_LABELS.unscored;
   }
 
-  function compositeScoreCell(score, isSession) {
+  const scoreNotices = new Map([
+    ['text_only_image', '相关性评分未使用图片，请核对视觉评估配置与定义版本。'],
+    ['task_request', '涉及任务受理，交付结果请另查任务终态和制品。'],
+    ['unsupported_claims', '部分回答缺少检索证据，请核对原文与引用范围。'],
+  ]);
+
+  // 综合分满分口径：会话评分/运行评分的综合分有值且不满 1（不满分）时，
+  // 以 badge--warning 飘黄底色徽标展示（对齐“跳过”等警示徽标样式）
+  const COMPOSITE_SCORE_FULL = 1;
+
+  function compositeScoreCell(score, { isSession = false, showNotices = false } = {}) {
     const cell = el('div');
     if (score && score.status === 'value' && Number.isFinite(score.value)) {
-      cell.textContent = formatScoreValue(score.value);
+      if (score.value < COMPOSITE_SCORE_FULL) {
+        cell.appendChild(el('span', 'badge badge--warning',
+          formatScoreValue(score.value)));
+      } else {
+        cell.textContent = formatScoreValue(score.value);
+      }
     } else {
       cell.appendChild(statusBadge(compositeStatusLabel(score && score.status)));
     }
@@ -2349,6 +2561,12 @@
         ? '已评分 ' + score.scored_runs + '/' + score.total_runs
         : '覆盖率未知';
       cell.appendChild(document.createTextNode('（' + coverage + '）'));
+    }
+    if (showNotices && score && Array.isArray(score.notices)) {
+      for (const code of score.notices) {
+        const note = scoreNotices.get(code);
+        if (note) cell.appendChild(el('div', 'evaluations-note', note));
+      }
     }
     return cell;
   }
@@ -2393,41 +2611,62 @@
       filterControl('开始时间', createdFromInput),
       filterControl('结束时间', createdToInput),
     );
+    // 会话筛选（spec-261213 2.4 + 20261220 搜索下拉）：两分支键集均含
+    // session_id，控件对齐评分明细；单控件搜索下拉支持输入标题/ID 筛选，
+    // 空值“全部会话”，目录异步回填。三视图共有筛选项（日期/会话）固定
+    // 靠左（20261220 筛选顺序规范），特化项（DefinitionKey/来源/状态/
+    // 评分筛选）靠右
+    const sessionControl = sessionSearchControl('results_session_id',
+      filters.session_id, (value) => {
+        filters.session_id = value;
+        resetResultsPaging();
+        reload();
+      }, () => !isCurrent());
+    filterRow.appendChild(filterControl('会话', sessionControl));
+    // 评分筛选（20261220）：全部分数/满分/非满分，两分支共用；综合分为
+    // 投影期计算，筛选在 service 投影层判定。紧随会话筛选右侧（用户指定
+    // 顺序），运行评分特化项按 状态/来源/DefinitionKey 排其右
+    const scoreFilterSelect = searchSelectControl('results_score_filter', [
+      ['', '全部分数'],
+      ['full', '满分'],
+      ['not_full', '非满分'],
+    ], filters.score_filter, (value) => {
+      filters.score_filter = value;
+      resetResultsPaging();
+      reload();
+    });
+    filterRow.appendChild(filterControl('评分筛选', scoreFilterSelect));
     if (!isSession) {
       const defIdInput = document.createElement('input');
       defIdInput.name = 'results_definition_id';
       defIdInput.value = filters.definition_id;
       defIdInput.placeholder = 'DefinitionKey（如 kb.recall_at_5）';
       bindScoreFilter(defIdInput, 'definition_id', true);
-      const provenanceSelect = selectControl('results_provenance', [
+      const provenanceSelect = searchSelectControl('results_provenance', [
         ['', '全部来源'],
         ['automatic', 'automatic'],
         ['human', 'human'],
-      ], filters.provenance);
-      bindScoreFilter(provenanceSelect, 'provenance', false);
-      const statusSelect = selectControl('results_status', [
+      ], filters.provenance, (value) => {
+        filters.provenance = value;
+        resetResultsPaging();
+        reload();
+      });
+      const statusSelect = searchSelectControl('results_status', [
         ['', '全部状态'],
         ['value', '有值'],
         ['error', '评估失败'],
         ['skipped', '跳过'],
-      ], filters.status);
-      bindScoreFilter(statusSelect, 'status', false);
+      ], filters.status, (value) => {
+        filters.status = value;
+        resetResultsPaging();
+        reload();
+      });
       filterRow.append(
-        filterControl('DefinitionKey', defIdInput),
-        filterControl('来源', provenanceSelect),
         filterControl('状态', statusSelect),
+        filterControl('来源', provenanceSelect),
+        filterControl('DefinitionKey', defIdInput),
       );
     }
-    // 会话筛选（spec-261213 2.4）：两分支键集均含 session_id，控件对齐
-    // 评分明细；空值“全部会话”，目录异步回填标题，值不裁剪
-    const sessionInitialOptions = [['', '全部会话']];
-    if (filters.session_id) {
-      sessionInitialOptions.push([filters.session_id, filters.session_id]);
-    }
-    const sessionSelect = selectControl('results_session_id', sessionInitialOptions,
-      filters.session_id);
-    bindScoreFilter(sessionSelect, 'session_id', false);
-    filterRow.appendChild(filterControl('会话', sessionSelect));
     wrap.appendChild(filterRow);
     // 数据容器独立于筛选区：Loading/错误/空态/重试只清 dataBody，
     // 不删除筛选控件与当前查询条件。
@@ -2455,7 +2694,7 @@
       }
     };
     const listPromise = callListApi();
-    fillSessionSelectOptions(sessionSelect, () => !isCurrent());
+    fillSessionCatalog(sessionControl);
     let data;
     try {
       data = await listPromise;
@@ -2524,7 +2763,7 @@
     if (isSession) {
       const rows = items.map((item) => [
         resultSessionCell(item, sessionTitles),
-        compositeScoreCell(item.composite, true),
+        compositeScoreCell(item.composite, { isSession: true }),
         sessionFeedbackCell(item.human_feedback),
         formatTime(item.last_created_at),
       ]);
@@ -2534,7 +2773,7 @@
       const rows = items.map((item) => [
         resultSessionCell(item, sessionTitles),
         item.run_id,
-        compositeScoreCell(item.composite, false),
+        compositeScoreCell(item.composite),
         formatTime(item.last_created_at),
         actionButton('详情', () => openRunModal(item, sessionTitles)),
       ]);
@@ -2567,7 +2806,7 @@
       { session_id: item.session_id, target_service: item.target_service },
       sessionTitles)));
     if (item.composite) {
-      kv.appendChild(kvRow('综合分', compositeScoreCell(item.composite, false)));
+      kv.appendChild(kvRow('综合分', compositeScoreCell(item.composite, { showNotices: true })));
     }
     frame.form.appendChild(kv);
     const components = (item.composite && item.composite.components) || [];
@@ -3107,24 +3346,22 @@
 
     // spec 4.2：按目标种类/方法过滤（filterBar + filterItem，name 合同不变）
     const filterRow = filterBar();
-    const kindSelect = selectControl('evaluator_target_kind_filter', [
+    const kindSelect = searchSelectControl('evaluator_target_kind_filter', [
       ['', '全部目标'],
       ['agent_run', 'agent_run'],
       ['retrieval', 'retrieval'],
-    ], evaluatorFilterTargetKind);
-    const methodSelect = selectControl('evaluator_method_filter', [
+    ], evaluatorFilterTargetKind, (value) => {
+      evaluatorFilterTargetKind = value;
+      resetEvaluatorPaging();
+      renderEvaluators(body, renderToken);
+    });
+    const methodSelect = searchSelectControl('evaluator_method_filter', [
       ['', '全部方法'],
       ['deterministic', EVALUATOR_METHOD_LABELS.deterministic],
       ['llm_judge', EVALUATOR_METHOD_LABELS.llm_judge],
       ['human', EVALUATOR_METHOD_LABELS.human],
-    ], evaluatorFilterMethod);
-    kindSelect.addEventListener('change', () => {
-      evaluatorFilterTargetKind = kindSelect.value;
-      resetEvaluatorPaging();
-      renderEvaluators(body, renderToken);
-    });
-    methodSelect.addEventListener('change', () => {
-      evaluatorFilterMethod = methodSelect.value;
+    ], evaluatorFilterMethod, (value) => {
+      evaluatorFilterMethod = value;
       resetEvaluatorPaging();
       renderEvaluators(body, renderToken);
     });
@@ -3208,7 +3445,7 @@
         dataBody.appendChild(el('div', 'empty-state', hasEvaluatorFilter
           ? '暂无评估器。当前目标类型/方法筛选下无匹配注册项，可调整筛选条件，或点击「新建评估器」注册版本。'
           : '暂无评估器。尚未注册任何评估器版本，可点击「新建评估器」新建；'
-            + '自动评估器仅能注册能力目录内的指标组合（见顶导「能力目录」），注册后默认关闭，需显式启用。'));
+            + '自动评估器仅能注册能力目录内的指标组合（见顶导「能力目录」），每个评估器自动启用自然序最新版本。'));
       }
       dataBody.appendChild(evaluatorPager);
       return;
@@ -3216,7 +3453,7 @@
 
     dataBody.appendChild(scrollTable(table(
       ['评估器ID', '版本', '指标', '目标类型', '方法',
-        { label: '在线状态', tip: '注册版本默认关闭；启用一个版本时，同一评估器的其他版本会自动停用' },
+        { label: '在线状态', tip: '每个评估器仅自然序最新版本在线启用；注册或升级新版本时自动启用新版，旧版本自动停用' },
         '操作'],
       items.map((item) => {
         const usage = item.usage || {};
@@ -3353,7 +3590,7 @@
     kv.appendChild(kvRow('超时（秒）', definition.timeout_seconds));
     kv.appendChild(kvRow('材料 hash', definition.material_hash));
     kv.appendChild(kvRow('在线状态',
-      usage.online_enabled ? '已启用' : '未启用（注册后自动使用默认关闭）'));
+      usage.online_enabled ? '已启用' : '未启用（非最新版本或已停用）'));
     kv.appendChild(kvRow('使用状态版本', usage.revision));
     // spec 4.2/C10：只读校准摘要；未校准显示未校准，不显示"已校准"
     const calibration = detail && detail.calibration;
@@ -3390,9 +3627,9 @@
     const entries = (caps && Array.isArray(caps.entries)) ? caps.entries : [];
     const frame = buildFrame(source ? '基于此版本新建评估器' : '新建评估器');
     const form = frame.form;
-    // spec 4.3：新版本注册后自动使用默认关闭——提交前明示，不隐藏
+    // 新版本注册后自动成为在线最新版——提交前明示，不隐藏
     form.appendChild(el('div', 'evaluations-note',
-      '组合以能力目录为准；新版本注册后自动使用默认关闭（不参与线上评估），需手动启用。'));
+      '组合以能力目录为准；新版本注册后自动启用为在线最新版，同评估器旧版本自动停用。'));
     const errorLine = el('div', 'error-state');
     errorLine.hidden = true;
 
@@ -3707,8 +3944,8 @@
         await api.evaluations.createEvaluator(payload);
         closeBackdrop(frame.backdrop);
         // spec 4.2：注册成功≠执行成功，不显示"已就绪执行"类文案；
-        // 新版本自动使用默认关闭，需手动启用
-        alertMessage('评估器版本已注册（自动使用默认关闭，需手动启用才会用于线上评估）');
+        // 新版本自动成为在线最新版
+        alertMessage('评估器版本已注册（已自动启用为在线最新版）');
         if (requestToken === renderToken && isActive()) await refresh();
       } catch (err) {
         const code = err && err.message ? err.message : '';
@@ -4225,28 +4462,27 @@
     const wrap = el('div', 'evaluations-annotations');
     body.appendChild(wrap);
 
-    // 筛选区：标注状态/标注原因两个原生 select 同一 filterBar 一行排布
-    // （共享 .select-control 外观，窄屏按 filterBar 合同 flex-wrap）。
-    // 状态组 all 项对应后端 all 枚举；原因枚举无 all（reason=all 会 422），
-    // 原因下拉不提供「全部」项，始终一项选中。低分阈值固定 0.5，不再暴露配置。
+    // 筛选区：标注状态/标注原因两个可搜索下拉同 filterBar 一行排布
+    // （combobox 单控件，支持输入文字搜索选项；窄屏按 filterBar 合同
+    // flex-wrap）。状态组 all 项对应后端 all 枚举；原因枚举无 all（reason=all
+    // 会 422），原因下拉不提供「全部」项，始终一项选中。低分阈值固定 0.5，
+    // 不再暴露配置。
     const filterRow = filterBar();
-    const stateSelect = selectControl('annotation_state',
+    const stateSelect = searchSelectControl('annotation_state',
       Object.keys(ANNOTATION_STATE_LABELS)
         .map(state => [state, ANNOTATION_STATE_LABELS[state]]),
-      annotationState);
-    stateSelect.addEventListener('change', () => {
-      annotationState = stateSelect.value;
-      resetAnnotationPaging();
-      renderAnnotations(body, renderToken);
-    });
-    const reasonSelect = selectControl('annotation_reason',
+      annotationState, (value) => {
+        annotationState = value;
+        resetAnnotationPaging();
+        renderAnnotations(body, renderToken);
+      });
+    const reasonSelect = searchSelectControl('annotation_reason',
       REVIEW_REASONS.map(reason => [reason, REVIEW_REASON_LABELS[reason]]),
-      annotationReason);
-    reasonSelect.addEventListener('change', () => {
-      annotationReason = reasonSelect.value;
-      resetAnnotationPaging();
-      renderAnnotations(body, renderToken);
-    });
+      annotationReason, (value) => {
+        annotationReason = value;
+        resetAnnotationPaging();
+        renderAnnotations(body, renderToken);
+      });
     filterRow.append(
       filterControl('标注状态', stateSelect),
       filterControl('标注原因', reasonSelect),

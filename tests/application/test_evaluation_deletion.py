@@ -1419,15 +1419,15 @@ class TestSchemaV5Migration:
         store = SQLiteEvaluationStore(str(db_path))
         # schema 版本行随 SCHEMA_VERSION 单一权威（旧行仅存在于旧库重置
         # 路径，新库只落当前版本行）
-        assert store.SCHEMA_VERSION == 9
+        assert store.SCHEMA_VERSION == 10
         with sqlite3.connect(str(db_path)) as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 10
             row = conn.execute(
                 "SELECT name FROM evaluation_schema_migrations "
-                "WHERE version = 9"
+                "WHERE version = 10"
             ).fetchone()
         assert row is not None
-        assert row[0] == "v9-multi-target-kind"
+        assert row[0] == "v10-detail-code-task-links"
 
     async def test_v5_migration_creates_jobs_sample_id_index(self, tmp_path):
         """Mi2：v5 迁移补 idx_jobs_sample_id（新库由 SCHEMA_SQL 建全，

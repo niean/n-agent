@@ -780,7 +780,7 @@ def write_comparison(directory, data):
         lines.append("| " + " | ".join(cell(row.get(k)) for k in ("metric", "otel", "langfuse", "result", "note")) + " |")
     lines += ["", "## Agent 调用 Trace", "", "| 调用 | 结果 | 会话 | TraceID | 链接 |", "|---|---|---|---|---|"]
     for i, call in enumerate(data["calls"], 1):
-        link = f'[查看Trace]({call["trace_url"]})' if call.get("trace_url") else "未确认Tempo交付，无法生成Trace链接"
+        link = f'[Trace]({call["trace_url"]})' if call.get("trace_url") else "未确认Tempo交付，无法生成Trace链接"
         lines.append("| " + " | ".join(cell(v) for v in (i, call["result"], call.get("session_id"), call.get("trace_id"), link)) + " |")
     if not data["calls"]:
         lines.append("| — | 未执行 | — | — | 前置检查失败，未调用Agent |")

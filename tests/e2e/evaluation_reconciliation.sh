@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# 独立评估对账入口：仅本入口注入评估 B 类 env（共享账本、Langfuse、视觉与
+# 任务终态开关），复用 conversations.sh 的会话回放与 Runner 的线上评估对账。
+# 评估账本使用共享默认账本（与会话库一致，不按轮次隔离）；Judge 使用共享
+# 部署配置，不覆盖；C 类配置由 Runner 结束时恢复。不纳入 run.sh all 核心
+# 套件，按需触发。
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
+DOCKER_DIR="$REPO_ROOT/docker"
+
+# cleanup-only 仅清理历史 manifest，不注入评估 env，也不重建服务。
+if [ "${1:-}" = "--cleanup-only" ]; then
+  exec bash "$SCRIPT_DIR/conversations.sh" "$@"
+fi
+
+source "$SCRIPT_DIR/environment.sh"
+e2e_environment default "$0" "$@"
+
+# Langfuse 项目凭据（docker/langfuse/.env；值不回显）
+LF_ENV_FILE="$DOCKER_DIR/langfuse/.env"
+LF_PUBLIC_KEY=""
+LF_SECRET_KEY=""
+# pipefail 下 awk 读不存在的文件会带非零退出码杀死脚本，先判存在。
+if [ -f "$LF_ENV_FILE" ]; then
+  LF_PUBLIC_KEY="$(awk -F= '/^LANGFUSE_INIT_PROJECT_PUBLIC_KEY=/{print $2; exit}' "$LF_ENV_FILE" 2>/dev/null | tr -d '\r')"
+  LF_SECRET_KEY="$(awk -F= '/^LANGFUSE_INIT_PROJECT_SECRET_KEY=/{print $2; exit}' "$LF_ENV_FILE" 2>/dev/null | tr -d '\r')"
+fi
+[ -n "$LF_PUBLIC_KEY" ] && [ -n "$LF_SECRET_KEY" ] || {
+  echo "evaluation_reconciliation.sh: docker/langfuse/.env 缺少 LANGFUSE_INIT_PROJECT_*" >&2
+  exit 1
+}
+
+# 共享账本：与共享会话库同生命周期（locals 可写），不按轮次隔离。
+EVAL_LEDGER_PATH="locals/evaluations.db"
+export N_AGENT_EVALUATION_LEDGER_PATH="$EVAL_LEDGER_PATH"
+# 通过 conversations.sh 的通用白名单透传机制把账本路径传给容器内 Runner。
+export N_AGENT_E2E_EXTRA_EXEC_ENV="${N_AGENT_E2E_EXTRA_EXEC_ENV:+$N_AGENT_E2E_EXTRA_EXEC_ENV }N_AGENT_EVALUATION_LEDGER_PATH"
+
+EVAL_OVERRIDE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/n-agent-eval-recon.XXXXXX")"
+EVAL_OVERRIDE="$EVAL_OVERRIDE_DIR/override.json"
+EVAL_LF_PK="$LF_PUBLIC_KEY" \
+EVAL_LF_SK="$LF_SECRET_KEY" \
+EVAL_LEDGER="$EVAL_LEDGER_PATH" \
+python3 - > "$EVAL_OVERRIDE" <<'PY'
+import json
+import os
+
+environment = {
+    "N_AGENT_EVALUATION_ENABLED": "true",
+    "N_AGENT_EVALUATION_CAPTURE_ENABLED": "true",
+    "N_AGENT_EVALUATION_LEDGER_PATH": os.environ["EVAL_LEDGER"],
+    "N_AGENT_EVALUATION_LANGFUSE_BASE_URL": "http://n-langfuse-web:3000",
+    "N_AGENT_EVALUATION_LANGFUSE_PUBLIC_KEY": os.environ["EVAL_LF_PK"],
+    "N_AGENT_EVALUATION_LANGFUSE_SECRET_KEY": os.environ["EVAL_LF_SK"],
+    "N_AGENT_EVALUATION_LANGFUSE_PROJECT": "n-agent-local-project",
+    "N_AGENT_EVALUATION_VISION_ENABLED": "true",
+    "N_AGENT_EVALUATION_TASK_TERMINAL_ENABLED": "true",
+}
+print(json.dumps({"services": {"n-agent": {"environment": environment}}}))
+PY
+export COMPOSE_FILE="${COMPOSE_FILE:+$COMPOSE_FILE:}$EVAL_OVERRIDE"
+
+# 退出恢复：移除本 override 后重建 n-agent，不残留评估 B 类 env
+# （environment.sh 的外层恢复再用其 original_files 兜底）。
+restore_evaluation_env() {
+  local result=$?
+  trap - EXIT
+  # 从 COMPOSE_FILE 剥离本 override（兼容首/中/尾三种位置）。
+  local restored="${COMPOSE_FILE%:"$EVAL_OVERRIDE"}"
+  restored="${restored#"$EVAL_OVERRIDE":}"
+  restored="${restored//:"$EVAL_OVERRIDE"/}"
+  if [ "$restored" = "$EVAL_OVERRIDE" ]; then restored=""; fi
+  if ! (cd "$DOCKER_DIR" && COMPOSE_FILE="$restored" \
+      docker compose up -d --force-recreate --no-deps --wait n-agent >/dev/null 2>&1); then
+    echo "evaluation_reconciliation.sh: 评估 env 恢复失败（部署残留评估 override）" >&2
+    [ "$result" -ne 0 ] || result=1
+  fi
+  rm -rf "$EVAL_OVERRIDE_DIR" 2>/dev/null || true
+  exit "$result"
+}
+trap restore_evaluation_env EXIT
+
+# run.sh 已重建服务时强制重建 n-agent 使评估 override 生效；否则交由
+# conversations.sh 在参数校验后执行 restart（携带 override）。
+if [ "${N_AGENT_E2E_REBUILT:-0}" = "1" ]; then
+  (cd "$DOCKER_DIR" && docker compose up -d --force-recreate --no-deps --wait n-agent) \
+    || { echo "evaluation_reconciliation.sh: 评估 env 注入 recreate 失败" >&2; exit 1; }
+fi
+
+bash "$SCRIPT_DIR/conversations.sh" "$@"

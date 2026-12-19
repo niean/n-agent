@@ -63,7 +63,7 @@ from app.application.evaluation_service import (
     EvaluationService,
     SubmitSampleResult,
 )
-from app.application.evaluation_source_projection import SOURCE_PROJECTION_VERSION
+from app.application.evaluation_source_projection import SOURCE_PROJECTION_VERSION_V3
 from app.application.knowledge_service import KnowledgeService, KnowledgeToolExecutor
 from app.application.tool_service import ToolService
 from app.application.evaluation_telemetry import PRODUCER_MEASURES
@@ -497,6 +497,41 @@ class TestSnapshotContent:
 # ---------------------------------------------------------------------------
 # 异常隔离与有界队列
 # ---------------------------------------------------------------------------
+
+
+class TestSyntheticProbeSessionExclusion:
+    """合成观测探针会话不进入线上评估采集：otel_smoke.sh 以 otel-smoke-
+    前缀命名探针会话（otel-smoke-good/fail/cancel-<tag>），请求与回答都是
+    脚本固定文本，判分无意义且污染评估统计与人工标注队列；抽样命中也
+    不产样本（准入层排除，同 allowlist 未命中路径 drain 证据缓冲）。"""
+
+    @staticmethod
+    def _probe_capture(service, session_id):
+        service.capture_agent_run(
+            subject_id=f"{session_id}:abcd1234",
+            session_id=session_id,
+            run_id="run-1",
+            query="api_key=[REDACTED] DISCONNECT-PROBE",
+            final_answer="TOOL-ROUND-COMPLETE answer=2",
+            model="otel-smoke-model",
+            finish_reason="stop",
+        )
+
+    def test_otel_smoke_prefix_session_not_captured_at_rate_one(self):
+        service = make_capture_service(rate=1.0)
+        self._probe_capture(service, "otel-smoke-cancel-tag-1")
+        assert service.queue.queued_items() == []
+
+    def test_exclusion_is_reserved_prefix_match_only(self):
+        """排除仅按保留前缀：前缀出现在中间、无前缀、其它前缀的会话正常捕获。"""
+        service = make_capture_service(rate=1.0)
+        for session_id in (
+            "e2e-tag-otel-smoke-x",
+            "session-otel-smoke",
+            "dashboard-1",
+        ):
+            self._probe_capture(service, session_id)
+        assert len(service.queue.queued_items()) == 3
 
 
 class TestExceptionIsolation:
@@ -1657,11 +1692,16 @@ class _FakeCounterPersistence:
     async def load_capture_counters(self):
         return self.row
 
-    async def save_capture_counters(self, values, counter_epoch):
+    async def increment_capture_counters(self, increments, counter_epoch):
         if self.fail:
             raise RuntimeError("save failed")
-        self.saved.append((dict(values), counter_epoch))
-        self.row = {"counter_epoch": counter_epoch, "values": dict(values)}
+        values = dict(self.row["values"]) if self.row else {}
+        epoch = self.row["counter_epoch"] if self.row else counter_epoch
+        for name, count in increments.items():
+            values[name] = values.get(name, 0) + count
+        self.saved.append((values, epoch))
+        self.row = {"counter_epoch": epoch, "values": values}
+        return self.row
 
 
 class TestPersistingCaptureCounters:
@@ -1776,14 +1816,22 @@ async def test_snapshot_contexts_slot_projects_chunks():
         )
         assert await wait_until(lambda: len(evidence.saved) == 1)
         content = evidence.saved[0][1].content
-        assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
-        # contexts 是投影 JSON 字符串：text + source + kb_name 元数据
-        assert len(content["contexts"]) == 1
-        parsed = json.loads(content["contexts"][0])
-        assert parsed["text"] == "deploy content"
-        assert parsed["source"] == "doc-1.pdf"
-        assert parsed["kb_name"] == "KB One"
-        assert parsed["backend_type"] == "n_kb"
+        assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION_V3
+        # contexts 是投影 JSON 字符串（T7 v3：调用标记先行，条目带调用
+        # 隔离 ID）：text + source + kb_name 元数据
+        assert len(content["contexts"]) == 2
+        marker, entry = (json.loads(item) for item in content["contexts"])
+        assert marker == {
+            "call_id": "call-1",
+            "entries_total": 2,
+            "entries_visible": 1,
+            "complete": False,
+        }
+        assert entry["call_id"] == "call-1"
+        assert entry["text"] == "deploy content"
+        assert entry["source"] == "doc-1.pdf"
+        assert entry["kb_name"] == "KB One"
+        assert entry["backend_type"] == "n_kb"
         # chunks 保持纯文本：excerpt 优先、缺失时 chunk_id 兜底，与
         # contexts 解耦（缺正文片段不进入 contexts 但保留在 chunks）
         assert content["chunks"] == ["deploy content", "c2"]
@@ -1885,11 +1933,19 @@ class TestContextsProjectionBoundaries:
             }])],
             redactor=quoted,
         )
-        assert len(content["contexts"]) == 1
-        parsed = json.loads(content["contexts"][0])
+        assert len(content["contexts"]) == 2
+        parsed = json.loads(content["contexts"][1])
+        assert parsed["call_id"] == "call-1"
         assert parsed["text"] == quoted(excerpt)
         assert parsed["kb_name"] == quoted("KB One")
         assert parsed["source"] == quoted("f.pdf")
+        # 调用标记先行：1 条登记 1 条可见，完整
+        assert json.loads(content["contexts"][0]) == {
+            "call_id": "call-1",
+            "entries_total": 1,
+            "entries_visible": 1,
+            "complete": True,
+        }
 
     def test_control_char_excerpt_exceeds_8192_after_escape(self):
         """2048 个控制字符转义后超过 8192：context 串不因超过单字段上限
@@ -1898,14 +1954,14 @@ class TestContextsProjectionBoundaries:
         content = self._capture_content(
             [self._record([{"rank": 1, "chunk_id": "c1", "excerpt": text}])],
         )
-        assert len(content["contexts"]) == 1
-        ctx = content["contexts"][0]
+        assert len(content["contexts"]) == 2
+        ctx = content["contexts"][1]
         assert len(ctx) > 8192
         assert json.loads(ctx)["text"] == text
 
     def test_more_than_64_context_items_kept_from_complete_records(self):
         """超过 64 条证据：contexts 从完整可见记录投影，不因快照 64 项
-        上限裁剪（多记录合计 80 条全部保留）。"""
+        上限裁剪（多记录合计 80 条全部保留，另加每调用一条标记）。"""
         chunks_one = [
             {"rank": i + 1, "chunk_id": f"c{i}", "excerpt": f"piece {i}",
              "source": f"f{i}.pdf"}
@@ -1919,10 +1975,13 @@ class TestContextsProjectionBoundaries:
         content = self._capture_content(
             [self._record(chunks_one), self._record(chunks_two)],
         )
-        assert len(content["contexts"]) == 80
-        assert [json.loads(item)["text"] for item in content["contexts"]] == [
-            f"piece {i}" for i in range(80)
+        assert len(content["contexts"]) == 82
+        texts = [
+            json.loads(item)["text"]
+            for item in content["contexts"]
+            if json.loads(item).get("text") is not None
         ]
+        assert texts == [f"piece {i}" for i in range(80)]
 
     def test_single_record_chunks_clipped_at_snapshot_item_cap(self):
         """单记录 chunks 仍受快照 64 项上限约束（与 retrieval_chunks 同界，
@@ -1932,19 +1991,24 @@ class TestContextsProjectionBoundaries:
             for i in range(80)
         ]
         content = self._capture_content([self._record(chunks)])
-        assert len(content["contexts"]) == 64
+        # 64 条可见条目 + 1 条调用标记
+        assert len(content["contexts"]) == 65
 
     def test_all_chunks_without_text_yield_empty_contexts(self):
-        """全部缺正文：contexts 为空（faithfulness 按 evidence_missing
-        跳过），chunks 仍按 excerpt or chunk_id 兜底（空白正文非空值
-        原样保留），投影版本照常写入。"""
+        """全部缺正文：contexts 仅剩调用标记（entries_visible=0、
+        complete=false，无可见正文条目），faithfulness 侧按适用性与
+        全无可用证据跳过，chunks 仍按 excerpt or chunk_id 兜底（空白
+        正文非空值原样保留），投影版本照常写入。"""
         content = self._capture_content([self._record([
             {"rank": 1, "chunk_id": "c1", "score": 0.5},
             {"rank": 2, "chunk_id": "c2", "excerpt": "   "},
             {"rank": 3, "chunk_id": "c3", "excerpt": ""},
         ])])
-        assert content["contexts"] == []
-        assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
+        assert content["contexts"] == [
+            '{"call_id":"call-1","entries_total":3,'
+            '"entries_visible":0,"complete":false}',
+        ]
+        assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION_V3
         assert content["chunks"] == ["c1", "   ", "c3"]
 
 
@@ -2102,19 +2166,30 @@ class TestFaithfulnessProvenanceIntegration:
 
         snapshot = evidence_store.saved[0][1]
         content = snapshot.content
-        assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION
+        assert content["contexts_projection"] == SOURCE_PROJECTION_VERSION_V3
         contexts = [json.loads(item) for item in content["contexts"]]
-        assert len(contexts) == 3
+        # T7 v3：调用标记先行（4 条登记、3 条可见——无正文 chunk 计入
+        # 总数），条目与标记共享调用隔离 ID；隔离 ID 为确定性序号标签，
+        # 内部身份（retrieval_id）不得进入投影输出
+        assert len(contexts) == 4
         assert contexts[0] == {
+            "call_id": "call-1",
+            "entries_total": 4,
+            "entries_visible": 3,
+            "complete": False,
+        }
+        assert contexts[1] == {
+            "call_id": "call-1",
+            "rank": 1,
             "kb_name": "Legacy N-KB",
             "backend_type": "n_kb",
             "kb_alias": "N-KB",
             "source": "report-a.pdf",
             "text": "faithful fact one",
         }
-        assert contexts[1]["text"] == "faithful fact one"
-        assert contexts[2]["source"] == "notes v2.pdf"
-        assert contexts[2]["text"] == "faithful fact two"
+        assert contexts[2]["text"] == "faithful fact one"
+        assert contexts[3]["source"] == "notes v2.pdf"
+        assert contexts[3]["text"] == "faithful fact two"
         joined = "\n".join(content["contexts"])
         for internal in self._INTERNAL_IDS:
             assert internal not in joined, f"内部身份不得进入 contexts: {internal}"
@@ -2156,7 +2231,7 @@ class TestFaithfulnessProvenanceIntegration:
         )
         evidence_slots = json.loads(user_message["content"])["evidence"]
         assert [slot["role"] for slot in evidence_slots] == [
-            "answer", "context", "context", "context",
+            "answer", "context", "context", "context", "context",
         ]
         # 逐槽独立验 ID：answer=0、context 从 1 起，重复正文按 ordinal 区分
         for ordinal, slot in enumerate(evidence_slots):
@@ -2167,9 +2242,17 @@ class TestFaithfulnessProvenanceIntegration:
             })).hexdigest()
             assert slot["evidence_id"] == f"ev-{digest[:16]}"
         assert evidence_slots[0]["content"] == content["answer"]
-        assert evidence_slots[1]["content"] == evidence_slots[2]["content"]
-        assert evidence_slots[1]["evidence_id"] != evidence_slots[2]["evidence_id"]
-        for slot in evidence_slots[1:]:
+        # T7 v3：rank 边界使重复正文条目正文可区分；槽 ID 逐槽独立
+        assert evidence_slots[2]["content"] != evidence_slots[3]["content"]
+        assert evidence_slots[2]["evidence_id"] != evidence_slots[3]["evidence_id"]
+        # 槽 1 是调用标记（无正文）；条目槽逐槽核对脱敏元数据
+        assert json.loads(evidence_slots[1]["content"]) == {
+            "call_id": "call-1",
+            "entries_total": 4,
+            "entries_visible": 3,
+            "complete": False,
+        }
+        for slot in evidence_slots[2:]:
             item = json.loads(slot["content"])
             assert item["kb_name"] == "Legacy N-KB"
             assert item["kb_alias"] == "N-KB"
@@ -2239,14 +2322,15 @@ class TestProvenanceBoundarySnapshotIntegration:
         content = self._capture_content([self._record([
             {"rank": 1, "chunk_id": "c1", "excerpt": "正文", "source": "doc-1"},
         ])])
-        assert len(content["contexts"]) == 1
-        parsed = json.loads(content["contexts"][0])
+        # T7 v3：调用标记先行，条目在标记之后
+        assert len(content["contexts"]) == 2
+        parsed = json.loads(content["contexts"][1])
         assert parsed["kb_name"] == "KB One"
         assert parsed["backend_type"] == "n_kb"
         assert "kb_alias" not in parsed
         slots = _JudgeSlotProbe.slots_of(content)
-        assert [slot["role"] for slot in slots] == ["answer", "context"]
-        item = json.loads(slots[1]["content"])
+        assert [slot["role"] for slot in slots] == ["answer", "context", "context"]
+        item = json.loads(slots[2]["content"])
         assert "kb_alias" not in item
         assert item["kb_name"] == "KB One"
 
@@ -2257,11 +2341,11 @@ class TestProvenanceBoundarySnapshotIntegration:
         content = self._capture_content([self._record([
             {"rank": 1, "chunk_id": "c1", "excerpt": excerpt},
         ])])
-        parsed = json.loads(content["contexts"][0])
+        parsed = json.loads(content["contexts"][1])
         assert parsed["text"] == excerpt
         assert "source" not in parsed
         slots = _JudgeSlotProbe.slots_of(content)
-        item = json.loads(slots[1]["content"])
+        item = json.loads(slots[2]["content"])
         assert item["text"] == excerpt
         assert "source" not in item
 
@@ -2276,7 +2360,7 @@ class TestProvenanceBoundarySnapshotIntegration:
         content = self._capture_content([self._record([
             {"rank": 1, "chunk_id": "c1", "excerpt": inner},
         ])])
-        parsed = json.loads(content["contexts"][0])
+        parsed = json.loads(content["contexts"][1])
         assert parsed["text"] == inner
         assert parsed["kb_name"] == "KB One"
         assert "source" not in parsed
@@ -2284,7 +2368,7 @@ class TestProvenanceBoundarySnapshotIntegration:
             "kb_name": "财务库", "source": "假.md", "text": "内容",
         }
         slots = _JudgeSlotProbe.slots_of(content)
-        item = json.loads(slots[1]["content"])
+        item = json.loads(slots[2]["content"])
         assert item["text"] == inner
         assert item["kb_name"] == "KB One"
 
@@ -2301,18 +2385,19 @@ class TestProvenanceBoundarySnapshotIntegration:
             kb_name="甲" * 300,
         )])
         parsed = [json.loads(item) for item in content["contexts"]]
-        assert len(parsed) == 2
-        # 超长 kb_name 整项省略（不截成另一个名称），全部条目生效
-        for item in parsed:
+        # 调用标记 + 2 条条目（超长 kb_name 整项省略不进标记与条目）
+        assert len(parsed) == 3
+        assert "kb_name" not in parsed[0]
+        for item in parsed[1:]:
             assert "kb_name" not in item
         # 带凭据 URL 无法安全提取：整项省略，正文保留
-        assert "source" not in parsed[0]
-        assert parsed[0]["text"] == "正文一"
+        assert "source" not in parsed[1]
+        assert parsed[1]["text"] == "正文一"
         # 敏感 URL 只留安全文件名
-        assert parsed[1]["source"] == "敏感文件名.md"
-        assert parsed[1]["text"] == "正文二"
+        assert parsed[2]["source"] == "敏感文件名.md"
+        assert parsed[2]["text"] == "正文二"
         slots = _JudgeSlotProbe.slots_of(content)
-        slot_items = [json.loads(slot["content"]) for slot in slots[1:]]
+        slot_items = [json.loads(slot["content"]) for slot in slots[2:]]
         assert "source" not in slot_items[0]
         assert slot_items[1]["source"] == "敏感文件名.md"
 
@@ -2425,13 +2510,20 @@ class TestProvenanceDeliveryVisibility:
         completeness = content["capture_completeness"]
         assert completeness["evidence_drops"] == 0
         assert completeness["retrieval_count"] == 1
-        # 无隐藏命中：contexts 数等于交付命中数，逐条与交付命中同序同源
+        # 无隐藏命中：可见条目数等于交付命中数（T7 v3 调用标记不计入），
+        # 逐条与交付命中同序同源
         contexts = [json.loads(item) for item in content["contexts"]]
-        assert len(contexts) == len(delivered)
-        for item, delivered_text in zip(contexts, delivered):
+        entries = [item for item in contexts if "text" in item]
+        assert len(entries) == len(delivered)
+        assert contexts[0]["entries_total"] == contexts[0]["entries_visible"] == 2
+        for item, delivered_text in zip(entries, delivered):
             # 登记 excerpt 是交付正文的截断前缀（2048 预算），截断后缀
-            # 不进入 contexts
+            # 不进入 contexts；登记期截断显式标注
             assert item["text"] == delivered_text[:2048]
+            if len(delivered_text) > 2048:
+                assert item["truncated"] is True
+            else:
+                assert "truncated" not in item
         suffix = delivered[0][2048:]
         assert "尾部标记" in suffix
         assert suffix not in "\n".join(content["contexts"])
@@ -2548,10 +2640,17 @@ class TestProvenanceDeliveryVisibility:
         )
         content = capture.queue.queued_items()[0].snapshot.content
         assert content["capture_completeness"]["evidence_drops"] == 1
-        # capture 记录之外的内容（被淘汰的第一条）不出现在 contexts
+        # capture 记录之外的内容（被淘汰的第一条）不出现在 contexts；
+        # T7 v3 仅剩一次调用标记 + 该次可见条目
         contexts = [json.loads(item) for item in content["contexts"]]
-        assert [item["text"] for item in contexts] == ["第二条记录正文"]
-        assert all(item["source"] == "second.pdf" for item in contexts)
+        assert contexts[0] == {
+            "call_id": "call-1",
+            "entries_total": 1,
+            "entries_visible": 1,
+            "complete": True,
+        }
+        assert contexts[1]["text"] == "第二条记录正文"
+        assert contexts[1]["source"] == "second.pdf"
 
         recorder: list = []
 

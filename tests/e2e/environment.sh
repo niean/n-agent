@@ -79,7 +79,7 @@ print(":".join(str(Path(p).resolve()) for p in paths))
   # Never trust a rebuild marker inherited from outside this environment.
   export N_AGENT_E2E_REBUILT=0
   case "$(basename "$script")" in
-    run.sh|conversations.sh) ;; # These entry points rebuild after validating args.
+    run.sh|conversations.sh|evaluation_reconciliation.sh) ;; # These entry points rebuild after validating args.
     *) (cd "$root/docker" && bash ./restart.sh)
        export N_AGENT_E2E_REBUILT=1 ;;
   esac

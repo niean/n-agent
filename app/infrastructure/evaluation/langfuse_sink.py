@@ -11,11 +11,15 @@
   traceId+observationId、session 评分仅 sessionId、comment 先脱敏再限制
   2000 UTF-8 字节并附 result_id 与定义 hash 的短关联说明；POST body 永不
   伪造 source（source 由 Langfuse 决定，API 写入应显示 API）。
-- ``GET /api/public/v3/scores?id={id}``：有界回读核验（4.76.0 events_only
-  无 GET-by-id 路由，改用 v3 列表按 id 过滤）；空列表返回 None（Score 可
-  先于 Trace 到达，等待关联由调度器有界重试）。v3 条目仅含 id/name/
-  value/dataType 等字段（无目标与 configId），核验降级为 id/name/
-  dataType/value 匹配，目标一致性由 external_id 的 UUIDv5 确定性保证。
+- ``GET /api/public/v3/scores?id={id}&fields=details,subject``：有界分页回读核验（4.76.0
+  events_only 无 GET-by-id 路由，改用 v3 列表按 id 过滤并按游标读至
+  结束）；空列表返回 None（Score 可先于 Trace 到达，等待关联由调度器
+  有界重试）。details 提供 configId，subject 提供目标身份；
+  分页游标重复视为回读失败，
+  页间重叠按远端记录身份去重；核验由 ``verify_detailed`` 结构化执行
+  （缺绑定字段 unverifiable 严格失败、同外部 ID 多条独立记录
+  duplicate、错绑 mismatch），``verify`` 布尔四字段匹配仅为端口兼容
+  保留。
 - ``DELETE /api/public/scores/{id}``：外部删除端（Domain ``ExternalDeleter``
   端口，spec 14 删除传播）；202（4.76.0 异步受理）/204 -> "deleted"、
   404 -> "not_found"，可重试/冲突异常按既有分类（删除编排捕获后任务退避，
@@ -79,9 +83,9 @@ COMMENT_MAX_BYTES: int = 2000
 
 # 固定 4.76.0 API 路径。events_only 模式：Score 创建走经典 POST
 # /api/public/scores（仍开放），回读无 GET-by-id 路由，改用 v3 列表
-# 路由按 id 过滤（条目仅含 id/name/value/dataType 等字段，不含
-# traceId/observationId/sessionId/configId）；删除走经典
-# DELETE /api/public/scores/{id}（202 异步受理）。
+# 路由按 id 过滤分页读至结束（条目含 traceId/observationId/sessionId/
+# configId 等绑定字段）；删除走经典 DELETE /api/public/scores/{id}
+# （202 异步受理）。
 _SCORES_PATH = "/api/public/scores"
 _SCORES_V3_PATH = "/api/public/v3/scores"
 _SCORE_CONFIGS_PATH = "/api/public/score-configs"
@@ -429,80 +433,185 @@ class LangfuseScoreSink:
         return external_id
 
     async def read_back(self, external_id: str) -> Mapping[str, Any] | None:
-        """按 external_id 回读 Score（4.76.0 events_only 合同）：v3 列表
-        路由按 id 过滤，空列表 -> None（Score 先于 Trace 到达的有界等待
-        由调度器重试），429/5xx/网络 -> 可重试异常，路由级 404/其他 4xx
-        -> 冲突异常（固定 4.76.0 合同下 v3 路由必须存在，缺失视为部署
-        不满足合同）。"""
+        """按 external_id 分页回读 Score（spec 决策 7 / 验收 A7）：v3 列表
+        路由按 id 过滤，显式请求 details 和 subject，按游标读至结束。
+
+        返回三态（兼容既有消费者）：
+        - 远端无记录 -> None（Score 先于 Trace 到达的有界等待由调度器
+          重试；删除传播按"不存在"收敛）；
+        - 恰一条去重后记录 -> 该记录 dict（兼容旧四字段核验）；
+        - 多条独立记录 -> ``{"records": [...], "readback_failed": False}``
+          （duplicate 判定交给核验，不在回读阶段丢弃证据）；
+        - 分页游标重复（远端翻页不推进）-> ``{"readback_failed": True,
+          "records": [...]}``（回读失败，不据部分数据下结论）。
+
+        页间重叠按远端记录身份（id + 绑定 + 名称/类型/值字段的 canonical
+        JSON）去重：重叠页不产生 duplicate，也不掩盖真实多条独立记录。
+        429/5xx/网络 -> 可重试异常，路由级 4xx -> 冲突异常（同既有
+        分类）。"""
         client = self._ensure_client()
-        try:
-            response = await client.get(
-                _SCORES_V3_PATH, params={"id": external_id}
-            )
-        except httpx.TimeoutException as exc:
-            raise ScoreDeliveryRetryableError(
-                f"Langfuse Score 回读超时: {exc}", error_type="timeout"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise ScoreDeliveryRetryableError(
-                f"Langfuse Score 回读网络错误: {exc}", error_type="network"
-            ) from exc
-        if response.status_code == 429:
-            raise ScoreDeliveryRetryableError(
-                "Langfuse Score 回读限流（HTTP 429）", error_type="rate_limit"
-            )
-        if not 200 <= response.status_code < 300:
-            if response.status_code in (401, 403):
-                raise ScoreDeliveryConflictError(
-                    f"Langfuse Score 回读认证/授权失败（HTTP "
-                    f"{response.status_code}）",
-                    error_type="auth",
+        records: list[dict[str, Any]] = []
+        seen_tokens: set[tuple[str, str]] = set()
+        token: tuple[str, str] | None = ("page", "1")
+        readback_failed = False
+        while token is not None:
+            if token in seen_tokens or len(seen_tokens) >= self._READBACK_MAX_PAGES:
+                # 重复游标 / 页数超界：远端翻页不推进或异常膨胀，继续
+                # 只会死循环——按回读失败处理，不据部分数据下结论
+                # （spec 决策 7）
+                readback_failed = True
+                break
+            seen_tokens.add(token)
+            params: dict[str, Any] = {"id": external_id, "fields": "details,subject"}
+            if token != ("page", "1"):
+                key, value = token
+                params[key] = value
+            try:
+                response = await client.get(_SCORES_V3_PATH, params=params)
+            except httpx.TimeoutException as exc:
+                raise ScoreDeliveryRetryableError(
+                    f"Langfuse Score 回读超时: {exc}", error_type="timeout"
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise ScoreDeliveryRetryableError(
+                    f"Langfuse Score 回读网络错误: {exc}", error_type="network"
+                ) from exc
+            if response.status_code == 429:
+                raise ScoreDeliveryRetryableError(
+                    "Langfuse Score 回读限流（HTTP 429）", error_type="rate_limit"
                 )
-            if 400 <= response.status_code < 500:
-                # 含路由级 404：4.76.0 合同下 v3 回读路由缺失
-                raise ScoreDeliveryConflictError(
-                    "Langfuse Score 回读被拒绝（HTTP "
-                    f"{response.status_code}）"
+            if not 200 <= response.status_code < 300:
+                if response.status_code in (401, 403):
+                    raise ScoreDeliveryConflictError(
+                        f"Langfuse Score 回读认证/授权失败（HTTP "
+                        f"{response.status_code}）",
+                        error_type="auth",
+                    )
+                if 400 <= response.status_code < 500:
+                    # 含路由级 404：4.76.0 合同下 v3 回读路由缺失
+                    raise ScoreDeliveryConflictError(
+                        "Langfuse Score 回读被拒绝（HTTP "
+                        f"{response.status_code}）"
+                    )
+                raise ScoreDeliveryRetryableError(
+                    f"Langfuse Score 回读 HTTP 错误: {response.status_code}",
+                    error_type="network",
                 )
-            raise ScoreDeliveryRetryableError(
-                f"Langfuse Score 回读 HTTP 错误: {response.status_code}",
-                error_type="network",
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise ScoreDeliveryConflictError(
+                    f"Langfuse Score 回读不是 JSON: {exc}"
+                ) from exc
+            if not isinstance(body, dict) or not isinstance(
+                body.get("data"), list
+            ):
+                raise ScoreDeliveryConflictError(
+                    "Langfuse Score 回读必须是 {data: [...] } 列表形态"
+                )
+            records.extend(
+                self._normalize_readback_subject(item)
+                for item in body["data"] if isinstance(item, dict)
             )
-        try:
-            body = response.json()
-        except ValueError as exc:
-            raise ScoreDeliveryConflictError(
-                f"Langfuse Score 回读不是 JSON: {exc}"
-            ) from exc
-        if not isinstance(body, dict) or not isinstance(
-            body.get("data"), list
-        ):
-            raise ScoreDeliveryConflictError(
-                "Langfuse Score 回读必须是 {data: [...] } 列表形态"
-            )
-        data = body["data"]
-        if not data:
+            token = self._next_readback_page_token(body)
+        unique = self._dedupe_readback_records(records)
+        if readback_failed:
+            return {"readback_failed": True, "records": unique}
+        if not unique:
             return None
-        item = data[0]
-        if not isinstance(item, dict):
-            raise ScoreDeliveryConflictError(
-                "Langfuse Score 回读条目必须是对象"
-            )
-        return item
+        if len(unique) == 1:
+            return unique[0]
+        return {"records": unique, "readback_failed": False}
+
+    @staticmethod
+    def _normalize_readback_subject(record: dict[str, Any]) -> dict[str, Any]:
+        """将 v3 subject 转成与冻结写入载荷相同的绑定字段。"""
+        if "subject" not in record:
+            return record
+        subject = record["subject"]
+        normalized = {
+            key: value for key, value in record.items()
+            if key not in ("traceId", "observationId", "sessionId")
+        }
+        if isinstance(subject, Mapping):
+            if subject.get("kind") == "observation":
+                normalized["traceId"] = subject.get("traceId")
+                normalized["observationId"] = subject.get("id")
+            elif subject.get("kind") == "session":
+                normalized["sessionId"] = subject.get("id")
+        return normalized
+
+    @staticmethod
+    def _next_readback_page_token(
+        body: Mapping[str, Any],
+    ) -> tuple[str, str] | None:
+        """推进 v3 游标，兼容已有页码响应。"""
+        meta = body.get("meta")
+        if not isinstance(meta, Mapping):
+            return None
+        if "cursor" in meta:
+            cursor = meta["cursor"]
+            return ("cursor", cursor) if isinstance(cursor, str) and cursor else None
+        next_page = meta.get("nextPage")
+        if next_page is not None and str(next_page) != "":
+            return "page", str(next_page)
+        page = meta.get("page")
+        total_pages = meta.get("totalPages")
+        if (
+            isinstance(page, int)
+            and not isinstance(page, bool)
+            and isinstance(total_pages, int)
+            and not isinstance(total_pages, bool)
+            and page < total_pages
+        ):
+            return "page", str(page + 1)
+        return None
+
+    _READBACK_IDENTITY_KEYS: tuple[str, ...] = (
+        "id",
+        "traceId",
+        "observationId",
+        "sessionId",
+        "configId",
+        "name",
+        "dataType",
+        "value",
+    )
+
+    @classmethod
+    def _readback_record_identity(cls, record: Mapping[str, Any]) -> bytes:
+        """远端记录身份（canonical JSON）：页间重叠去重的锚点。"""
+        return canonical_json_bytes(
+            {key: record.get(key) for key in cls._READBACK_IDENTITY_KEYS}
+        )
+
+    @classmethod
+    def _dedupe_readback_records(
+        cls, records: list[Mapping[str, Any]]
+    ) -> list[Mapping[str, Any]]:
+        """按远端记录身份去重（保持首现顺序）。"""
+        unique: list[Mapping[str, Any]] = []
+        seen: set[bytes] = set()
+        for record in records:
+            identity = cls._readback_record_identity(record)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            unique.append(record)
+        return unique
 
     async def verify(
         self,
         payload: Mapping[str, Any],
         read_back: Mapping[str, Any] | None,
     ) -> bool:
-        """回读核验（spec 13，4.76.0 events_only 降级合同）：v3 条目仅含
-        id/name/value/dataType 等字段，无法回读目标（traceId/
-        observationId/sessionId）与 configId；核验降级为
-        id/name/dataType/value 匹配。目标一致性由 external_id 的 UUIDv5
-        确定性（project + result_id + projection_version，spec 11.1）保证
-        ——同 result 重投复用同 ID，不同 result 不可能同 ID。None（空
-        列表）一律 False。source 由 Langfuse 决定（API 写入应显示 API），
-        不参与匹配也不本地伪造。"""
+        """回读核验（兼容合同，保留布尔语义）：id/name/dataType/value
+        四字段匹配；read_back 为 None 一律 False。
+
+        严格绑定核验（trace/observation/session/config 与重算外部 ID，
+        spec 决策 7 / 验收 A7）由 ``verify_detailed`` 承担并返回结构化
+        原因；投递调度器显式消费 ``verify_detailed``，本方法仅为端口
+        兼容保留（消费方禁止把元组当布尔判真）。"""
         if read_back is None:
             return False
         if read_back.get("id") != payload.get("id"):
@@ -514,6 +623,133 @@ class LangfuseScoreSink:
         if read_back.get("value") != payload.get("value"):
             return False
         return True
+
+    # 结构化核验原因词表（与对账词汇对齐）：verified / missing /
+    # readback_failed / unverifiable / duplicate / mismatch
+    _REQUIRED_OBSERVATION_BINDING: tuple[str, ...] = (
+        "traceId",
+        "observationId",
+        "configId",
+    )
+    _REQUIRED_SESSION_BINDING: tuple[str, ...] = ("sessionId", "configId")
+
+    # 分页回读安全上界：id 过滤后的合法结果集远小于此；超过视为游标
+    # 异常（readback_failed），防御异常远端以新页号无限翻页
+    _READBACK_MAX_PAGES: int = 100
+
+    async def verify_detailed(
+        self,
+        payload: Mapping[str, Any],
+        read_back: Mapping[str, Any] | None,
+        *,
+        result_id: str | None = None,
+        projection_version: str | None = None,
+    ) -> tuple[bool, str]:
+        """结构化回读核验（spec 决策 7 / 验收 A7）：返回 (verified,
+        reason)，投递调度器显式解包（禁止对元组判真）。
+
+        reason 词表（与对账词汇对齐）：
+        - "verified"：完全匹配（重算外部 ID、远端 id/项目、结果身份、
+          指标版本、类型、值与目标绑定）；
+        - "missing"：回读为 None 或无记录（2xx 后暂不可见，按原策略同
+          ID 退避重试）；
+        - "readback_failed"：分页游标重复（回读未读到结束，不据部分数据
+          下结论）；
+        - "unverifiable"：远端记录缺少必核绑定字段（observation 缺
+          traceId/observationId、session 缺 sessionId、或任一缺
+          configId）——严格失败，禁止仅凭 ID 和值推断绑定正确；
+        - "duplicate"：按远端记录身份去重后同一外部 ID 对应多条独立
+          记录；
+        - "mismatch"：id/项目/结果身份/指标版本/类型/值/目标绑定任一
+          不符（错绑记 mismatch，不记重复）。
+
+        外部 ID 由冻结项目（sink 构造注入）、result_id 与投影版本重算
+        （调用方传入 delivery 冻结身份；``result_id`` 与
+        ``projection_version`` 必须成对提供，只传其一抛 ValueError；
+        两者均缺省回退 payload["id"]），与
+        远端 id 比对；payload.id 与重算值分叉同样 mismatch（冻结 payload
+        身份损坏）。observation 评分必须同时具备真实 traceId +
+        observationId（span），禁止仅凭 traceId 借父回合身份；session
+        评分的远端记录出现 trace 绑定、observation 评分出现 sessionId
+        均按错绑 mismatch。"""
+        if (result_id is None) != (projection_version is None):
+            raise ValueError(
+                "verify_detailed 的 result_id 与 projection_version 必须成对提供"
+            )
+        if read_back is None:
+            return (False, "missing")
+        if read_back.get("readback_failed"):
+            return (False, "readback_failed")
+        records = self._readback_records(read_back)
+        if not records:
+            return (False, "missing")
+        unique = self._dedupe_readback_records(records)
+        if len(unique) > 1:
+            return (False, "duplicate")
+        record = unique[0]
+        expected_id = payload.get("id")
+        if result_id is not None and projection_version is not None:
+            # 由冻结项目、result_id 与投影版本重算外部 ID（spec 决策 7）：
+            # 与远端 id 及冻结 payload 双向比对
+            expected_id = compute_external_id(
+                project=self._project,
+                result_id=result_id,
+                projection_version=projection_version,
+            )
+            if payload.get("id") != expected_id:
+                return (False, "mismatch")
+        is_session = "sessionId" in payload and "traceId" not in payload
+        required = (
+            self._REQUIRED_SESSION_BINDING
+            if is_session
+            else self._REQUIRED_OBSERVATION_BINDING
+        )
+        for field in required:
+            value = record.get(field)
+            if value is None or value == "":
+                return (False, "unverifiable")
+        if record.get("id") != expected_id:
+            return (False, "mismatch")
+        if record.get("projectId") != self._project:
+            return (False, "mismatch")
+        for field in ("name", "dataType"):
+            if record.get(field) != payload.get(field):
+                return (False, "mismatch")
+        if not self._readback_value_matches(
+            record.get("value"), payload.get("value")
+        ):
+            return (False, "mismatch")
+        for field in required:
+            if record.get(field) != payload.get(field):
+                return (False, "mismatch")
+        # 错绑到其他目标类型（observation 记录带 sessionId / session
+        # 记录带 trace 绑定）：mismatch，不记重复
+        extra_field = "traceId" if is_session else "sessionId"
+        if record.get(extra_field):
+            return (False, "mismatch")
+        return (True, "verified")
+
+    @staticmethod
+    def _readback_records(read_back: Mapping[str, Any]) -> list[Any]:
+        """核验输入归一：分页回读的 ``{"records": [...]}`` 形态取列表
+        （仅保留对象条目）；单条记录 dict 直接作为单记录输入（兼容
+        形状）。"""
+        records = read_back.get("records")
+        if isinstance(records, list):
+            return [item for item in records if isinstance(item, Mapping)]
+        return [read_back]
+
+    @staticmethod
+    def _readback_value_matches(remote: Any, local: Any) -> bool:
+        """值匹配：数值不区分 int/float（远端 0 与本地 0.0 语义相同），
+        其余严格相等。bool 在 Python 中与数值相等比较（True == 1），而
+        BOOLEAN payload 本地恒为 int 0/1（``_convert_value`` 转换）且
+        dataType 已单独核对，故布尔/数值相等比较不产生跨类型误判。"""
+        if isinstance(remote, bool) or isinstance(local, bool):
+            return remote == local
+        if isinstance(remote, (int, float)) and isinstance(local, (int, float)):
+            return float(remote) == float(local)
+        return remote == local
 
     async def delete_external(self, external_id: str) -> str:
         """删除外部 Score（Domain ``ExternalDeleter`` 端口，spec 14）。

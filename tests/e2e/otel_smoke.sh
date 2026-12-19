@@ -22,7 +22,9 @@ PROM_POLL_ATTEMPTS=60
 HEALTH_ATTEMPTS=90
 
 RUN_TAG="otel-smoke-$(date +%s)-$$"
-REPORT_DIR="$REPO_ROOT/locals/e2e-reports/$RUN_TAG"
+# 报告目录统一新命名（UTC+8 时间戳 + 6 位随机后缀）；run.sh 编排时嵌套进
+# N_AGENT_E2E_REPORT_DIR 指向的单次运行目录，独立运行落报告根。
+REPORT_DIR="${N_AGENT_E2E_REPORT_DIR:-$REPO_ROOT/locals/e2e-reports}/otel-smoke-$(bash "$SCRIPT_DIR/new_run_id.sh")"
 TRACE_PAGE_URL=""
 # Credential-format sentinel: sanitized detail text is allowed, credentials are not.
 SENTINEL="E2EOTELSENTINEL-$(date +%s)-$$"
@@ -716,7 +718,7 @@ check_execution_summaries() {
 run_otel_checks() {
   local t_turn t_fail t_cancel
 
-  report_case begin good
+  report_case begin good "$SESSION_GOOD"
   install_tempo_parser
   echo "[otel-smoke] Section 0: self-check preflight"
   http GET "$BASE_URL/chat/observations/otel"
@@ -876,7 +878,7 @@ PY
   report_case pass good
 
   echo "[otel-smoke] Section 7: failure turn (forced provider 500)"
-  report_case begin fail
+  report_case begin fail "$SESSION_FAIL"
   create_session "$SESSION_FAIL"
   local base_err_dur
   base_err_dur="$(prom_sum "sum(gen_ai_client_inference_duration_seconds_count{$(instance_label),error_type!=''})")"
@@ -896,7 +898,7 @@ PY
   report_case pass fail
 
   echo "[otel-smoke] Section 8: disconnect/cancel turn (span closes with the run)"
-  report_case begin cancel
+  report_case begin cancel "$SESSION_CANCEL"
   create_session "$SESSION_CANCEL"
   t_cancel="$(utc_now)"
   # disconnect immediately: the detached run must still finish and close
@@ -925,9 +927,13 @@ cleanup() {
   fi
   restore_provider
   stop_fake_llm
-  for session in "$SESSION_GOOD" "$SESSION_FAIL" "$SESSION_CANCEL"; do
-    delete_session "$session"
-  done
+  # N_AGENT_E2E_KEEP=1: 保留本次探针测试会话（otel-smoke-good/fail/cancel-*）
+  # 及其对应资源，跳过会话删除。
+  if [ "${N_AGENT_E2E_KEEP:-0}" != "1" ]; then
+    for session in "$SESSION_GOOD" "$SESSION_FAIL" "$SESSION_CANCEL"; do
+      delete_session "$session"
+    done
+  fi
   rm -rf "$TMP_DIR" 2>/dev/null || true
   set -e
   return "$result"

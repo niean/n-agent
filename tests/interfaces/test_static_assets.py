@@ -2149,16 +2149,25 @@ def test_evaluation_table_action_cells_use_row_actions():
 def test_evaluation_pagination_and_annotation_filter_static_contract():
     """plan-261115：统一分页与人工标注筛选的静态合同。
     共享 LIST_PAGE_SIZE/pagerBar 双模式；annotations 状态/原因筛选统一为
-    原生 select（selectControl + .select-control）同一筛选行，低分阈值固定
-    0.5 不暴露配置，header 不再展示导出范围备注；review 保留
-    focusableChoiceGroup/aria-pressed；每页数量禁止回退 50 字面量。"""
+    可搜索 combobox 下拉（20261220 规范：评估域筛选下拉必须允许输入文字
+    搜索选项，严禁仅选择；原生 select 仅保留表单类提交值输入）同一筛选
+    行，低分阈值固定 0.5 不暴露配置，header 不再展示导出范围备注；review
+    保留 focusableChoiceGroup/aria-pressed；每页数量禁止回退 50 字面量。"""
     body = (STATIC_DIR / 'evaluation.js').read_text()
     assert 'const LIST_PAGE_SIZE = 20;' in body, '统一每页数量常量缺失'
     assert 'function pagerBar(' in body, '共享分页组件 pagerBar 缺失'
     assert 'function slicePage(' in body, 'slice 模式分页 helper 缺失'
-    # 人工标注两组筛选改为同 filterBar 一行的原生 select 下拉
-    assert "selectControl('annotation_state'" in body, '标注状态筛选须为 selectControl 下拉'
-    assert "selectControl('annotation_reason'" in body, '标注原因筛选须为 selectControl 下拉'
+    # 评估域全部筛选下拉统一走 searchSelectControl 可搜索 combobox，
+    # 严禁筛选用途回退仅选择的原生 select
+    for filter_name in (
+        'results_target_kind', 'results_provenance', 'results_status',
+        'results_experiment_id', 'results_score_filter',
+        'evaluator_target_kind_filter', 'evaluator_method_filter',
+        'annotation_state', 'annotation_reason',
+    ):
+        assert f"searchSelectControl('{filter_name}'" in body, (
+            f'{filter_name} 筛选须为可搜索 combobox（searchSelectControl）'
+        )
     assert "function checkboxGroup(" not in body, 'checkbox 单选组 helper 已移除，不得残留'
     assert 'annotation_threshold' not in body, '低分阈值输入已移除，固定 0.5'
     assert '导出当前页' not in body, 'header 不得再渲染导出范围备注'
@@ -2257,15 +2266,25 @@ def test_langfuse_session_link_single_source_and_otel_link_font_contract():
 
 
 def test_evaluation_filter_controls_use_normal_font_size(tmp_path):
-    """评估筛选区 input/select（含 placeholder）必须显式声明普通正文字号
-    token：全局 button,input,textarea,select { font: inherit } 使控件继承
-    body 16px，实测比 13px 面板正文大一圈（P094 同根因，第三次复发模式）。"""
+    """评估筛选区 input/select（含 placeholder）与会话搜索下拉 combobox 必须
+    显式声明普通正文字号 token：全局 button,input,textarea,select { font:
+    inherit } 使控件继承 body 16px，实测比 13px 面板正文大一圈（P094 同根
+    因，第三次复发模式）。会话搜索下拉选项/占位提示同样显式声明字号。"""
     client = _client(tmp_path)
     css = client.get('/static/styles.css').text
-    for selector in ('.evaluations-filter__item > input', '.evaluations-filter__item > select'):
+    for selector in ('.evaluations-filter__item > input', '.evaluations-filter__item > select',
+                     '.evaluations-combobox > input'):
         rules = _css_rule_bodies(css, selector)
         assert rules, f'缺少筛选控件规则 {selector}'
         assert 'font-size: var(--font-size-md)' in rules[0], (
             f'{selector} 必须显式声明普通正文字号 token，禁止继承 body 16px'
         )
         assert '16px' not in rules[0]
+    option_rules = _css_rule_bodies(css, '.evaluations-combobox__option')
+    assert option_rules and 'font-size: var(--font-size-md)' in option_rules[0], (
+        '.evaluations-combobox__option 必须显式声明普通正文字号 token（P094）'
+    )
+    empty_rules = _css_rule_bodies(css, '.evaluations-combobox__empty')
+    assert empty_rules and 'font-size: var(--font-size-sm)' in empty_rules[0], (
+        '.evaluations-combobox__empty 必须显式声明辅助字号 token（P094）'
+    )

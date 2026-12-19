@@ -8,9 +8,13 @@
    claim/freeze/verified 复核、结果提交拒绝）的权威依据；
 2. 撤销与隐藏：撤销无法继续执行的 queued job；关联 result/feedback 写
    tombstone 使当前视图不再展示（不可变历史行保留）；无租约的 pending/
-   retry_wait 投递改判 unlinked（持租约在途投递由门禁收敛）；
+   retry_wait 投递改判 unlinked（持租约在途投递由门禁收敛）；会话删除
+   时按 origin_session_id 反查关闭 open 任务关联（关闭后迟到终态事件
+   不重建：notify 丢弃、扫描不可见、写回被 tombstone 门禁拒绝）；
 3. 内容清除：purge 关联证据快照正文（内容寻址文件被其他未删主体引用时
-   跳过文件删除、仅清引用行），生成不含正文的 tombstone；
+   跳过文件删除、仅清引用行），生成不含正文的 tombstone；并按快照
+   images 块的受控引用立即释放图片副本（T9；单副本销毁失败计数
+   image_release_failed 并报告，TTL sweep 兜底）；
 4. 外部删除：按投递冻结时预登记的全部 external_id 登记持久删除任务
    （deletion_tasks），由 ``run_external_deletions_once`` / ``start`` 按
    spec 14 顺序执行——先禁止新发送（disable_sink，携带 SWEEP_DISABLE_
@@ -28,12 +32,20 @@
 
 依赖全部鸭子类型（Application 层禁止 import app.infrastructure）：
 - ``store``：SQLiteEvaluationStore 形状的评估账本端口（tombstone/任务/
-  级联查询/撤销/purge 引用清除）；
+  级联查询/撤销/purge 引用清除/task-link 关闭）；
 - ``evidence_store``：可选，需 ``purge_snapshot(snapshot_ref) -> bool``；
+  提供 ``load_snapshot(snapshot_ref)`` 时可反查快照 images 块以释放
+  图片受控副本（T9）；
 - ``external_deleters``：sink 名 -> 外部删除端（``delete_external`` 返回
   "deleted"/"not_found"/"unknown"，``read_back`` 返回 Mapping 或 None）；
 - ``delivery_worker``：可选投递出口闸（``disable_sink``/``enable_sink``/
-  ``wait_inflight``）。
+  ``wait_inflight``）；
+- ``image_store``：可选图片副本存储（``release(copy_id)``，鸭子类型
+  EvaluationImageStore）——删除传播立即释放关联受控副本（T9）。
+  注意 ``release`` 仅支持同步调用（24 项质量复审 #3）：删除传播路径
+  直接调用 ``release(copy_id)``，不得注入 async-only 释放端；worker
+  侧的早期释放端口（EvaluationWorker ``image_copy_releaser``）则接受
+  sync 或 awaitable 两者。
 """
 from __future__ import annotations
 
@@ -105,6 +117,7 @@ class EvaluationDeletionService:
         external_deleters: Mapping[str, ExternalDeleter] | None = None,
         delivery_worker: DeliveryGate | None = None,
         scenario_resource_ledger: Any = None,
+        image_store: Any = None,
         clock: Callable[[], datetime] | None = None,
         converge_wait_seconds: float = DEFAULT_CONVERGE_WAIT_SECONDS,
         deletion_retry_delay_seconds: float = (
@@ -121,6 +134,10 @@ class EvaluationDeletionService:
         # plan T4：场景资源账本（可选）。用户删除优先（spec 6.2）——
         # 源会话/文档删除时同步撤销场景资源保留期并立即清理证据
         self._scenario_resource_ledger = scenario_resource_ledger
+        # T9（spec-261216）：图片副本存储（鸭子类型 EvaluationImageStore，
+        # 需 release(copy_id)）。会话/文档删除时立即释放关联样本快照
+        # 引用的受控副本；未注入时跳过副本释放（TTL sweep 兜底）。
+        self._image_store = image_store
         self._clock = clock or (
             lambda: datetime.now(timezone.utc)
         )
@@ -209,6 +226,14 @@ class EvaluationDeletionService:
                 if flag and payload["subject_kind"] == "result"
             )
         )
+        # T9（spec-261216）：关闭该会话名下的 open 任务关联（按
+        # origin_session_id 反查）。关闭后迟到终态事件不重建：notify 对
+        # 非 pending 关联天然丢弃并计数，终态扫描不再看到 closed 关联，
+        # 迟到写回被 tombstone 门禁拒绝。单条隔离：close 失败进 errors，
+        # 重试删除事件幂等补齐。
+        report["task_links_closed"] = await self._close_session_task_links(
+            session_id, report
+        )
         # plan T4：场景资源撤销（用户删除优先，保留期立即失效）
         report["scenario_resources"] = await self._revoke_scenario_resources(
             "session", session_id
@@ -218,6 +243,152 @@ class EvaluationDeletionService:
             "subject_id": session_id,
             **report,
         }
+
+    async def _close_session_task_links(
+        self, session_id: str, report: dict[str, Any],
+    ) -> list[str]:
+        """关闭源会话名下的 open 任务关联，返回实际关闭的 task_id。
+
+        只按 origin_session_id 反查（关联创建时冻结的受信会话身份），
+        禁遍历任务库重准入；close_task_link 幂等（并发删除事件/与终态
+        服务的关闭竞争安全），store 故障隔离进 report["errors"]。"""
+        closed: list[str] = []
+        try:
+            links = await self._store.list_open_task_links()
+        except Exception as exc:
+            logger.warning(
+                "evaluation task link listing failed during deletion: %s",
+                exc,
+            )
+            report["errors"].append(
+                {"stage": "task_links", "error": repr(exc)}
+            )
+            return closed
+        for link in links:
+            if str(link.get("origin_session_id") or "") != session_id:
+                continue
+            task_id = str(link.get("task_id") or "")
+            if not task_id:
+                continue
+            try:
+                if await self._store.close_task_link(task_id):
+                    closed.append(task_id)
+            except Exception as exc:
+                logger.warning(
+                    "evaluation task link close failed during deletion: "
+                    "task_id=%s: %s",
+                    task_id,
+                    exc,
+                )
+                report["errors"].append(
+                    {"task_id": task_id, "error": repr(exc)}
+                )
+        return closed
+
+    async def handle_task_deleted(
+        self, task_id: str, *, reason: str = ""
+    ) -> Mapping[str, Any]:
+        """任务删除传播（T9，spec 92：任务删除传播到派生记录、待处理
+        作业及已投递分数）。
+
+        tombstone 先行（终态评估身份两处投影一并落库）：agent_run
+        ``task:{task_id}``（终态样本 target subject）与 agent_run
+        ``{task_id}``（终态 evidence_target 在 parent_run_id 缺省时的
+        投影）——迟到终态写回（新样本提交）被 store 门禁拒绝。随后：
+
+        1. 反查派生样本（target subject = task:{task_id}）走既有
+           ``_cascade_samples`` 机器：撤销 queued job、result/feedback
+           tombstone、按已预登记 external_id 登记远端分数删除任务、
+           无租约投递改判 unlinked、purge 证据正文并立即释放图片副本；
+        2. 关闭 open 任务关联（幂等；并发删除事件与终态服务的关闭竞争
+           安全）。关闭后迟到终态事件不重建（notify 丢弃、扫描不可见）。
+
+        会话样本不受任务删除影响（反向方向由 handle_session_deleted
+        覆盖）。"""
+        task_subject = f"task:{task_id}"
+        delete_reason = reason or "task_deleted"
+        await self._store.record_deletion_tombstones_batch(
+            [
+                {
+                    "subject_kind": "agent_run",
+                    "subject_id": task_subject,
+                    "reason": delete_reason,
+                },
+                {
+                    "subject_kind": "agent_run",
+                    "subject_id": task_id,
+                    "reason": "subject_deleted",
+                },
+            ]
+        )
+        task_link_errors: list[dict[str, Any]] = []
+        sample_ids = await self._collect_task_subject_samples(
+            task_id, errors=task_link_errors
+        )
+        report = await self._cascade_samples(sample_ids)
+        if task_link_errors:
+            report["errors"].extend(task_link_errors)
+        closed: list[str] = []
+        try:
+            if await self._store.close_task_link(task_id):
+                closed.append(task_id)
+        except Exception as exc:
+            logger.warning(
+                "evaluation task link close failed during task deletion: "
+                "task_id=%s: %s",
+                task_id,
+                exc,
+            )
+            report["errors"].append(
+                {"task_id": task_id, "error": repr(exc)}
+            )
+        report["task_links_closed"] = closed
+        return {
+            "subject_kind": "task",
+            "subject_id": task_id,
+            **report,
+        }
+
+    async def _collect_task_subject_samples(
+        self,
+        task_id: str,
+        *,
+        errors: list[dict[str, Any]] | None = None,
+    ) -> list[str]:
+        """反查任务终态评估样本（经 evidence_targets 反向索引）。
+
+        终态样本的 evidence_target 是 agent_run ``parent_run_id`` 或
+        ``task_id``（T6 终态服务投影，parent_run_id 缺省回落 task_id）；
+        样本 target subject（task:{task_id}）不进 evidence_targets 索引，
+        故按两处投影反查：关联的 parent_run_id（聊天路径）+ 裸 task_id
+        （task_api 路径）。关联缺失/读取失败不阻断（裸 task_id 查询仍
+        覆盖 task_api 路径），读取故障记 warning 并隔离进 ``errors``
+        （删除报告 errors 汇总，与 _close_session_task_links 同口径）。"""
+        lookups: list[tuple[str, str, str, str | None]] = [
+            ("n-agent", "agent_run", task_id, None)
+        ]
+        try:
+            link = await self._store.get_task_link(task_id)
+        except Exception as exc:
+            link = None
+            logger.warning(
+                "evaluation task link read failed during task deletion: "
+                "task_id=%s: %s",
+                task_id,
+                exc,
+            )
+            if errors is not None:
+                errors.append(
+                    {
+                        "stage": "task_subject_samples",
+                        "task_id": task_id,
+                        "error": repr(exc),
+                    }
+                )
+        parent_run_id = str((link or {}).get("parent_run_id") or "")
+        if parent_run_id and parent_run_id != task_id:
+            lookups.append(("n-agent", "agent_run", parent_run_id, None))
+        return await self._collect_subject_samples(lookups)
 
     async def handle_document_deleted(
         self,
@@ -315,6 +486,8 @@ class EvaluationDeletionService:
             "unlinked_deliveries": 0,
             "purged_snapshots": [],
             "cleared_sample_ids": [],
+            # T9：释放的图片副本 copy_id（快照受控引用反查）
+            "released_image_copies": [],
             "errors": [],
         }
         ids = list(sample_ids)
@@ -403,6 +576,13 @@ class EvaluationDeletionService:
         snapshot_ref = sample.get("snapshot_ref") or ""
         if not snapshot_ref:
             return
+        # T9：先释放快照引用的图片受控副本（按 images 块的 eimage: 引用
+        # 反查；引用解析需要快照正文，必须在清除引用行/purge 文件之前）。
+        # 单副本释放失败由 release 内计数（image_release_failed）并向上
+        # 报告，不中断本样本其余清理（副本另有 TTL sweep 兜底）。
+        await self._release_sample_image_copies(
+            sample_id, snapshot_ref, report
+        )
         # 共享内容文件保护：同一内容寻址文件被未删除主体引用时不删文件，
         # 仅清除被删样本的引用行（其余引用行的正文可读性不受影响）。
         # 登记行（evidence_store 经 save_sample 落的 evidence:* 引用行，
@@ -437,6 +617,97 @@ class EvaluationDeletionService:
             purged = await self._evidence_store.purge_snapshot(snapshot_ref)
             if purged:
                 report["purged_snapshots"].append(snapshot_ref)
+
+    async def _release_sample_image_copies(
+        self,
+        sample_id: str,
+        snapshot_ref: str,
+        report: dict[str, Any],
+    ) -> None:
+        """释放快照 images 块引用的图片受控副本（T9）。
+
+        引用解析经 evidence_store.load_snapshot 读取快照正文（鸭子类型，
+        端口未提供 load_snapshot 时跳过——副本交由 TTL sweep 兜底）。
+        引用词表仅限 eimage:{copy_id} 受控引用（missing- 哨兵条目无副本
+        可释放）；单副本失败进 report["errors"]，不中断其余副本释放与
+        快照清理。"""
+        image_store = self._image_store
+        if image_store is None:
+            return
+        load = getattr(self._evidence_store, "load_snapshot", None)
+        if load is None:
+            return
+        try:
+            snapshot = await load(snapshot_ref)
+        except Exception as exc:
+            # 快照不可读：副本无可反查引用，交由 TTL sweep 兜底（既有
+            # 语义不变）。区分两类条件——正文已 purge 的重放事件
+            # （EvidenceNotFoundError，预期路径，debug 即可）与真实读取
+            # 故障（warning + 删除报告 image_ref_resolve_failed），绝不
+            # 完全静默。
+            if type(exc).__name__ == "EvidenceNotFoundError":
+                # 证据正文已 purge 的重放事件（infra EvidenceNotFoundError；
+                # application 层不 import Infrastructure，按异常类型名判
+                # 定）：预期路径，debug 可观测即可
+                logger.debug(
+                    "evaluation image snapshot already purged during "
+                    "deletion: sample=%s snapshot=%s",
+                    sample_id,
+                    snapshot_ref,
+                )
+                return
+            logger.warning(
+                "evaluation image reference resolve failed during "
+                "deletion: sample=%s snapshot=%s: %s",
+                sample_id,
+                snapshot_ref,
+                exc,
+            )
+            report["errors"].append(
+                {
+                    "sample_id": sample_id,
+                    "snapshot_ref": snapshot_ref,
+                    "stage": "image_ref_resolve_failed",
+                    "error": repr(exc),
+                }
+            )
+            return
+        content = getattr(snapshot, "content", None)
+        images = (
+            content.get("images")
+            if isinstance(content, Mapping) else None
+        )
+        if not isinstance(images, (list, tuple)):
+            return
+        for entry in images:
+            if not isinstance(entry, Mapping):
+                continue
+            ref = entry.get("ref")
+            if not isinstance(ref, str) or not ref.startswith("eimage:"):
+                continue
+            copy_id = ref.split(":", 1)[1]
+            if not copy_id or copy_id.startswith("missing-"):
+                continue
+            try:
+                image_store.release(copy_id)
+            except Exception as exc:
+                logger.warning(
+                    "evaluation image copy release failed during deletion: "
+                    "sample=%s copy=%s: %s",
+                    sample_id,
+                    copy_id,
+                    exc,
+                )
+                report["errors"].append(
+                    {
+                        "sample_id": sample_id,
+                        "image_copy_id": copy_id,
+                        "error": repr(exc),
+                    }
+                )
+                continue
+            if copy_id not in report["released_image_copies"]:
+                report["released_image_copies"].append(copy_id)
 
     # ------------------------------------------------------------------
     # 外部删除任务执行（先禁新发送 -> 有界收敛 -> 删除 -> 回读）

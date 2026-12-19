@@ -2589,8 +2589,8 @@ class TestDefinitionUsageStore:
         store = SQLiteEvaluationStore(str(db_path))
         assert "evaluation_definition_usage" in _table_names(db_path)
         # 当前版本完整：版本常量、迁移日志、user_version 一致
-        assert SQLiteEvaluationStore.SCHEMA_VERSION == 9
-        assert _read_user_version(db_path) == 9
+        assert SQLiteEvaluationStore.SCHEMA_VERSION == 10
+        assert _read_user_version(db_path) == 10
         with sqlite3.connect(str(db_path)) as conn:
             versions = [
                 r[0]
@@ -2605,7 +2605,7 @@ class TestDefinitionUsageStore:
                     "PRAGMA table_info(evaluation_definition_usage)"
                 ).fetchall()
             }
-        assert versions == [9]
+        assert versions == [10]
         assert columns == {
             "definition_id",
             "definition_version",
@@ -2638,7 +2638,7 @@ class TestDefinitionUsageStore:
 
         assert "evaluation_definition_usage" in _table_names(db_path)
         # 版本随 v9 重置推进
-        assert _read_user_version(db_path) == 9
+        assert _read_user_version(db_path) == 10
         # v9 重置：旧账本历史清空
         assert _count(db_path, "evaluation_samples") == 0
         assert _count(db_path, "evaluation_definitions") == 0
@@ -2882,12 +2882,12 @@ class TestDefinitionUsageStore:
         assert usage["revision"] == 1
         assert usage["updated_by"] == "registrar-1"
 
-    async def test_backfill_definition_usage_skips_human_and_existing(
+    async def test_backfill_definition_usage_syncs_latest_and_skips_human(
         self, tmp_path
     ):
         db_path = tmp_path / "evaluations.db"
         store = SQLiteEvaluationStore(str(db_path))
-        # 确定性定义，已有 usage 行（注册默认停用，后经 CAS 仍保持停用）
+        # 确定性定义已有停用 usage 行：backfill 将最新版本收敛为启用
         await store.save_definition_with_usage(
             _definition_payload(definition_id="def-auto-1", version="v1"),
             {"updated_by": "registrar-1"},
@@ -2906,36 +2906,35 @@ class TestDefinitionUsageStore:
             )
         )
 
-        inserted = await store.backfill_definition_usage(
+        changed = await store.backfill_definition_usage(
             updated_by="backfill-actor"
         )
 
-        # 本库全部确定性定义已有 usage 行、human 定义被跳过：零插入
-        assert inserted == 0
+        # 最新版本（v1）被重新启用；human 被跳过
+        assert changed == 1
+        usage = await store.get_definition_usage("def-auto-1", "v1")
+        assert usage["online_enabled"] is True
+        assert usage["revision"] == 3
+        assert usage["updated_by"] == "backfill-actor"
 
         # 新增一个无 usage 行的确定性定义：backfill 恰插入一行
         await store.save_definition(
             _definition_payload(definition_id="def-auto-2", version="v1")
         )
-        inserted = await store.backfill_definition_usage(
+        changed = await store.backfill_definition_usage(
             updated_by="backfill-actor"
         )
-        assert inserted == 1
+        assert changed == 1
         usage = await store.get_definition_usage("def-auto-2", "v1")
         assert usage["online_enabled"] is True
         assert usage["revision"] == 1
         assert usage["updated_by"] == "backfill-actor"
 
-        # 幂等：二次调用零插入
+        # 幂等：二次调用零变更
         assert (
             await store.backfill_definition_usage(updated_by="backfill-actor")
             == 0
         )
-        # 已有行（含停用行）未被触碰
-        untouched = await store.get_definition_usage("def-auto-1", "v1")
-        assert untouched["online_enabled"] is False
-        assert untouched["revision"] == 2
-        assert untouched["updated_by"] == "admin-1"
         # human 定义仍无 usage 行
         assert (
             await store.get_definition_usage("def-human", "v1") is None
@@ -3067,9 +3066,9 @@ class TestFeedbackFullThread:
         with sqlite3.connect(str(db_path)) as conn:
             rows = conn.execute(
                 "SELECT version, name FROM evaluation_schema_migrations "
-                "WHERE version = 9"
+                "WHERE version = 10"
             ).fetchall()
-        assert rows == [(9, "v9-multi-target-kind")]
+        assert rows == [(10, "v10-detail-code-task-links")]
 
     async def test_v9_reset_clears_conflict_rows_and_keeps_thread_unique_index(
         self, tmp_path
@@ -4535,8 +4534,8 @@ class TestV9SchemaReset:
         with caplog.at_level(logging.INFO, logger=_STORE_LOGGER):
             store = SQLiteEvaluationStore(str(db_path))
 
-        assert _read_user_version(db_path) == 9
-        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+        assert _read_user_version(db_path) == 10
+        assert _migration_rows(db_path) == [(10, "v10-detail-code-task-links")]
         # 历史账本数据清空
         assert _count(db_path, "evaluation_definitions") == 0
         assert _count(db_path, "evaluation_definition_usage") == 0
@@ -4582,7 +4581,7 @@ class TestV9SchemaReset:
         assert "evaluation_executions" not in _table_names(db_path)
         assert "evaluation_scenario_resources" not in _table_names(db_path)
         assert "evaluation_scenario_source_refs" not in _table_names(db_path)
-        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+        assert _migration_rows(db_path) == [(10, "v10-detail-code-task-links")]
 
         # 子适配器复用自身 DDL 恢复表并重新占号
         SQLiteExecutionStore(str(db_path))
@@ -4604,8 +4603,8 @@ class TestV9SchemaReset:
         db_path = tmp_path / "evaluations.db"
         with caplog.at_level(logging.INFO, logger=_STORE_LOGGER):
             SQLiteEvaluationStore(str(db_path))
-        assert _read_user_version(db_path) == 9
-        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+        assert _read_user_version(db_path) == 10
+        assert _migration_rows(db_path) == [(10, "v10-detail-code-task-links")]
         assert "evaluation_definitions" in _table_names(db_path)
         assert "evaluation_definition_usage" in _table_names(db_path)
         assert not [r for r in caplog.records if "重置完成" in r.getMessage()]
@@ -4630,7 +4629,7 @@ class TestV9SchemaReset:
 
         SQLiteEvaluationStore(str(db_path))
 
-        assert _read_user_version(db_path) == 9
+        assert _read_user_version(db_path) == 10
         with sqlite3.connect(str(db_path)) as conn:
             config = conn.execute(
                 "SELECT config_json, version FROM evaluation_config WHERE id = 1"
@@ -4645,9 +4644,9 @@ class TestV9SchemaReset:
 
         SQLiteEvaluationStore(str(db_path))
 
-        assert _read_user_version(db_path) == 9
+        assert _read_user_version(db_path) == 10
         assert _count(db_path, "evaluation_definitions") == 0
-        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+        assert _migration_rows(db_path) == [(10, "v10-detail-code-task-links")]
 
     async def test_v9_current_db_restart_preserves_data(self, tmp_path, caplog):
         db_path = tmp_path / "evaluations.db"
@@ -4667,8 +4666,8 @@ class TestV9SchemaReset:
         with caplog.at_level(logging.INFO, logger=_STORE_LOGGER):
             SQLiteEvaluationStore(str(db_path))
 
-        assert _read_user_version(db_path) == 9
-        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+        assert _read_user_version(db_path) == 10
+        assert _migration_rows(db_path) == [(10, "v10-detail-code-task-links")]
         assert _count(db_path, "evaluation_definitions") == 1
         assert _count(db_path, "evaluation_samples") == 1
         assert (await store.load_sample(sample_id))["sample_id"] == sample_id
@@ -4688,14 +4687,14 @@ class TestV9SchemaReset:
         )
         sample_id = await store.save_sample(_sample_payload())
         with sqlite3.connect(str(db_path)) as conn:
-            conn.execute("PRAGMA user_version = 10")
+            conn.execute("PRAGMA user_version = 11")
             conn.commit()
 
         with pytest.raises(EvaluationStoreError):
             SQLiteEvaluationStore(str(db_path))
 
         # 未来库内容原样：版本不变（保持 future seed 11）、数据不变
-        assert _read_user_version(db_path) == 10
+        assert _read_user_version(db_path) == 11
         assert _count(db_path, "evaluation_definitions") == 1
         assert _count(db_path, "evaluation_samples") == 1
         assert (await store.load_sample(sample_id))["sample_id"] == sample_id
@@ -4755,8 +4754,8 @@ class TestV9SchemaReset:
                 thread.join()
 
         assert errors == []
-        assert _read_user_version(db_path) == 9
-        assert _migration_rows(db_path) == [(9, "v9-multi-target-kind")]
+        assert _read_user_version(db_path) == 10
+        assert _migration_rows(db_path) == [(10, "v10-detail-code-task-links")]
         assert _count(db_path, "evaluation_definitions") == 0
         reset_records = [
             r for r in caplog.records if "重置完成" in r.getMessage()

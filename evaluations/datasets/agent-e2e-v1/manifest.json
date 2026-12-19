@@ -8,7 +8,7 @@
   "source": {
     "path": "tests/e2e/conversations/multimodal-vision-chat.json",
     "message_id": "m1",
-    "sha256": "c9c4cb68847a69b76e211c9a0ec5ab5ab324db5f2b9e3cfab3fc38b181055b41"
+    "sha256": "27ea380a57032f1bf1a93a3c7c180c51de4914b5ae70d1cc2ddf1e6879bc0e87"
   },
   "cases": [
     {
@@ -18,14 +18,14 @@
       "input": {
         "turns": [
           {
-            "message": "识别图片中的内容。要求：直接回复结果，不要状态预告或过程反馈",
+            "message": "识别图片中的文字内容。要求：直接回复结果，不要状态预告或过程反馈",
             "messages": [
               {
                 "role": "user",
                 "content": [
                   {
                     "type": "text",
-                    "text": "识别图片中的内容。要求：直接回复结果，不要状态预告或过程反馈"
+                    "text": "识别图片中的文字内容。要求：直接回复结果，不要状态预告或过程反馈"
                   },
                   {
                     "type": "image_url",
@@ -40,11 +40,11 @@
         ]
       },
       "expected_output": {
-        "expectation": "正确描述图片内容：简洁的 App/网页界面截图，含标题\"有什么我能帮你的吗？\"与\"对话/工作\"分段选择器（对话为选中态）"
+        "expectation": "正确描述图片中的文字内容：有什么我能帮你的吗？对话、工作。"
       },
       "fixture": "fixtures/chat-multimodal-1.png",
       "fixture_sha256": "e12f5c4574af6f57c5eb7b0fae6a773e6a23698355da29fed8c40a3d1a973328"
     }
   ],
-  "dataset_hash": "a5210ddd897cecd48c1741b505e73311746c9b03a19c6f6b13cc6c23807122df"
+  "dataset_hash": "c401a2b69d3d418333693dbce1d7782f7e4208f110115785f8d5828daae122b0"
 }

@@ -91,7 +91,7 @@ def test_comparison_artifact_contains_numbers_traces_and_failure_reason(tmp_path
     m.write_comparison(tmp_path, data)
     text = (tmp_path / "comparison.md").read_text()
     assert "指标数值对比" in text and "Agent 调用 Trace" in text
-    assert trace in text and "[查看Trace](https://grafana.example/" in text
+    assert trace in text and "[Trace](https://grafana.example/" in text
     assert "后端未交付" in text
     assert json.loads((tmp_path / "comparison.json").read_text())["result"] == "FAIL"
 

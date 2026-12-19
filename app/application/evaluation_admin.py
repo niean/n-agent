@@ -311,7 +311,6 @@ class EvaluationAdminService:
         row = await self._evaluation_service.register_definition(
             definition,
             updated_by=self._service,
-            auto_enable_on_upgrade=True,
         )
         usage = await self._store.get_definition_usage(
             definition.definition_id, definition.version
@@ -965,6 +964,19 @@ class EvaluationAdminService:
             raise EvaluationValidationError(
                 "human 方法禁止线上启用（人工评估不进在线统计）"
             )
+        if online_enabled:
+            rows = await self._store.list_definitions()
+            versions = [
+                row["version"]
+                for row in rows
+                if row["definition_id"] == definition_id
+            ]
+            latest = max(versions, key=version_natural_key)
+            if version != latest:
+                raise EvaluationValidationError(
+                    f"仅最新版本可启用线上评估: {definition_id} 当前最新为 "
+                    f"{latest}，拒绝启用 {version}"
+                )
         return await self._store.upsert_definition_usage(
             definition_id,
             version,
@@ -980,16 +992,12 @@ class EvaluationAdminService:
     async def backfill_definition_usage(
         self, *, actor: str = "startup-migration"
     ) -> int:
-        """一次性 usage 回填（组合根 lifespan 在预设注册完成后调用）。
+        """启动期 usage 同步（组合根 lifespan 在预设注册完成后调用）。
 
-        幂等：检查标记、回填与记录标记同事务提交，标记记录在既有
-        migrations 账本（evaluation_schema_migrations 独立数据回填版本），
-        重启只收敛存量并行启用（用户停用状态不复活，重启不重新启用；
-        升级到新版的默认启用发生在注册路径，不经回填）；
-        仅自动定义生成/启用 enabled=1 行，human（含 feedback.helpful）
-        永不启用；首次启动预设注册产生的 disabled 自动 usage 也在本次
-        回填中启用，再保留每个评估器自然序最新的启用版本。返回本次回填
-        影响行数（标记已存在时为 0）。"""
+        每次启动都无条件把每个非 human 评估器的自然序最新版本设为
+        online_enabled=True，并停用旧版本；不再依赖一次性迁移标记或历史
+        停用状态。human（含 feedback.helpful）永不启用。返回本次新增或
+        变更的 usage 行数。"""
         return await self._store.backfill_definition_usage_once(
             updated_by=actor
         )

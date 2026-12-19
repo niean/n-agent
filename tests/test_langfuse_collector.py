@@ -27,8 +27,8 @@ def test_new_pipeline_is_independent_and_bounded():
     assert pipe['processors'] == ['memory_limiter', 'filter/langfuse', 'transform/langfuse', 'linksanitize/langfuse', 'batch/langfuse']
     exporter = doc['exporters']['otlphttp/langfuse']
     assert exporter['traces_endpoint'] == 'http://n-langfuse-web:3000/api/public/otel/v1/traces'
-    assert exporter['sending_queue'] == dict(enabled=True, sizer='bytes', queue_size=16777216, block_on_overflow=False, wait_for_result=False, num_consumers=2)
-    assert exporter['timeout'] == '10s'
+    assert exporter['sending_queue'] == dict(enabled=True, sizer='bytes', queue_size=16777216, block_on_overflow=False, wait_for_result=False, num_consumers=4)
+    assert exporter['timeout'] == '30s'
     assert doc['processors']['batch/langfuse']['send_batch_max_size'] == 1
 
 

@@ -1009,7 +1009,7 @@ def test_v9_cli_write_runtime_judges_ledger_like_http_composition_root(
     monkeypatch, tmp_path
 ):
     """T6：CLI 写运行时（run/replay 路径）与 HTTP 组合根一致判版——
-    旧账本重置为 v9（旧历史清除），未来版本拒绝打开且内容原样。"""
+    旧账本重置为当前版本（旧历史清除），未来版本拒绝打开且内容原样。"""
     import sqlite3
 
     from app.infrastructure.evaluation.store import EvaluationStoreError
@@ -1018,7 +1018,7 @@ def test_v9_cli_write_runtime_judges_ledger_like_http_composition_root(
     _build_legacy_v8_ledger(db_path)
     runtime = evaluate_cmd._load_evaluation_runtime()
     assert runtime.store is not None
-    assert _read_user_version(db_path) == 9
+    assert _read_user_version(db_path) == 10
     assert _legacy_row_count(db_path) == 0, "旧账本历史定义应随重置清除"
     with sqlite3.connect(str(db_path)) as conn:
         versions = {
@@ -1027,10 +1027,10 @@ def test_v9_cli_write_runtime_judges_ledger_like_http_composition_root(
                 "SELECT version FROM evaluation_schema_migrations"
             )
         }
-    assert 9 in versions
+    assert 10 in versions
     # 未来版本：拒绝打开（与 HTTP 组合根同款 EvaluationStoreError）
     with sqlite3.connect(str(db_path)) as conn:
-        conn.execute("PRAGMA user_version = 10")
+        conn.execute("PRAGMA user_version = 11")
         conn.commit()
     with pytest.raises(EvaluationStoreError):
         evaluate_cmd._load_evaluation_runtime()
@@ -1081,9 +1081,9 @@ def test_v9_cli_readonly_show_reads_current_ledger_without_write_surface(
 
     db_path = _install_real_composition_root(monkeypatch, tmp_path)
     _build_legacy_v8_ledger(db_path)
-    # 先由写入口完成 v9 升级（服务启动同款判版）
+    # 先由写入口完成账本升级（服务启动同款判版）
     evaluate_cmd._load_evaluation_runtime()
-    assert _read_user_version(db_path) == 9
+    assert _read_user_version(db_path) == 10
     schema_sql = _sqlite3.connect(str(db_path)).execute(
         "SELECT sql FROM sqlite_master WHERE name = 'evaluation_definitions'"
     ).fetchone()[0]
@@ -1092,7 +1092,7 @@ def test_v9_cli_readonly_show_reads_current_ledger_without_write_surface(
     payload = _json.loads(capsys.readouterr().out)
     assert payload["experiment_id"] == "absent"
     assert payload["items"] == []
-    assert _read_user_version(db_path) == 9
+    assert _read_user_version(db_path) == 10
     # 只读诊断不改写 schema（表 DDL 原样）
     assert _sqlite3.connect(str(db_path)).execute(
         "SELECT sql FROM sqlite_master WHERE name = 'evaluation_definitions'"

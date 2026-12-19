@@ -24,8 +24,10 @@ def test_otel_case_links_comparison_instead_of_one_trace_and_aggregate_rebases(t
     report.write_report(child, state)
     text = (child / "result.md").read_text()
     assert "[查看对比结果](comparison/comparison.md)" in text
-    assert "[查看Trace]" not in text
-    assert "2 条，见对比结果" in text
+    assert "[Trace]" not in text
+    assert "[Langfuse]" not in text
+    assert "| 分类 | 用例 | 结果 | OTel Trace | Langfuse Session |" in text
+    assert "| PASS | [查看对比结果](comparison/comparison.md) | 无 |" in text
     parent = tmp_path / "all"
     merged = report.aggregate_report("all", [child], 0)
     report.write_report(parent, merged)
@@ -52,6 +54,43 @@ def test_trace_link_keeps_configured_origin_subpath_and_org():
 @pytest.mark.parametrize("value", ["", "bad-id", "0" * 32])
 def test_invalid_trace_id_has_no_link(value):
     assert report.trace_url("http://grafana.localhost/explore", value) is None
+    assert report.langfuse_url(value) is None
+
+
+@pytest.mark.parametrize("value", ["", None, "a/b", "有中文", "x" * 129])
+def test_invalid_session_id_has_no_session_link(value):
+    assert report.langfuse_session_url(value) is None
+
+
+def test_langfuse_column_prefers_sessions_and_falls_back_to_trace():
+    # 会话优先（用户裁定 2026-12-20：Langfuse 列直达 Sessions）
+    assert report.langfuse_links({"session_id": "eval-e2e-unlinked-run-1"}) == [
+        "http://langfuse.localhost/project/n-agent-local-project/sessions/eval-e2e-unlinked-run-1"]
+    # 多会话用例逐个列出
+    assert report.langfuse_links({"session_id": ["s-1", "s-2"]}) == [
+        "http://langfuse.localhost/project/n-agent-local-project/sessions/s-1",
+        "http://langfuse.localhost/project/n-agent-local-project/sessions/s-2"]
+    # 无会话回退 Trace 链接，均无则空列表（渲染"无"）
+    assert report.langfuse_links({"trace_id": "a" * 32}) == [
+        "http://langfuse.localhost/project/n-agent-local-project/traces/" + "a" * 32]
+    assert report.langfuse_links({}) == []
+
+
+def test_render_table_emits_session_links_before_trace_fallback():
+    markdown = report.render_table([
+        {"category": "对话", "name": "multi", "result": "PASS",
+         "session_id": ["s-1", "s-2"], "trace_id": "a" * 32, "trace_url": "http://t"},
+        {"category": "对话", "name": "trace-only", "result": "PASS",
+         "trace_id": "a" * 32, "trace_url": "http://t"},
+        {"category": "对话", "name": "none", "result": "PASS"},
+        {"category": "对话", "name": "bad", "result": "FAIL"},
+    ])
+    base = "http://langfuse.localhost/project/n-agent-local-project"
+    assert f"[Langfuse]({base}/sessions/s-1) [Langfuse]({base}/sessions/s-2)" in markdown
+    assert f"[Langfuse]({base}/traces/" + "a" * 32 + ")" in markdown
+    assert "| 对话 | none | PASS | 无 | 无 |" in markdown
+    # FAIL 结果用红色字体（用户要求 2026-12-20）
+    assert "| 对话 | bad | <span style=\"color:red\">FAIL</span> | 无 | 无 |" in markdown
 
 
 def test_failed_case_keeps_trace_and_unstarted_case_has_no_fake_link(tmp_path):
@@ -65,8 +104,8 @@ def test_failed_case_keeps_trace_and_unstarted_case_has_no_fake_link(tmp_path):
     assert saved["cases"][1]["result"] == "SKIP"
     assert saved["cases"][1]["trace_url"] is None
     markdown = (tmp_path / "report.md").read_text()
-    assert markdown.count("[查看Trace](") == 1
-    assert "未执行" in markdown
+    assert markdown.count("[Trace](") == 1
+    assert "| SKIP | 无 | 无 |" in markdown
     assert "exemplar" not in markdown
 
 
@@ -77,10 +116,11 @@ def test_management_checks_have_persistent_results_and_explicit_trace_reason(tmp
     report.write_report(tmp_path, state)
     markdown = (tmp_path / "report.md").read_text()
     assert "Artifact" in markdown and "PASS" in markdown
-    assert "| 分类 | 用例 | 结果 | TraceID | 链接 |" in markdown
+    assert "| 分类 | 用例 | 结果 | OTel Trace | Langfuse Session |" in markdown
     assert "| 制品 |" in markdown
-    assert "管理接口" in markdown
-    assert "查看Trace" not in markdown
+    assert "管理接口" not in markdown
+    assert "[Trace]" not in markdown
+    assert "| PASS | 无 | 无 |" in markdown
 
 
 def test_aggregate_flattens_all_categories_and_retains_trace(tmp_path):
@@ -97,9 +137,10 @@ def test_aggregate_flattens_all_categories_and_retains_trace(tmp_path):
     merged = report.aggregate_report("all-1", [tmp_path / name for name in ("conv-1", "art-1", "otel-1")], 1)
     report.write_report(tmp_path / "all-1", merged)
     markdown = (tmp_path / "all-1/report.md").read_text()
-    assert markdown.count("| 分类 | 用例 | 结果 | TraceID | 链接 |") == 2
+    assert markdown.count("| 分类 | 用例 | 结果 | OTel Trace | Langfuse Session |") == 2
     assert all(f"| {category} |" in markdown for category in ("对话", "制品", "OTel"))
-    assert "a" * 32 in markdown and "[查看Trace](" in markdown
+    assert "a" * 32 in markdown and "[Trace](" in markdown
+    assert "[Langfuse](http://langfuse.localhost/project/n-agent-local-project/traces/" + "a" * 32 + ")" in markdown
     assert len(merged["cases"]) == 5
 
 
@@ -111,6 +152,21 @@ def test_e2e_runner_excludes_config_bundle_and_aggregates_reports():
     assert migration.is_file()
 
 
+def test_new_run_id_is_utc8_timestamp_with_hex_suffix():
+    import datetime
+    import re
+    import subprocess
+    import time
+    script = Path(__file__).with_name("new_run_id.sh")
+    out = subprocess.run(["bash", str(script)], text=True, capture_output=True, check=True).stdout.strip()
+    assert re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", out), out
+    # 时间戳必须是 UTC+8 墙钟（精确到秒），不随宿主时区漂移
+    now = datetime.datetime.fromtimestamp(
+        time.time(), datetime.timezone(datetime.timedelta(hours=8))).replace(tzinfo=None)
+    stamp = datetime.datetime.strptime(out.rsplit("-", 1)[0], "%Y%m%d-%H%M%S")
+    assert abs((now - stamp).total_seconds()) < 5, (out, now)
+
+
 @pytest.mark.parametrize("failed_suite", ["", "conversations", "missing"])
 def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, failed_suite):
     import os
@@ -119,7 +175,7 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
     repo = tmp_path / "repo with spaces"
     scripts = repo / "tests/e2e"
     scripts.mkdir(parents=True)
-    for name in ("run.sh", "result_report.py", "trace_report.py", "tempo_query.py"):
+    for name in ("run.sh", "result_report.py", "trace_report.py", "tempo_query.py", "new_run_id.sh"):
         shutil.copy2(Path(__file__).with_name(name), scripts)
     (scripts / "environment.sh").write_text('e2e_environment() { :; }\n')
     docker = repo / "docker"
@@ -128,33 +184,46 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
     restart.write_text('#!/bin/sh\nexit 0\n')
     restart.chmod(0o755)
     (scripts / "artifacts.sh").write_text('#!/bin/sh\nexit 0\n')
+    (scripts / "artifacts.sh").chmod(0o755)
+
+    def fake_suite(name, state, exit_code):
+        # 子套件契约：把子报告写进 N_AGENT_E2E_REPORT_DIR（运行目录）内，
+        # 并回显容器侧 REPORT_DIR 路径（run.sh 只取 basename 映射）。
+        body = ('#!/bin/sh\nd="$N_AGENT_E2E_REPORT_DIR/' + name + '"\n'
+                'mkdir -p "$d"\ncat > "$d/report.json" <<\'JSON_EOF\'\n'
+                + json.dumps(state) + '\nJSON_EOF\n'
+                'echo "REPORT_DIR /app/locals/e2e-reports/run/' + name + '"\n'
+                'exit ' + str(exit_code) + '\n')
+        script = scripts / f"{name}.sh"
+        script.write_text(body)
+        script.chmod(0o755)
+
     for name, state in (("conversations", {"run_id": "conv", "cases": [{"id": "c1", "verdict": "PASS", "messages": [{"id": "m1", "verdict": "PASS"}]}]}),
                         ("otel_smoke", report.new_report("otel"))):
-        child = repo / "locals/e2e-reports" / name
-        child.mkdir(parents=True)
-        (child / "report.json").write_text(json.dumps(state))
         if failed_suite == "missing" and name == "conversations":
-            (scripts / f"{name}.sh").write_text("#!/bin/sh\nexit 0\n")
+            script = scripts / f"{name}.sh"
+            script.write_text("#!/bin/sh\nexit 0\n")
+            script.chmod(0o755)
             continue
-        (scripts / f"{name}.sh").write_text(
-            f'#!/bin/sh\necho "REPORT_DIR /app/locals/e2e-reports/{name}"\nexit {7 if failed_suite == name else 0}\n')
-    for name in ("artifacts", "conversations", "otel_smoke"):
-        (scripts / f"{name}.sh").chmod(0o755)
-    eval_child = repo / "locals/e2e-reports/evaluation_e2e"
-    eval_child.mkdir(parents=True)
-    (eval_child / "report.json").write_text(json.dumps(report.new_evaluation_report("eval")))
-    (scripts / "evaluation_e2e.sh").write_text(
-        '#!/bin/sh\necho "REPORT_DIR /app/locals/e2e-reports/evaluation_e2e"\nexit 0\n')
-    (scripts / "evaluation_e2e.sh").chmod(0o755)
+        fake_suite(name, state, 7 if failed_suite == name else 0)
+    fake_suite("evaluation_e2e", report.new_evaluation_report("eval"), 0)
     completed = subprocess.run(["bash", str(scripts / "run.sh")], text=True, capture_output=True, env=os.environ)
     assert completed.returncode == (1 if failed_suite == "missing" else 7 if failed_suite else 0), completed.stdout + completed.stderr
-    summaries = list((repo / "locals/e2e-reports").glob("e2e-*/report.json"))
+    summaries = [p for p in (repo / "locals/e2e-reports").glob("*/report.json")
+                 if json.loads(p.read_text()).get("suite") == "all"]
     assert len(summaries) == 1
     merged = json.loads(summaries[0].read_text())
-    assert {c["category"] for c in merged["cases"]} == ({"对话", "制品"} if failed_suite else {"对话", "制品", "OTel", "评估"})
+    categories = list(dict.fromkeys(c["category"] for c in merged["cases"]))
+    assert categories == (["对话"] if failed_suite else ["对话", "制品", "OTel", "评估"])
     assert merged["exit_code"] == completed.returncode
-    if failed_suite:
+    if failed_suite == "missing":
         assert any(case["result"] == "FAIL" for case in merged["cases"])
+    if failed_suite == "conversations":
+        # 用户裁定（2026-12-20）：套件级"套件执行或清理"行不是用例，不再
+        # 生成。套件退出非零但用例全部通过时，失败仅由汇总头部退出码承载
+        # （结果内容是唯一事实源，不为退出码单独造行）。
+        assert all(case["result"] == "PASS" for case in merged["cases"])
+        assert merged["exit_code"] == 7
 
 
 def test_cli_writes_result_file_and_prints_only_summary_and_location(tmp_path):
@@ -177,8 +246,8 @@ def test_report_separates_last_attempt_from_previous_attempts_with_identical_tab
     state = {"run_id": "retry", "suite": "all", "cases": [row(3, "PASS"), row(1, "FAIL"), row(2, "FAIL")]}
     report.write_report(tmp_path, state)
     markdown = (tmp_path / "result.md").read_text()
-    final, retries = markdown.split("## 最终结果\n\n")[1].split("## 重试记录\n\n")
-    header = "| 分类 | 用例 | 结果 | TraceID | 链接 |\n|---|---|---|---|---|"
+    final, retries = markdown.split("## 结果详情\n\n")[1].split("## 重试记录\n\n")
+    header = "| 分类 | 用例 | 结果 | OTel Trace | Langfuse Session |\n|---|---|---|---|---|"
     assert header in final and header in retries
     assert "尝试3" in final and "尝试1" not in final and "尝试2" not in final
     assert "尝试1" in retries and "尝试2" in retries and "尝试3" not in retries
@@ -194,6 +263,40 @@ def test_summary_counts_cases_not_messages_traces_or_retry_attempts():
     ]
     cases += [{"category": "OTel", "id": "c1", "result": "FAIL"}]
     assert report.render_summary(cases) == "最终结果：通过1/2（失败1，跳过0）；其中1/2个用例进行了重试。"
+
+
+def test_overview_table_sits_above_final_results_and_counts_cases_by_category():
+    cases = [
+        {"category": "对话", "case_id": "c1", "attempt": 1, "attempt_result": "FAIL",
+         "result": "FAIL", "id": "m1"},
+        {"category": "对话", "case_id": "c1", "attempt": 2, "attempt_result": "FAIL",
+         "result": "FAIL", "id": "m1"},
+        {"category": "对话", "case_id": "c1", "attempt": 3, "attempt_result": "PASS",
+         "result": "PASS", "id": "m1"},
+        {"category": "对话", "case_id": "c2", "attempt": 1, "attempt_result": "PASS",
+         "result": "PASS", "id": "m2"},
+        {"category": "制品", "id": "artifacts", "result": "PASS"},
+        {"category": "评估", "id": "reconciliation", "result": "SKIP"},
+    ]
+    markdown = report.render_sections(cases)
+    summary = markdown.split("## 结果详情")[0]
+    assert "## 结果汇总" in summary
+    assert "| - | 总计 | 对话 | 制品 | 评估 |" in summary
+    assert "| 用例个数 | 4 | 2 | 1 | 1 |" in summary
+    assert "| 通过个数 | 3 | 2 | 1 | 0 |" in summary
+    assert "| 重试次数 | 2 | 2 | 0 | 0 |" in summary
+    assert markdown.index("## 结果汇总") < markdown.index("## 结果详情")
+
+
+def test_overview_places_online_evaluation_reconciliation_after_evaluation():
+    cases = [
+        {"category": "评估对账", "case_id": "r1", "attempt": 1, "result": "PASS"},
+        {"category": "评估", "id": "reconciliation", "result": "PASS"},
+        {"category": "对话", "case_id": "c1", "attempt": 1, "result": "PASS"},
+    ]
+    summary = report.render_overview(cases)
+    assert "| - | 总计 | 对话 | 评估 | 评估对账 |" in summary
+    assert "| 用例个数 | 3 | 1 | 1 | 1 |" in summary
 
 
 def test_aggregate_preserves_retry_identity_from_conversation_report(tmp_path):
@@ -222,11 +325,11 @@ def test_default_otel_report_excludes_manual_comparison():
     assert [c["id"] for c in report.new_report("manual", comparison_only=True)["cases"]] == ["langfuse-comparison"]
 
 
-def test_evaluation_suite_report_has_four_cases_and_persists(tmp_path):
+def test_evaluation_suite_report_has_three_cases_and_persists(tmp_path):
     state = report.new_evaluation_report("eval-1")
     assert state["suite"] == "evaluation-e2e"
     assert [case["id"] for case in state["cases"]] == [
-        "reconciliation", "experiment", "fault", "unlinked"]
+        "reconciliation", "experiment", "unlinked"]
     assert all(case["category"] == "评估" for case in state["cases"])
     state["cases"][0].update(result="PASS", reason="")
     report.finish(state, "http://grafana.localhost/explore", 0)
@@ -234,3 +337,91 @@ def test_evaluation_suite_report_has_four_cases_and_persists(tmp_path):
     markdown = (tmp_path / "result.md").read_text()
     assert "| 评估 |" in markdown
     assert "三元对账" in markdown
+
+
+def test_disconnect_probe_identity_is_trace_bound_and_unambiguous():
+    run = "1b4c2762-18b3-4688-acaa-b0f5f4bc266d"
+    session = "otel-smoke-cancel-batch"
+    span = {"name": "invoke_agent n-agent", "traceId": "a"*32,
+            "attrs": {"gen_ai.conversation.id": session, "nagent.agent.run_id": run}}
+    trace = {"traceId": "a"*32, "spans": [span]}
+    assert report.disconnect_probe_target(trace, "batch") == {
+        "target_service": "n-agent", "session_id": session, "run_id": run}
+    assert report.disconnect_probe_target(trace, "other") is None
+    assert report.disconnect_probe_target({**trace, "traceId": "b"*32}, "batch") is None
+    trace["spans"].append({**span, "attrs": {**span["attrs"], "nagent.agent.run_id": "b"*36}})
+    assert report.disconnect_probe_target(trace, "batch") is None
+
+
+def test_probe_report_keeps_scores_and_omits_trace_payload(tmp_path, monkeypatch):
+    import sys
+
+    run = "1b4c2762-18b3-4688-acaa-b0f5f4bc266d"
+    trace = tmp_path / "trace.json"
+    trace.write_text(json.dumps({"traceId": "a"*32, "spans": [{
+        "name": "invoke_agent n-agent", "traceId": "a"*32,
+        "attrs": {"gen_ai.conversation.id": "otel-smoke-cancel-batch",
+                  "nagent.agent.run_id": run, "other": "secret-marker"},
+    }]}))
+    for args in (["init", "batch"], ["trace", "cancel", str(trace)]):
+        monkeypatch.setattr(sys, "argv", ["result_report.py", str(tmp_path), *args])
+        report.main()
+    markdown = (tmp_path / "result.md").read_text()
+    assert "问答分保留" in markdown and run in markdown
+    raw = (tmp_path / "report.json").read_text()
+    assert "secret-marker" not in raw
+    assert json.loads(raw)["cases"][-1]["disconnect_probe"]["run_id"] == run
+
+
+def test_probe_malformed_identity_remains_unattributed():
+    span = {"name": "invoke_agent n-agent", "traceId": "a"*32,
+            "attrs": {"gen_ai.conversation.id": "otel-smoke-cancel-batch",
+                      "nagent.agent.run_id": 123}}
+    trace = {"traceId": "a"*32, "spans": [span]}
+    assert report.disconnect_probe_target(trace, "batch") is None
+
+
+def test_detail_and_retry_tables_follow_canonical_category_order(tmp_path):
+    def row(category, case_id, name, attempt=1, result="PASS"):
+        return {"category": category, "case_id": case_id, "id": f"{case_id}-{attempt}",
+                "name": name, "attempt": attempt, "attempt_result": result,
+                "result": result, "trace_id": None, "trace_url": None, "reason": ""}
+
+    cases = [
+        row("评估对账", "recon", "在线对账"),
+        row("评估", "eval", "评估用例"),
+        row("OTel", "otel", "OTel 用例"),
+        row("制品", "artifacts", "Artifact 管理检查", attempt=2),
+        row("制品", "artifacts", "Artifact 管理检查", attempt=1, result="FAIL"),
+        row("未知分类", "misc", "其他检查"),
+        row("对话", "c1", "对话用例", attempt=2),
+        row("对话", "c1", "对话用例", attempt=1, result="FAIL"),
+    ]
+    final, retries = report.render_sections(cases).split("## 结果详情\n\n")[1].split("## 重试记录\n\n")
+
+    def categories(table):
+        return [line.split(" | ")[0].strip("| ") for line in table.splitlines()[2:] if line.startswith("| ")]
+
+    assert categories(final) == ["对话", "制品", "OTel", "评估", "评估对账", "未知分类"]
+    assert categories(retries) == ["对话", "制品"]
+    assert "| 制品 | Artifact 管理检查 | <span style=\"color:red\">FAIL</span> |" in retries
+
+
+def test_aggregate_orders_categories_independently_of_directory_order(tmp_path):
+    otel = report.new_report("otel-1")
+    report.finish(otel, "", 0)
+    report.write_report(tmp_path / "otel-1", otel)
+    artifacts = report.new_checks_report("art-1", ["artifacts"])
+    report.finish(artifacts, "", 0)
+    report.write_report(tmp_path / "art-1", artifacts)
+    conversations = {"run_id": "conv-1", "cases": [
+        {"id": "c1", "verdict": "PASS", "messages": [{"id": "m1", "verdict": "PASS"}]}]}
+    (tmp_path / "conv-1").mkdir()
+    (tmp_path / "conv-1/report.json").write_text(json.dumps(conversations))
+
+    merged = report.aggregate_report(
+        "all-1", [tmp_path / name for name in ("art-1", "otel-1", "conv-1")], 0)
+    assert list(dict.fromkeys(c["category"] for c in merged["cases"])) == ["对话", "制品", "OTel"]
+    report.write_report(tmp_path / "all-1", merged)
+    final, _ = (tmp_path / "all-1/result.md").read_text().split("## 结果详情\n\n")[1].split("## 重试记录\n\n")
+    assert final.index("| 对话 |") < final.index("| 制品 |") < final.index("| OTel |")

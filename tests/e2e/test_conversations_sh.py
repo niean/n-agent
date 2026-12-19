@@ -76,6 +76,19 @@ if argv[0] == "exec":
         sys.exit(0 if ok else 1)
     sys.exit(2)
 
+if argv[0] == "compose":
+    record("compose " + json.dumps({"argv": argv[1:],
+                                    "compose_file":
+                                    os.environ.get("COMPOSE_FILE", "")}))
+    cf = os.environ.get("COMPOSE_FILE", "")
+    for part in cf.split(":"):
+        if part.endswith("override.json"):
+            override = pathlib.Path(part)
+            if override.exists():
+                record("compose-override "
+                       + override.read_text(encoding="utf-8"))
+    sys.exit(0)
+
 sys.exit(2)
 """
 
@@ -115,6 +128,8 @@ class Sandbox:
         (repo / "tests" / "e2e" / "conversations").mkdir(parents=True)
         shutil.copy2(SCRIPT_SOURCE, repo / "tests" / "e2e" / "conversations.sh")
         shutil.copy2(SCRIPT_SOURCE.with_name("environment.sh"), repo / "tests" / "e2e" / "environment.sh")
+        shutil.copy2(SCRIPT_SOURCE.with_name("evaluation_reconciliation.sh"),
+                     repo / "tests" / "e2e" / "evaluation_reconciliation.sh")
         (repo / "docker").mkdir(parents=True)
         _write_executable(repo / "docker" / "restart.sh", RESTART_STUB)
         return repo
@@ -127,7 +142,8 @@ class Sandbox:
         return fixture
 
     def run(self, repo: Path, args, *, inspect_file, checks=None,
-            rebuilt="1", exec_rc="0", extra_env=None):
+            rebuilt="1", exec_rc="0", extra_env=None,
+            script="conversations.sh"):
         env = {
             "PATH": f"{self.bin_dir}:/usr/bin:/bin",
             "DOCKER_STUB_LOG": str(self.log),
@@ -141,7 +157,7 @@ class Sandbox:
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            ["bash", str(repo / "tests" / "e2e" / "conversations.sh"), *args],
+            ["bash", str(repo / "tests" / "e2e" / script), *args],
             env=env, capture_output=True, text=True, timeout=60)
 
     def log_lines(self):
@@ -271,6 +287,28 @@ class TestContainerPathResolution:
         assert argv[1] == f"{container_repo}/tests/e2e/conversations_runner.py"
         # 报告目录必须走嵌套挂载（最长匹配），不能默认 <container_repo>/locals
         assert argv[argv.index("--report-dir") + 1] == "/app-repo-locals/e2e-reports"
+
+    def test_orchestrated_run_dir_nests_runner_report(self, sandbox, tmp_path):
+        code_root = tmp_path / "code root"
+        repo = sandbox.make_repo(code_root / "my repo")
+        # run.sh 编排：N_AGENT_E2E_REPORT_DIR 指向单次运行目录（报告根内的子目录）
+        run_dir = repo / "locals" / "e2e-reports" / "20261218-235617-d4aceb"
+        run_dir.mkdir(parents=True)
+        inspect_file = sandbox.inspect_fixture([_mount(code_root, "/workspace-code")])
+        container_repo = "/workspace-code/my repo"
+        checks = _writable_checks(
+            container_repo,
+            f"{container_repo}/locals/e2e-reports",
+            f"{container_repo}/locals/e2e-reports/20261218-235617-d4aceb")
+
+        result = sandbox.run(repo, [], inspect_file=inspect_file, checks=checks,
+                             extra_env={"N_AGENT_E2E_REPORT_DIR": str(run_dir)})
+
+        assert result.returncode == 0, result.stderr
+        argv = sandbox.runner_execs()[0]["argv"]
+        # 编排模式：Runner 报告必须嵌套进运行目录，不落报告根顶层
+        assert argv[argv.index("--report-dir") + 1] == \
+            f"{container_repo}/locals/e2e-reports/20261218-235617-d4aceb"
 
     def test_manifest_under_separate_mount(self, sandbox, tmp_path):
         code_root = tmp_path / "code root"
@@ -524,3 +562,235 @@ class TestShellArguments:
         assert "top-secret-value" not in log_text
         assert "another-secret" not in log_text
         assert "UNRELATED_VAR" not in log_text
+
+
+class TestCoreConversationsDecoupling:
+    """核心对话 E2E 不注入评估 env、不改评估配置、不读评估账本。"""
+
+    LANGFUSE_ENV = (
+        "LANGFUSE_INIT_PROJECT_PUBLIC_KEY=lf-pk-local\n"
+        "LANGFUSE_INIT_PROJECT_SECRET_KEY=lf-sk-local\n")
+
+    def _plain_repo(self, sandbox, tmp_path, *, langfuse_env=LANGFUSE_ENV,
+                    secrets=None):
+        code_root = tmp_path / "code root"
+        repo = sandbox.make_repo(code_root / "my repo")
+        (repo / "locals" / "e2e-reports").mkdir(parents=True)
+        if langfuse_env is not None:
+            (repo / "docker" / "langfuse").mkdir(parents=True,
+                                                 exist_ok=True)
+            (repo / "docker" / "langfuse" / ".env").write_text(
+                langfuse_env, encoding="utf-8")
+        if secrets is not None:
+            (repo / "locals" / "e2e-secrets.env").write_text(
+                secrets, encoding="utf-8")
+        inspect_file = sandbox.inspect_fixture(
+            [_mount(code_root, "/workspace-code")])
+        checks = _writable_checks(
+            "/workspace-code/my repo",
+            "/workspace-code/my repo/locals/e2e-reports")
+        return repo, inspect_file, checks
+
+    def _run(self, sandbox, repo, inspect_file, checks, tmp_path, *args,
+             script="conversations.sh", extra_env=None):
+        env = {"TMPDIR": str(tmp_path)}
+        if extra_env:
+            env.update(extra_env)
+        return sandbox.run(repo, list(args), inspect_file=inspect_file,
+                           checks=checks, rebuilt="1", extra_env=env,
+                           script=script)
+
+    def _compose_records(self, sandbox):
+        return [json.loads(line[len("compose "):])
+                for line in sandbox.log_lines()
+                if line.startswith("compose ")]
+
+    def _override_contents(self, sandbox):
+        return [line[len("compose-override "):]
+                for line in sandbox.log_lines()
+                if line.startswith("compose-override ")]
+
+    def test_core_run_does_not_inject_evaluation_even_with_langfuse(
+            self, sandbox, tmp_path):
+        secrets = "\n".join([
+            "N_AGENT_E2E_BROWSER_PASSWORD=top-secret-value",
+            "N_AGENT_E2E_JUDGE_BASE_URL=http://judge.internal",
+            "N_AGENT_E2E_JUDGE_API_KEY=judge-key",
+            "N_AGENT_E2E_JUDGE_MODEL=judge-model-1",
+        ]) + "\n"
+        repo, inspect_file, checks = self._plain_repo(
+            sandbox, tmp_path, secrets=secrets)
+        result = self._run(sandbox, repo, inspect_file, checks, tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert self._compose_records(sandbox) == []
+        assert self._override_contents(sandbox) == []
+        execs = sandbox.runner_execs()
+        assert execs
+        env = execs[0]["env"]
+        assert "N_AGENT_EVALUATION_LEDGER_PATH" not in env
+        assert not any(name.startswith("N_AGENT_EVALUATION_")
+                       for name in env)
+        # Runner 自身功能 Judge 所需密钥仍按白名单传递，且不回显。
+        assert "N_AGENT_E2E_JUDGE_BASE_URL" in env
+        assert "N_AGENT_E2E_JUDGE_API_KEY" in env
+        assert "top-secret-value" not in result.stdout
+        assert "judge-key" not in result.stdout
+        assert "judge-key" not in result.stderr
+
+    def test_core_run_does_not_forward_ledger_env_by_default(
+            self, sandbox, tmp_path):
+        repo, inspect_file, checks = self._plain_repo(sandbox, tmp_path)
+        result = self._run(
+            sandbox, repo, inspect_file, checks, tmp_path,
+            extra_env={"N_AGENT_EVALUATION_LEDGER_PATH":
+                       "locals/evaluations.db"})
+        assert result.returncode == 0, result.stderr
+        execs = sandbox.runner_execs()
+        assert execs
+        assert "N_AGENT_EVALUATION_LEDGER_PATH" not in execs[0]["env"]
+
+    def test_extra_exec_env_forwards_whitelisted_names_only(
+            self, sandbox, tmp_path):
+        repo, inspect_file, checks = self._plain_repo(sandbox, tmp_path)
+        result = self._run(
+            sandbox, repo, inspect_file, checks, tmp_path,
+            extra_env={
+                "N_AGENT_E2E_EXTRA_EXEC_ENV":
+                    "N_AGENT_EVALUATION_LEDGER_PATH BAD-NAME",
+                "N_AGENT_EVALUATION_LEDGER_PATH": "locals/evaluations.db",
+            })
+        assert result.returncode == 0, result.stderr
+        execs = sandbox.runner_execs()
+        assert execs
+        assert "N_AGENT_EVALUATION_LEDGER_PATH" in execs[0]["env"]
+        assert "BAD-NAME" not in execs[0]["env"]
+
+
+class TestEvaluationReconciliationEntry:
+    """独立评估对账入口：仅按需注入评估 env，结束后恢复部署。"""
+
+    LANGFUSE_ENV = TestCoreConversationsDecoupling.LANGFUSE_ENV
+
+    def _repo(self, sandbox, tmp_path, *, langfuse_env=LANGFUSE_ENV):
+        code_root = tmp_path / "code root"
+        repo = sandbox.make_repo(code_root / "my repo")
+        (repo / "locals" / "e2e-reports").mkdir(parents=True)
+        if langfuse_env is not None:
+            (repo / "docker" / "langfuse").mkdir(parents=True,
+                                                 exist_ok=True)
+            (repo / "docker" / "langfuse" / ".env").write_text(
+                langfuse_env, encoding="utf-8")
+        inspect_file = sandbox.inspect_fixture(
+            [_mount(code_root, "/workspace-code")])
+        checks = _writable_checks(
+            "/workspace-code/my repo",
+            "/workspace-code/my repo/locals/e2e-reports")
+        return repo, inspect_file, checks
+
+    def _run(self, sandbox, repo, inspect_file, checks, tmp_path, *args,
+             extra_env=None):
+        env = {"TMPDIR": str(tmp_path)}
+        if extra_env:
+            env.update(extra_env)
+        return sandbox.run(
+            repo, list(args), inspect_file=inspect_file, checks=checks,
+            rebuilt="1", extra_env=env,
+            script="evaluation_reconciliation.sh")
+
+    def _compose_records(self, sandbox):
+        return [json.loads(line[len("compose "):])
+                for line in sandbox.log_lines()
+                if line.startswith("compose ")]
+
+    def _override_contents(self, sandbox):
+        return [line[len("compose-override "):]
+                for line in sandbox.log_lines()
+                if line.startswith("compose-override ")]
+
+    def test_entry_injects_shared_ledger_and_restores(
+            self, sandbox, tmp_path):
+        repo, inspect_file, checks = self._repo(sandbox, tmp_path)
+        result = self._run(sandbox, repo, inspect_file, checks, tmp_path)
+        assert result.returncode == 0, result.stderr
+        ups = [r for r in self._compose_records(sandbox)
+               if r["argv"][:2] == ["up", "-d"]]
+        assert ups, "注入后应强制重建 n-agent 使 override 生效"
+        assert "override.json" in ups[0]["compose_file"]
+        assert all("override.json" not in r["compose_file"]
+                   for r in ups[1:])
+        contents = self._override_contents(sandbox)
+        assert contents
+        env = json.loads(contents[0])["services"]["n-agent"]["environment"]
+        assert env["N_AGENT_EVALUATION_ENABLED"] == "true"
+        assert env["N_AGENT_EVALUATION_CAPTURE_ENABLED"] == "true"
+        assert env["N_AGENT_EVALUATION_LEDGER_PATH"] == \
+            "locals/evaluations.db"
+        assert env["N_AGENT_EVALUATION_LANGFUSE_BASE_URL"] == \
+            "http://n-langfuse-web:3000"
+        assert env["N_AGENT_EVALUATION_LANGFUSE_PUBLIC_KEY"] == \
+            "lf-pk-local"
+        assert env["N_AGENT_EVALUATION_LANGFUSE_SECRET_KEY"] == \
+            "lf-sk-local"
+        assert env["N_AGENT_EVALUATION_LANGFUSE_PROJECT"] == \
+            "n-agent-local-project"
+        assert env["N_AGENT_EVALUATION_VISION_ENABLED"] == "true"
+        assert env["N_AGENT_EVALUATION_TASK_TERMINAL_ENABLED"] == "true"
+        # Judge 使用共享部署配置，不写入 override 覆盖。
+        assert not any(k.startswith("N_AGENT_EVALUATION_JUDGE_PROVIDER_")
+                       for k in env)
+        assert "lf-sk-local" not in result.stdout
+        assert "lf-sk-local" not in result.stderr
+        execs = sandbox.runner_execs()
+        assert execs
+        assert "N_AGENT_EVALUATION_LEDGER_PATH" in execs[0]["env"]
+        # override 目录随 EXIT 恢复清理，不残留。
+        assert not list(tmp_path.glob("n-agent-eval-recon.*"))
+
+    def test_entry_fails_without_langfuse_credentials(self, sandbox,
+                                                      tmp_path):
+        repo, inspect_file, checks = self._repo(
+            sandbox, tmp_path, langfuse_env=None)
+        result = self._run(sandbox, repo, inspect_file, checks, tmp_path)
+        assert result.returncode != 0
+        assert "LANGFUSE_INIT_PROJECT" in result.stderr
+        assert self._compose_records(sandbox) == []
+        assert sandbox.runner_execs() == []
+
+    def test_entry_direct_run_restarts_with_override(self, sandbox,
+                                                     tmp_path):
+        repo, inspect_file, checks = self._repo(sandbox, tmp_path)
+        result = sandbox.run(
+            repo, [], inspect_file=inspect_file, checks=checks,
+            rebuilt=None, extra_env={"TMPDIR": str(tmp_path)},
+            script="evaluation_reconciliation.sh")
+        assert result.returncode == 0, result.stderr
+        assert "restart" in sandbox.log_lines()
+        execs = sandbox.runner_execs()
+        assert execs
+        assert "N_AGENT_EVALUATION_LEDGER_PATH" in execs[0]["env"]
+        # 退出恢复调用剥离 override，不残留评估 env。
+        ups = [r for r in self._compose_records(sandbox)
+               if r["argv"][:2] == ["up", "-d"]]
+        assert ups and all("override.json" not in r["compose_file"]
+                           for r in ups)
+
+    def test_entry_cleanup_only_does_not_inject(self, sandbox, tmp_path):
+        repo, inspect_file, checks = self._repo(sandbox, tmp_path)
+        manifest = repo / "locals" / "e2e-reports" / "run-1" / "manifest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("{}", encoding="utf-8")
+        checks.update(_writable_checks(
+            "/workspace-code/my repo/locals/e2e-reports/run-1/manifest.json"))
+        checks["/workspace-code/my repo/locals/e2e-reports/run-1/manifest.json"][
+            "-r"] = True
+        result = sandbox.run(
+            repo, ["--cleanup-only", str(manifest)],
+            inspect_file=inspect_file, checks=checks, rebuilt=None,
+            extra_env={"TMPDIR": str(tmp_path)},
+            script="evaluation_reconciliation.sh")
+        assert result.returncode == 0, result.stderr
+        assert self._compose_records(sandbox) == []
+        execs = sandbox.runner_execs()
+        assert execs
+        assert "--cleanup-only" in execs[0]["argv"]
+        assert "N_AGENT_EVALUATION_LEDGER_PATH" not in execs[0]["env"]

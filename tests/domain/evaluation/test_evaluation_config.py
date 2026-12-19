@@ -26,6 +26,9 @@ def test_field_set_is_stable():
         "evaluation_worker_concurrency",
         "evaluation_daily_call_ceiling",
         "evaluation_judge_provider_id",
+        # T4 视觉 Judge：独立 vision Provider 引用与数据释放允许（C 类）
+        "evaluation_vision_provider_id",
+        "evaluation_vision_data_release_enabled",
         "evaluation_session_source_allowlist",
     )
 

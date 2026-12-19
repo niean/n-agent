@@ -422,19 +422,20 @@ class TestEvaluationJsContract:
 
     def test_review_pressed_group_kept_annotation_filters_use_select(self) -> None:
         """spec-261112：筛选组是查询过滤器，用 role=group，禁止不完整的
-        tablist 语义。人工标注两组筛选已改为原生 select 下拉同一筛选行，
+        tablist 语义。人工标注两组筛选已改为可搜索 combobox 下拉同一筛选行
+        （20261220 规范：筛选下拉必须允许输入文字搜索选项），
         aria-pressed 按钮组仅保留在 review 待复核视图。"""
         js = _code_lines("evaluation.js")
         # review 保留 focusableChoiceGroup + aria-pressed
         assert "aria-pressed" in js
         assert "role', 'group'" in js
         assert "tablist" not in js
-        # 人工标注走 selectControl 下拉，不再出现按钮组/checkbox 组
+        # 人工标注走 searchSelectControl 可搜索 combobox，不再出现按钮组/checkbox 组
         assert "focusableChoiceGroup('annotation-state'" not in js
         assert "focusableChoiceGroup('annotation-reason'" not in js
         assert "checkboxGroup(" not in js
-        assert "selectControl('annotation_state'" in js
-        assert "selectControl('annotation_reason'" in js
+        assert "searchSelectControl('annotation_state'" in js
+        assert "searchSelectControl('annotation_reason'" in js
 
     def test_no_native_title_tooltip(self) -> None:
         """spec-261112：标题补充说明统一走 panel-title-group 三件套，
@@ -802,12 +803,12 @@ class TestEvaluationWorkbenchView:
 
     def test_evaluator_status_copy_distinctions(self) -> None:
         """spec 4.2：可配置/执行已就绪/未配置 Judge 状态区分；新建注册
-        前提示自动使用默认关闭。"""
+        前提示新版本自动在线启用。"""
         content = _read("evaluation.js")
         for label in (
             "未配置 Judge",
             "执行已就绪",
-            "自动使用默认关闭",
+            "自动启用为在线最新版",
         ):
             assert label in content, f"evaluation.js 缺少状态文案: {label}"
 

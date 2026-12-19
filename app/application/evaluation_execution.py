@@ -25,7 +25,7 @@ from app.domain.evaluation.execution import (
     SCENARIO_TASK_TIMEOUT_SECONDS,
     scenario_run_budget_seconds,
 )
-from app.domain.evaluation.models import DatasetCase, DatasetManifest, EvaluationValidationError, canonical_json_bytes
+from app.domain.evaluation.models import DatasetCase, DatasetManifest, EvaluationValidationError, canonical_json_bytes, version_natural_key
 from app.domain.evaluation.scenario import ScenarioCase, ScenarioValidationError
 
 logger = logging.getLogger(__name__)
@@ -86,12 +86,25 @@ class EvaluationExecutionService:
         self._loop_task = None
         self._stopping = False
 
+    @staticmethod
+    def _latest_versions(rows):
+        latest = {}
+        for row in rows:
+            definition_id, version = row["definition_id"], row["version"]
+            current = latest.get(definition_id)
+            if current is None or version_natural_key(version) > version_natural_key(current):
+                latest[definition_id] = version
+        return latest
+
     async def capabilities(self):
         state = await self.readiness()
         definitions = await self.ledger.list_definitions(target_kind="experiment_item")
+        latest = self._latest_versions(definitions)
         entries = []
         for row in definitions:
             if row["metric_name"] not in _SUPPORTED.get(row["method"], ()):
+                continue
+            if row["version"] != latest.get(row["definition_id"]):
                 continue
             full = await self.ledger.get_definition(row["definition_id"], row["version"])
             entries.append({"definition_id": row["definition_id"], "definition_version": row["version"],
@@ -173,7 +186,15 @@ class EvaluationExecutionService:
                 )
         hashes = {}
         metric_names = set()
+        latest_versions = self._latest_versions(await self.ledger.list_definitions())
         for key in request["evaluator_set"]:
+            latest_version = latest_versions.get(key["definition_id"])
+            if latest_version is not None and key["definition_version"] != latest_version:
+                raise EvaluationValidationError(
+                    "评估器非最新版本: "
+                    + key["definition_id"] + "@" + key["definition_version"]
+                    + "，请使用 " + latest_version
+                )
             row = await self.ledger.get_definition(key["definition_id"], key["definition_version"])
             # 兜底风格差异说明（T5 Minor 4）：本处与 experiment.py 的
             # _resolve_definitions 均读 store.get_definition 的已校验行

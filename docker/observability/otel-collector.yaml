@@ -508,15 +508,18 @@ processors:
 
 exporters:
   # Trace -> Tempo OTLP receiver（内网服务名）
+  # timeout 30s + 4 consumers：E2E 评估负载下单批推送可超 5s 默认超时，
+  # 超时后 Tempo 仍在处理该推送，重试产生重复推送放大负载（恶性循环）。
   otlp/tempo:
     endpoint: tempo:4317
     tls:
       insecure: true
+    timeout: 30s
     sending_queue:
       enabled: true
       sizer: bytes
       queue_size: 33554432
-      num_consumers: 1
+      num_consumers: 4
       block_on_overflow: false
       wait_for_result: false
     retry_on_failure:
