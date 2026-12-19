@@ -68,6 +68,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -106,6 +107,8 @@ _TEMP_FILENAME_RE = re.compile(r"^\.__tmp_.*\.tmp$")
 
 _CHUNK_SIZE = 64 * 1024
 
+LOGGER = logging.getLogger(__name__)
+
 # Local copy of the 64-char lowercase-hex SHA-256 check. The domain
 # validator (models._require_sha256_hex) is private/not exported, so it
 # cannot be imported without reaching into a private name.
@@ -141,11 +144,16 @@ class LocalEvidenceStore:
         *,
         clock: Callable[[], datetime] | None = None,
         retention: timedelta = SNAPSHOT_RETENTION,
+        image_store: Any = None,
     ) -> None:
         self._root = Path(root)
         self._store = store
         self._clock = clock or _utcnow
         self._retention = retention
+        # T9（spec-261216 24h 强制清理）：图片副本存储（组合根注入，
+        # 鸭子类型：需 sweep(now) -> int）。sweep 时扩展回收 images 目录
+        # 的过期副本；未注入时快照 sweep 行为与此前完全一致。
+        self._image_store = image_store
 
     # ------------------------------------------------------------------
     # Port methods
@@ -267,7 +275,11 @@ class LocalEvidenceStore:
         - ``revoked_job_ids`` / ``cleared_sample_ids``：撤销与清除记录；
         - ``temp_deleted``：回收的 ``.__tmp_*.tmp`` 崩溃残留临时文件名；
         - ``skipped``：跳过的非快照命名/符号链接/非常规条目名（绝不
-          跟随或删除）。
+          跟随或删除）；
+        - ``images_released``：扩展回收的 images 目录过期副本数（T9，
+          注入 image store 时）；
+        - ``image_sweep_failed``：images 目录回收整体故障标记（0/1，
+          T9：故障绝不中断快照回收）。
         """
         now_dt = self._checked_now(now)
         cutoff = now_dt.astimezone(timezone.utc) - self._retention
@@ -315,7 +327,29 @@ class LocalEvidenceStore:
                 report["revoked_job_ids"].extend(revoked)
                 report["expired_purged"].append(ref)
                 deleted_count += 1
+        # T9：扩展回收 images 目录过期副本（24h 强制清理）。images 回收
+        # 整体故障只进报告（image_sweep_failed），绝不影响快照回收结论；
+        # 单副本销毁失败由 EvaluationImageStore.sweep 内部计数并继续。
+        images_released, image_sweep_failed = await asyncio.to_thread(
+            self._sweep_images_sync, now_dt
+        )
+        report["images_released"] = images_released
+        report["image_sweep_failed"] = image_sweep_failed
         return report
+
+    def _sweep_images_sync(self, now_dt: datetime) -> tuple[int, int]:
+        """images 目录过期副本回收（组合根注入 image store 时）。"""
+        image_store = self._image_store
+        if image_store is None:
+            return 0, 0
+        try:
+            return int(image_store.sweep(now_dt)), 0
+        except Exception:
+            LOGGER.warning(
+                "evaluation image sweep failed; snapshot sweep unaffected",
+                exc_info=True,
+            )
+            return 0, 1
 
     # ------------------------------------------------------------------
     # Time / snapshot byte contract

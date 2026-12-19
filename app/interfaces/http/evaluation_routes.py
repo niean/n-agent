@@ -1028,6 +1028,10 @@ def register_evaluation_management_routes(
         v2 游标固定首次查询时间上界，计数与当前页使用同一读事务。
         旧 b64 {c,r} 游标仍可使用，不返回 snapshot_at；旧游标携带
         扩展过滤时返回 422 cursor_invalid。
+
+        T8 投递投影：页行带 ``deliveries``（[{sink, status,
+        projection_version}]，store 同事务聚合）与 ``detail_code``；
+        路由白名单透传（仅裁剪 explanation 正文，不裁剪新字段）。
         """
         params = request.query_params
         limit, limit_err = _parse_limit(params)
@@ -1122,7 +1126,10 @@ def register_evaluation_management_routes(
         错误映射分阶段：白名单外参数/limit 非整数等普通参数错误始终
         protocol_invalid；游标结构/指纹错误为 cursor_invalid（service
         侧 EvaluationValidationError 在普通参数已验证后抛出：有 cursor
-        时按游标错误归类，无 cursor 仍为 protocol_invalid）。"""
+        时按游标错误归类，无 cursor 仍为 protocol_invalid）。
+
+        T8 投影：成员行（metrics）带 skip_reason/detail_code，路由
+        白名单透传（run 行形状不变）。"""
         params = dict(request.query_params)
         unknown = set(params) - set(_RUN_SCORES_PARAM_WHITELIST)
         if unknown:

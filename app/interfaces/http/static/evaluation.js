@@ -2337,6 +2337,12 @@
     return COMPOSITE_STATUS_LABELS[status] || COMPOSITE_STATUS_LABELS.unscored;
   }
 
+  const scoreNotices = new Map([
+    ['text_only_image', '相关性评分未使用图片，请核对视觉评估配置与定义版本。'],
+    ['task_request', '涉及任务受理，交付结果请另查任务终态和制品。'],
+    ['unsupported_claims', '部分回答缺少检索证据，请核对原文与引用范围。'],
+  ]);
+
   function compositeScoreCell(score, isSession) {
     const cell = el('div');
     if (score && score.status === 'value' && Number.isFinite(score.value)) {
@@ -2349,6 +2355,12 @@
         ? '已评分 ' + score.scored_runs + '/' + score.total_runs
         : '覆盖率未知';
       cell.appendChild(document.createTextNode('（' + coverage + '）'));
+    }
+    if (score && Array.isArray(score.notices)) {
+      for (const code of score.notices) {
+        const note = scoreNotices.get(code);
+        if (note) cell.appendChild(el('div', 'evaluations-note', note));
+      }
     }
     return cell;
   }

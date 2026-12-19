@@ -71,3 +71,212 @@ def test_session_mean_and_coverage_include_unsampled_run():
     assert score_session({}, {"a"}) == {
         "status": "unscored", "value": None, "scored_runs": 0, "total_runs": 1,
     }
+
+
+_TASK_DIALOGUE_REASON = "本轮为对话或任务受理，不评价任务执行结果"
+
+
+def _snapshot(*, applicability=None, tools=(), retrievals=1, drops=0, answer="answer"):
+    evidence = _evidence(tools=tools, retrievals=retrievals, drops=drops)
+    evidence["answer"] = answer
+    if applicability is not None:
+        evidence["applicability"] = applicability
+    return evidence
+
+
+def _task_result(
+    *, status="skipped", value=None, reason="evidence_missing",
+    version="v1", definition_id="agent.task_success",
+):
+    return {
+        "metric_name": "agent.task_success", "status": status,
+        "typed_value": value, "skip_reason": reason,
+        "definition_id": definition_id, "definition_version": version,
+    }
+
+
+def _task_component(result):
+    return next(part for part in result["components"] if part["metric_name"] == "agent.task_success")
+
+
+@pytest.mark.parametrize(
+    ("verdict", "version", "reason"),
+    [
+        ("not_applicable", "v1", "evidence_missing"),
+        ({"applicability": "not_applicable", "detail": "intent_unknown"}, "v1", "evidence_missing"),
+        ({"applicability": "not_applicable"}, "v2", "not_applicable"),
+    ],
+)
+def test_explicit_task_not_applicable_excludes_dialogue_and_sets_reason(verdict, version, reason):
+    result = score_run(
+        [*_QUALITY, _task_result(version=version, reason=reason)],
+        _snapshot(applicability={"agent.task_success": verdict}),
+        _DIALOGUE,
+        task_evidence=_snapshot(applicability={"agent.task_success": verdict}),
+    )
+    assert result["status"] == "value"
+    assert result["value"] == pytest.approx(.5625 / .65)
+    component = _task_component(result)
+    assert component["status"] == "not_applicable"
+    assert component["value"] is None
+    assert component["reason"] == _TASK_DIALOGUE_REASON
+
+
+def test_positive_binding_or_side_effect_evidence_overrides_chat_label():
+    explicit = {"agent.task_success": {"applicability": "not_applicable"}}
+    skipped = _task_result()
+    cases = [
+        (_snapshot(applicability=explicit), _snapshot(applicability=explicit), {"execution_kind": "dialogue", "task_run_id": 7}),
+        ({**_snapshot(applicability=explicit), "expected_side_effects": ["artifact"]}, _snapshot(applicability=explicit), _DIALOGUE),
+        ({**_snapshot(applicability=explicit), "side_effect_evidence": {"expected": ["x"], "verified": ["x"]}}, _snapshot(applicability=explicit), _DIALOGUE),
+        (_snapshot(applicability=explicit), {**_snapshot(applicability=explicit), "side_effect_evidence": {"expected": ["y"], "verified": ["y"]}}, _DIALOGUE),
+    ]
+    for evidence, task_evidence, run in cases:
+        result = score_run([*_QUALITY, skipped], evidence, run, task_evidence=task_evidence)
+        assert result["status"] == "insufficient"
+        assert _task_component(result)["status"] == "insufficient"
+
+
+def test_same_source_applicable_and_boolean_false_is_zero():
+    applicable = {"agent.task_success": {"applicability": "applicable"}}
+    skipped = score_run(
+        [*_QUALITY, _task_result()], _snapshot(applicability=applicable), _DIALOGUE,
+        task_evidence=_snapshot(applicability=applicable),
+    )
+    assert skipped["status"] == "insufficient"
+    assert _task_component(skipped)["status"] == "insufficient"
+
+    failed = score_run(
+        [*_QUALITY, _task_result(status="value", value=False, reason=None)],
+        _snapshot(applicability=applicable), _DIALOGUE,
+        task_evidence=_snapshot(applicability=applicable),
+    )
+    assert failed["status"] == "value"
+    component = _task_component(failed)
+    assert (component["status"], component["value"]) == ("value", 0.0)
+    assert failed["value"] == pytest.approx(.5625 / .9)
+
+
+@pytest.mark.parametrize(
+    ("verdict", "version", "reason"),
+    [
+        ("unknown", "v1", "evidence_missing"),
+        ("unknown", "v2", "not_applicable"),
+        ("maybe", "v1", "evidence_missing"),
+        ({"applicability": "unknown"}, "v2", "not_applicable"),
+        ({"applicability": "not_applicable", "extra": 1}, "v1", "evidence_missing"),
+        (123, "v1", "evidence_missing"),
+        ("not_applicable", "v1", "not_applicable"),
+        ({"applicability": "not_applicable"}, "v2", "evidence_missing"),
+    ],
+)
+def test_explicit_unknown_invalid_or_conflicting_skip_reason_is_insufficient(verdict, version, reason):
+    applicability = {"agent.task_success": verdict}
+    result = score_run(
+        [*_QUALITY, _task_result(version=version, reason=reason)],
+        _snapshot(applicability=applicability), _DIALOGUE,
+        task_evidence=_snapshot(applicability=applicability),
+    )
+    assert result["status"] == "insufficient"
+    assert _task_component(result)["status"] == "insufficient"
+
+
+@pytest.mark.parametrize(
+    ("status", "value", "expected_status"),
+    [
+        ("error", None, "error"),
+        ("pending", None, "pending"),
+        ("queued", None, "pending"),
+        ("value", True, "value"),
+    ],
+)
+def test_explicit_task_label_does_not_swallow_error_pending_or_existing_value(status, value, expected_status):
+    applicability = {"agent.task_success": {"applicability": "not_applicable"}}
+    result = score_run(
+        [*_QUALITY, _task_result(status=status, value=value, reason=None)],
+        _snapshot(applicability=applicability), _DIALOGUE,
+        task_evidence=_snapshot(applicability=applicability),
+    )
+    assert _task_component(result)["status"] == expected_status
+    assert result["status"] == expected_status
+
+
+def test_missing_entry_or_unverifiable_run_keeps_legacy_inference():
+    # 旧格式无条目或任务快照不可读：沿用旧推断，纯聊天可排除、write_file 仍缺证
+    pure = score_run(
+        [*_QUALITY, _task_result()], _snapshot(), _DIALOGUE,
+    )
+    assert _task_component(pure)["status"] == "not_applicable"
+    assert _task_component(pure)["reason"] == "普通问答没有可验证的副作用要求"
+    write_file = score_run(
+        [_metric("answer_relevance", 1), _task_result()],
+        _snapshot(tools=("write_file",)), _DIALOGUE,
+    )
+    assert write_file["status"] == "insufficient"
+
+    explicit = {"agent.task_success": "not_applicable"}
+    no_registration = score_run(
+        [_metric("answer_relevance", 1), _task_result()],
+        _snapshot(tools=("write_file",), applicability=explicit), None,
+        task_evidence=_snapshot(applicability=explicit),
+    )
+    assert no_registration["status"] == "insufficient"
+    no_kind = score_run(
+        [_metric("answer_relevance", 1), _task_result()],
+        _snapshot(tools=("write_file",), applicability=explicit), {},
+        task_evidence=_snapshot(applicability=explicit),
+    )
+    assert no_kind["status"] == "insufficient"
+    deleted = score_run(
+        [_metric("answer_relevance", 1), _task_result()],
+        _snapshot(tools=("write_file",), applicability=explicit),
+        {"execution_kind": "dialogue", "business_owner_deleted_at": 2},
+        task_evidence=_snapshot(applicability=explicit),
+    )
+    assert deleted["status"] == "insufficient"
+
+
+def test_other_missing_evidence_and_all_not_applicable_remain_unscored():
+    explicit = {"agent.task_success": "not_applicable"}
+    missing_other = score_run(
+        [_metric("answer_relevance", 1), _metric("answer_faithfulness", status="skipped"), _task_result()],
+        _snapshot(tools=("search_knowledge",), retrievals=0, applicability=explicit),
+        _DIALOGUE, task_evidence=_snapshot(applicability=explicit),
+    )
+    assert missing_other["status"] == "insufficient"
+
+    all_na = score_run(
+        [_task_result()],
+        _snapshot(answer="", retrievals=0, applicability=explicit),
+        _DIALOGUE, task_evidence=_snapshot(applicability=explicit),
+    )
+    assert all_na["status"] == "unscored"
+    assert all_na["value"] is None
+    assert {part["status"] for part in all_na["components"]} == {"not_applicable"}
+
+
+@pytest.mark.parametrize("change", ["valid", "v3", "missing", "mismatch", "other", "unverified"])
+def test_only_verified_v4_receipt_skip_excludes_relevance(change):
+    evidence = _evidence(tools=["create_task"], retrievals=0)
+    evidence["applicability"] = {"agent.answer_relevance": "not_applicable",
+                                 "agent.task_success": "not_applicable"}
+    relevance = dict(_metric("answer_relevance", status="skipped"),
+                     definition_id="agent.answer_relevance", definition_version="v4",
+                     skip_reason="not_applicable", snapshot_ref="a")
+    if change == "v3":
+        relevance["definition_version"] = "v3"
+    if change == "missing":
+        relevance["skip_reason"] = "evidence_missing"
+    if change == "mismatch":
+        relevance["snapshot_ref"] = "b"
+    if change == "other":
+        relevance["definition_id"] = "custom"
+    task = dict(_metric("task_success", status="skipped"), definition_id="agent.task_success",
+                definition_version="v2", skip_reason="not_applicable", snapshot_ref="a")
+    result = score_run([relevance, task, _metric("tool_contract", True)], evidence,
+                       _DIALOGUE, task_evidence=evidence, task_evidence_verified=change != "unverified")
+    if change == "valid":
+        assert result["value"] == 1
+        assert "回执" in result["components"][0]["reason"]
+    else:
+        assert result["status"] == "insufficient"

@@ -5,9 +5,9 @@
 #   context_policy=visible.v1，material_hash 按两份原文独立计算摘要；
 # - v1/v2 预设定义、material_hash 不变；
 # - 启动注册：v3 默认禁用 usage、重复启动幂等；
-# - 冲突处理：内容相同版本复用、按最大整数后缀递增（v3 被占且已有 v7）、
-#   更换 Judge 从 v3 派生；
-# - register_preset_definitions 冲突豁免从 v1 扩至 v2（旧版不派生新版）。
+# - 冲突处理：内容相同版本复用、按最大整数后缀递增（v4 被占且已有 v7）、
+#   更换 Judge 从 v4 派生；
+# - register_preset_definitions 冲突豁免从 v1 扩至 v2/v3（旧版不派生新版）。
 from __future__ import annotations
 
 import hashlib
@@ -17,6 +17,7 @@ import pytest
 
 from app.application.evaluation_service import (
     ANSWER_RELEVANCE_V2_RUBRIC,
+    ANSWER_RELEVANCE_V4_VISION_RUBRIC,
     DefinitionKey,
     EvaluationService,
 )
@@ -24,6 +25,7 @@ from app.domain.evaluation.errors import EvaluationNotFoundError
 from app.domain.evaluation.models import (
     ANSWER_RELEVANCE_V3_RUBRIC,
     RUN_CONTEXT_POLICY_VISIBLE_V1,
+    VISION_POLICY_SAME_TURN_IMAGES_V1,
 )
 from app.infrastructure.evaluation.store import SQLiteEvaluationStore
 
@@ -58,7 +60,7 @@ def _answer_relevance_presets():
 
 def test_v3_preset_freezes_rubric_and_context_policy():
     presets = _answer_relevance_presets()
-    assert set(presets) == {"v1", "v2", "v3"}
+    assert set(presets) == {"v1", "v2", "v3", "v4"}
     v1, v2, v3 = presets["v1"], presets["v2"], presets["v3"]
     # v1/v2 定义与材料不变（对照既有语义）
     assert v1.judge_params == {"temperature": 0}
@@ -127,7 +129,7 @@ async def test_register_preset_v3_defaults_disabled_and_idempotent(store):
         for row in await store.list_definitions(target_kind="agent_run")
         if row["definition_id"] == "agent.answer_relevance"
     ]
-    assert {row["version"] for row in candidates} == {"v1", "v2", "v3"}
+    assert {row["version"] for row in candidates} == {"v1", "v2", "v3", "v4"}
 
 
 async def test_register_preset_reuses_same_content_version(store):
@@ -145,21 +147,21 @@ async def test_register_preset_reuses_same_content_version(store):
         for row in await store.list_definitions(target_kind="agent_run")
         if row["definition_id"] == "agent.answer_relevance"
     ]
-    assert {row["version"] for row in candidates} == {"v1", "v2", "v3", "v9"}
+    assert {row["version"] for row in candidates} == {"v1", "v2", "v3", "v4", "v9"}
     with pytest.raises(EvaluationNotFoundError):
         await store.get_definition("agent.answer_relevance", "v10")
 
 
 async def test_register_preset_conflict_appends_after_max_suffix(store):
-    # v3 被占且已有 v7（异内容）：按既有最大整数后缀 + 1 派生 v8
+    # v4 被占且已有 v7（异内容）：按既有最大整数后缀 + 1 派生 v8
     presets = _answer_relevance_presets()
-    v3 = presets["v3"]
+    v4 = presets["v4"]
     service = make_service(store)
     await service.register_definition(
-        replace(v3, judge_params={"temperature": 0}, material_hash={})
+        replace(v4, judge_params={"temperature": 0}, material_hash={})
     )
     await service.register_definition(
-        replace(v3, version="v7", judge_model="judge-other")
+        replace(v4, version="v7", judge_model="judge-other")
     )
     await service.register_preset_definitions("judge-model")
     candidates = [
@@ -167,14 +169,14 @@ async def test_register_preset_conflict_appends_after_max_suffix(store):
         for row in await store.list_definitions(target_kind="agent_run")
         if row["definition_id"] == "agent.answer_relevance"
     ]
-    assert {row["version"] for row in candidates} == {"v1", "v2", "v3", "v7", "v8"}
+    assert {row["version"] for row in candidates} == {"v1", "v2", "v3", "v4", "v7", "v8"}
     v8 = await store.get_definition("agent.answer_relevance", "v8")
-    assert v8["definition"]["judge_params"]["context_policy"] == RUN_CONTEXT_POLICY_VISIBLE_V1
-    assert v8["definition"]["material_hash"] == dict(v3.material_hash)
+    assert v8["definition"]["judge_params"]["vision_policy"] == VISION_POLICY_SAME_TURN_IMAGES_V1
+    assert v8["definition"]["material_hash"] == dict(v4.material_hash)
 
 
-async def test_register_preset_judge_change_derives_from_v3(store):
-    # 更换 Judge：v1/v2 豁免不派生，新版从 v3 派生
+async def test_register_preset_judge_change_derives_from_v4(store):
+    # 更换 Judge：v1/v2/v3 豁免不派生，新版从 v4 派生
     service = make_service(store)
     await service.register_preset_definitions("judge-original")
     await service.register_preset_definitions("judge-new")
@@ -183,13 +185,13 @@ async def test_register_preset_judge_change_derives_from_v3(store):
         for row in await store.list_definitions(target_kind="agent_run")
         if row["definition_id"] == "agent.answer_relevance"
     ]
-    assert {row["version"] for row in candidates} == {"v1", "v2", "v3", "v4"}
-    v4 = await store.get_definition("agent.answer_relevance", "v4")
-    assert v4["definition"]["judge_model"] == "judge-new"
-    assert v4["definition"]["judge_params"]["rubric"] == ANSWER_RELEVANCE_V3_RUBRIC
-    assert v4["definition"]["judge_params"]["context_policy"] == RUN_CONTEXT_POLICY_VISIBLE_V1
+    assert {row["version"] for row in candidates} == {"v1", "v2", "v3", "v4", "v5"}
+    v5 = await store.get_definition("agent.answer_relevance", "v5")
+    assert v5["definition"]["judge_model"] == "judge-new"
+    assert v5["definition"]["judge_params"]["rubric"] == ANSWER_RELEVANCE_V4_VISION_RUBRIC
+    assert v5["definition"]["judge_params"]["vision_policy"] == VISION_POLICY_SAME_TURN_IMAGES_V1
     presets = _answer_relevance_presets()
-    assert v4["definition"]["material_hash"] == dict(presets["v3"].material_hash)
+    assert v5["definition"]["material_hash"] == dict(presets["v4"].material_hash)
 
 
 async def test_register_preset_v2_conflict_is_exempt(store):
@@ -210,8 +212,11 @@ async def test_register_preset_v2_conflict_is_exempt(store):
     assert await service.definitions_for_target("agent_run") == (
         DefinitionKey("agent.answer_relevance", "v2"),
     )
-    # v3 预设按既有版本号正常注册（而非从自定义 v2 派生）
+    # v3 预设按既有版本号正常注册（而非从自定义 v2 派生）；T4：v4 视觉
+    # 预设同样按既有版本号注册
     v3 = await store.get_definition("agent.answer_relevance", "v3")
     assert v3["definition"]["material_hash"] == dict(presets["v3"].material_hash)
+    v4 = await store.get_definition("agent.answer_relevance", "v4")
+    assert v4["definition"]["material_hash"] == dict(presets["v4"].material_hash)
     with pytest.raises(EvaluationNotFoundError):
-        await store.get_definition("agent.answer_relevance", "v4")
+        await store.get_definition("agent.answer_relevance", "v5")

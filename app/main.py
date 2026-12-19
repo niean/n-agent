@@ -670,6 +670,11 @@ class ApplicationServices:
     evaluation_annotation_service: Any = None
     evaluation_analytics_service: Any = None
     evaluation_execution_service: Any = None
+    # 证据闭环装配值（plan T11）：图片副本存储 / 任务终态 reconciler。
+    # None when evaluation_enabled=False；终态服务还受 evaluation_task_
+    # terminal_enabled（B 类）与 task/artifact 子域门控。
+    evaluation_image_store: Any = None
+    evaluation_task_terminal_service: Any = None
 
 
 def _validate_host_terminal_host_mapping(
@@ -755,6 +760,11 @@ def _canonical_decimal_string(value) -> str:
 
 # worker 日调用预算启用时的估算参数（无定价目录能力的部署用 token 口径）
 DEFAULT_EVALUATION_PER_CALL_TOKENS: int = 2000
+# 视觉 Judge 单次调用图片价格上界（USD；plan T4/T11 部署级保守上界）。
+# pricing catalog 无图片计价项，组合根以固定保守上界供预算纪律——vision
+# 作业预留 = 文本估价 + 本上界；未注入价格上界的 vision 作业一律
+# skipped(budget_exhausted, price_unknown)（绝不无上限调用视觉模型）。
+EVALUATION_VISION_PRICE_UPPER_BOUND_USD = Decimal("0.50")
 
 
 def _evaluation_capture_policy(config_service: Any):
@@ -772,6 +782,36 @@ def _evaluation_capture_policy(config_service: Any):
         failure_rate=cfg.evaluation_failure_sampling_rate,
         session_source_allowlist=cfg.evaluation_session_source_allowlist,
     )
+
+
+def _evaluation_applicability_policy_provider(store: Any):
+    """采集端适用性判定的有效启用定义策略（T3，spec-261216 准入与适用性）。
+
+    与 worker 线上选择（``definitions_for_target``）同一语义：agent_run
+    目标成员 + 自动方法（deterministic/llm_judge）+ online_enabled=True。
+    返回启用 definition_id 集合（空集合合法 = 全部未选）；读取失败返回
+    None（采集端按"策略不可用"拒采并计数）。同步直读（捕获入口为同步
+    路径，单表查询开销可忽略）。"""
+    def _provider():
+        try:
+            rows = store.list_definitions_with_usage_sync(
+                target_kind="agent_run"
+            )
+        except Exception:
+            logger.warning(
+                "evaluation applicability policy read failed; capture "
+                "refused",
+                exc_info=True,
+            )
+            return None
+        return frozenset(
+            str(row["definition_id"])
+            for row in rows
+            if (row.get("usage") or {}).get("online_enabled")
+            and row.get("method") in ("deterministic", "llm_judge")
+        )
+
+    return _provider
 
 
 def _evaluation_current_call_ceiling(
@@ -1012,6 +1052,46 @@ def _redact_base_url_host(raw: str | None) -> str | None:
     return None
 
 
+def _evaluation_vision_gate(
+    *,
+    evaluation_enabled: bool = True,
+    vision_enabled: bool,
+    data_release_enabled: bool,
+    provider_ready: bool,
+    budget_sufficient: bool,
+) -> tuple[bool, str | None]:
+    """视觉 Judge 出站门（plan T4，spec 组件 2）：五条件 AND——
+
+    0. C 类 evaluation_enabled（评估运行开关，关闭即整个评估运行面
+       停摆，vision 出站随之拒绝；policy_denied）；
+    1. B 类 evaluation_vision_enabled（部署级总闸，env-only）；
+    2. C 类 evaluation_vision_data_release_enabled（数据释放策略，允许
+       该图发往指定 Provider）；
+    3. C 类 evaluation_vision_provider_id 非空且 Provider 就绪
+       （openai-compatible + supports_vision=True + secret 存在）；
+    4. 预算足够（预算条件由 worker 预留路径单点执行：vision 价格未知/
+       预留被拒分别落 price_unknown/budget_insufficient；本门恒 True，
+       保持条件 AND 完整可测）。
+
+    任一不满足按条件顺序取最早失败码：policy_denied / capability_
+    disabled / policy_denied / vision_unavailable / budget_insufficient
+    （码与 domain DETAIL_CODES 词表对齐，复审 2）。组合根闭包注入当前
+    配置，Judge 适配器每次发送前重读（授权与出站目标同源：闭包以同一
+    次解析的冻结供给快照计算 provider_ready，通过时该快照即本次出站
+    唯一目标）。"""
+    if not evaluation_enabled:
+        return (False, "policy_denied")
+    if not vision_enabled:
+        return (False, "capability_disabled")
+    if not data_release_enabled:
+        return (False, "policy_denied")
+    if not provider_ready:
+        return (False, "vision_unavailable")
+    if not budget_sufficient:
+        return (False, "budget_insufficient")
+    return (True, None)
+
+
 async def _judge_provider_supply_snapshot(
     provider_id: str,
     provider_service: Any,
@@ -1044,6 +1124,53 @@ async def _judge_provider_supply_snapshot(
                 model=provider.model,
             )
     return provider, supply
+
+
+async def _judge_vision_supply_snapshot(
+    provider_service: Any,
+    registry: Any,
+    config_service: Any,
+    *,
+    provider_id: str | None = None,
+) -> "JudgeVisionSupply | None":
+    """vision Provider 供给严格读取（plan T4 单一来源，不吞错）。
+
+    仅用独立绑定的 C 类 evaluation_vision_provider_id 与 Provider
+    Registry 快照路径（与默认 Judge 供给链独立，不回落 env 基线）：
+    查 provider -> 校验 supports_vision=True 与 openai-compatible ->
+    取 secret -> 构造 JudgeVisionSupply。未配置/记录不存在/不支持视觉/
+    缺 secret 返回 None（适配器落 vision_unavailable）；读取异常向上
+    传播（resolver 外层吞为 unavailable，不伪装缺失）。
+
+    ``provider_id`` 显式传入时不再二次读配置——组合根授权闭包以同一份
+    cfg 同时取策略条件与 provider_id，保证授权与出站目标严格同源。"""
+    if provider_id is None:
+        provider_id = (
+            await config_service.current()
+        ).evaluation_vision_provider_id
+    if not provider_id:
+        return None
+    from app.infrastructure.evaluation import JudgeVisionSupply
+
+    provider = await provider_service.get_provider(provider_id)
+    if provider is None or not getattr(provider, "supports_vision", False):
+        return None
+    if (
+        provider.provider_type != "openai-compatible"
+        or not provider.base_url
+        or not provider.model
+    ):
+        return None
+    api_key = await registry.get_secret(provider_id)
+    if not api_key:
+        return None
+    return JudgeVisionSupply(
+        provider_id=provider_id,
+        base_url=provider.base_url,
+        api_key=api_key,
+        model=provider.model,
+        supports_vision=True,
+    )
 
 
 async def _judge_supply_projection(
@@ -1298,6 +1425,82 @@ class _ScenarioEvidenceDeleter:
         )
 
 
+class _EvaluationTerminalManifestReader:
+    """终态清单复合读取器（plan T6/T11 组合根装配）。
+
+    权威路径：TaskService.task_terminal_manifest（complete_requested 完成
+    意图事件投影——chat create_task 工具路径在 finalize 前落原子意图）。
+    直连 finalize 回退：goal 模式 AgentExecutor finalize（TaskRunService
+    _finalize_run）不落完成意图事件，按任务日志尾部最近一次 ``finished``
+    事件合成完成信号（COMPLETED 结果才计 completion_reported；制品路径
+    为空，reconciler 按注册项名精确匹配兜底——既有语义）。无 finished
+    事件（取消等无清单终态）返回 None，由 reconciler 判分。"""
+
+    # 尾读窗口：完成/终态事件总在日志尾部附近（终态后不再追加心跳）
+    _TAIL_LIMIT = 20
+
+    def __init__(self, primary: Any, task_registry: Any) -> None:
+        self._primary = primary
+        self._registry = task_registry
+
+    async def load(self, task_id: str) -> dict[str, Any] | None:
+        manifest = await self._primary.task_terminal_manifest(task_id)
+        events = await self._registry.list_events_tail(
+            task_id, self._TAIL_LIMIT
+        )
+        registrations_finished = set()
+        for event in events:  # 尾读新->旧；首个 finished 即最近终态
+            if event.kind == "artifact_registration_finished":
+                registrations_finished.add(event.run_id)
+                continue
+            if event.kind != "finished":
+                continue
+            payload = event.payload if isinstance(event.payload, dict) else {}
+            if payload.get("artifact_registration_pending") \
+                    and event.run_id not in registrations_finished:
+                return None
+            traceparent = payload.get("traceparent")
+            if manifest is not None:
+                return {**manifest, "traceparent": traceparent or manifest.get("traceparent")}
+            if str(payload.get("outcome") or "") == "completed":
+                return {
+                    "task_id": task_id,
+                    "completion_reported": True,
+                    "summary": str(payload.get("summary") or ""),
+                    "artifacts": [],
+                    "run_id": event.run_id,
+                    "traceparent": traceparent,
+                    "requested_at": None,
+                }
+            return None
+        return manifest
+
+
+class _EvaluationTaskTerminalNotifyAdapter:
+    """任务终态通知复合适配器（plan T6/T11 组合根装配）。
+
+    包装既有 TaskNotifier（飞书投递适配器）：先原样投递（既有语义与
+    异常传播不变），随后按键唤醒评估终态 reconciler（notify_task_
+    terminal 仅唤醒有效 pending 关联，否则丢弃并计数）。唤醒失败隔离
+    计数，绝不影响投递结果与任务终态转移。"""
+
+    def __init__(self, inner: Any, terminal_service: Any) -> None:
+        self._inner = inner
+        self._terminal = terminal_service
+
+    async def deliver(self, task: Any, terminal_event: Any) -> Any:
+        result = await self._inner.deliver(task, terminal_event)
+        try:
+            await self._terminal.notify_task_terminal(task.id)
+        except Exception:
+            logger.warning(
+                "evaluation task terminal notify failed: task_id=%s",
+                getattr(task, "id", ""),
+                exc_info=True,
+            )
+        return result
+
+
 class _EvaluationJudgeDispatch:
     """按 definition.metric_name 路由到 LLMJudgeEvaluator 实例。
 
@@ -1483,6 +1686,15 @@ def build_application_services(
     # 变量（脱敏器与收集器仅在子域分支内创建）
     _evaluation_redactor: Any = None
     _run_context_collector: Any = None
+    # 证据闭环装配值（plan T11）：图片副本存储 / 持久化捕获计数（单源）/
+    # 约束解析器 / task_api 直接创建监听器 / 任务终态 reconciler。评估
+    # 子域未装配时保持 None（终态服务在 task 分支后按 B 类开关装配，
+    # 其余在本分支内创建）
+    evaluation_image_store: Any = None
+    _evaluation_capture_counters: Any = None
+    _evaluation_constraint_parser: Any = None
+    _evaluation_task_created_listener: Any = None
+    evaluation_task_terminal_service: Any = None
     if settings.evaluation_enabled:
         from app.application.evaluation_config import EvaluationConfigService
         from app.application.evaluation_deletion import EvaluationDeletionService
@@ -1534,10 +1746,55 @@ def build_application_services(
             raise ValueError(
                 f"evaluation C 类持久化配置非法: {exc}"
             ) from exc
+        # ------------------------------------------------------------------
+        # 图片副本存储与约束解析器（plan T2/T5，T11 接线）：评估启用即
+        # 装配（"关闭仍接清理与降级报告"——vision B 类关闭时副本仍受
+        # 24h TTL 管控、capture 仍绑定受控引用，仅 judge 出站门关闭）。
+        # 密钥单一来源（resolve_image_copy_key）：副本 Fernet 与 T5 内容
+        # 摘要 HMAC 同源派生（derive_constraint_digest_key 权威公式）。
+        # 非法 evaluation_image_copy_key 装配期 fail-fast。
+        # ------------------------------------------------------------------
+        # #28：本地 producer 捕获计数持久化——重启不归零 + counter epoch
+        # 稳定（Gauge 覆盖率口径跨重启一致）。T11：计数单源——capture /
+        # worker / 终态 reconciler / 图片副本存储共用同一实例（producer
+        # Gauge 只读 capture.counters）
+        from app.application.evaluation_capture import (
+            PersistingCaptureCounters,
+        )
+
+        _evaluation_capture_counters = PersistingCaptureCounters(
+            evaluation_store
+        )
+        from app.application.evaluation_constraints import ConstraintParser
+        from app.application.evaluation_image_store import (
+            IMAGE_KEY_FILENAME,
+            build_evaluation_image_store,
+            derive_constraint_digest_key,
+            resolve_image_copy_key,
+        )
+
+        evaluation_image_store = build_evaluation_image_store(
+            configured_key=settings.evaluation_image_copy_key,
+            ledger_path=settings.evaluation_ledger_path,
+            snapshots_root=settings.evaluation_snapshots_root,
+            counters=_evaluation_capture_counters,
+        )
+        _image_copy_key_bytes = resolve_image_copy_key(
+            configured_key=settings.evaluation_image_copy_key,
+            key_path=(
+                Path(settings.evaluation_ledger_path).parent
+                / IMAGE_KEY_FILENAME
+            ),
+        )
+        _evaluation_constraint_parser = ConstraintParser(
+            digest_key=derive_constraint_digest_key(_image_copy_key_bytes)
+        )
         evidence_store = EvaluationLocalEvidenceStore(
             Path(settings.evaluation_snapshots_root),
             evaluation_store,
             retention=timedelta(days=settings.evaluation_evidence_retention_days),
+            # T9（spec-261216）：TTL sweep 扩展图片副本（24h 强制清理）
+            image_store=evaluation_image_store,
         )
         # Langfuse sink 就绪判定与投递 sink 清单单源（人评投递登记与
         # 投递 worker 共用，spec 145/262 每 result 投递）；OTel 启用时
@@ -1609,15 +1866,82 @@ def build_application_services(
                 in TOOL_RESULT_FIELD_ALLOWLIST.get(tool_name, ())
             )
 
+        # ------------------------------------------------------------------
+        # 视觉 Judge 出站门（plan T4，spec 组件 2）：条件 AND，权威真值
+        # 表在模块级 ``_evaluation_vision_gate``（下方闭包注入当前配置）。
+        # 预算条件由 worker 预留路径单点执行（vision 价格未知/预留被拒
+        # 分别落 price_unknown/budget_insufficient），此处恒 True。
+        # ------------------------------------------------------------------
+        async def _evaluation_vision_authorize() -> (
+            tuple[bool, str | None, "JudgeVisionSupply | None"]
+        ):
+            """vision 出站授权 + 冻结供给（缺陷 5 修复：授权与出站目标
+            同源）。每次发送恰一次解析：单份 cfg 读取同时取运行开关/数
+            据释放策略与 evaluation_vision_provider_id，供给快照由该
+            provider_id 一次读取产出；provider_ready 由同一快照计算，
+            授权通过时该快照即本次出站唯一目标——Judge 不再二次解析，
+            C 类热重载在授权与发送之间切换 Provider 也只会沿授权快照
+            出站（漂移即 fail-closed）。异常仅记类型名（不拼接异常消息，
+            避免 URL/密钥类细节进日志）。"""
+            cfg = await evaluation_config_service.current()
+            try:
+                supply = await _judge_vision_supply_snapshot(
+                    provider_service, registry, evaluation_config_service,
+                    provider_id=cfg.evaluation_vision_provider_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "evaluation vision provider readiness failed: "
+                    + type(exc).__name__
+                )
+                supply = None
+            allowed, code = _evaluation_vision_gate(
+                evaluation_enabled=bool(cfg.evaluation_enabled),
+                vision_enabled=bool(settings.evaluation_vision_enabled),
+                data_release_enabled=bool(
+                    cfg.evaluation_vision_data_release_enabled
+                ),
+                provider_ready=supply is not None,
+                budget_sufficient=True,
+            )
+            return allowed, code, supply
+
+        async def _evaluation_vision_supply() -> JudgeVisionSupply | None:
+            """vision 供给 resolver（T4）：独立绑定的 C 类 vision Provider
+            快照路径；Provider 未就绪返回 None（适配器落 vision_unavailable，
+            不回落默认 Judge 供给或 env 基线）。"""
+            try:
+                return await _judge_vision_supply_snapshot(
+                    provider_service, registry, evaluation_config_service
+                )
+            except Exception as exc:
+                # 仅追加异常类型名，不拼接异常消息（避免 URL/密钥类细节进日志）
+                logger.warning(
+                    "evaluation vision supply resolution failed: "
+                    + type(exc).__name__
+                )
+                return None
+
         evaluation_capture = EvaluationCaptureService(
             policy_provider=lambda: _evaluation_capture_policy(
                 evaluation_config_service
+            ),
+            applicability_policy_provider=_evaluation_applicability_policy_provider(
+                evaluation_store
             ),
             evidence_store=evidence_store,
             evaluation_service=evaluation_ledger_service,
             queue_maxsize=settings.evaluation_capture_queue_maxsize,
             redactor=_evaluation_redactor,
             run_context_enabled=settings.evaluation_run_context_enabled,
+            counters=_evaluation_capture_counters,
+            # T2（T11 接线）：短期加密图片副本存储——capture 绑定受控
+            # 引用，vision B 类关闭时 judge 出站门拒绝（fail-closed）
+            image_store=evaluation_image_store,
+            # T5（T11 接线）：任务约束解析器（摘要密钥与副本密钥同源）——
+            # 已选样本提取 create_task 成功结果后写任务关联
+            task_constraints=_evaluation_constraint_parser,
+            task_link_store=evaluation_store,
         )
         # run_context 候选收集器（T4/T5）：仅开关开启时创建（关闭零开销，
         # 不建收集器/作用域），AgentGraphRunner 与 ContextService 共享同
@@ -1629,15 +1953,23 @@ def build_application_services(
             )
 
             _run_context_collector = RunContextCandidateCollector()
-        # #28：本地 producer 捕获计数持久化——重启不归零 + counter epoch
-        # 稳定（Gauge 覆盖率口径跨重启一致）；仅 evaluation 启用时装配
-        from app.application.evaluation_capture import (
-            PersistingCaptureCounters,
+        # T5（T11 接线）：task_api 直接创建路径的准入 + 采样 + 任务关联
+        # 写入监听器（TaskService 构造时注入 task_created_listener；B 类
+        # 关闭时组合根本不装配——TaskService 不注入监听器，零行为）
+        from app.application.evaluation_task_linkage import (
+            EvaluationTaskLinkageListener,
         )
 
-        evaluation_capture.counters = PersistingCaptureCounters(
-            evaluation_store
+        _evaluation_task_created_listener = EvaluationTaskLinkageListener(
+            policy_provider=lambda: _evaluation_capture_policy(
+                evaluation_config_service
+            ),
+            constraints=_evaluation_constraint_parser,
+            store=evaluation_store,
+            counters=_evaluation_capture_counters,
         )
+        # #12：本地 producer 捕获计数持久化已前移至 capture 构造
+        # （T11 计数单源：capture/worker/终态/副本存储共用同一实例）
         # 删除传播（T18）：注册为 session post-delete handler（tombstone
         # 先行，post-delete 失败不阻塞业务删除）；langfuse 就绪时注册其
         # 为 langfuse sink 的外部删除端（DELETE /api/public/scores/{id}，
@@ -1726,6 +2058,17 @@ def build_application_services(
                 "model": settings.evaluation_judge_provider_model or None,
             }
 
+        # T11（vision B 类缝）：vision 出站开启时注入副本读取端口——
+        # image_loader（EvaluationImageStore.load，(copy_id, subject_digest)
+        # 同形状）与 image_status_loader（status_reason 失效原因投影，
+        # expired -> image_expired 细分）。B 类关闭时保持 None（缺省
+        # fail-closed：vision 分支一律 policy_denied）。
+        if settings.evaluation_vision_enabled:
+            _vision_image_loader = evaluation_image_store.load
+            _vision_image_status_loader = evaluation_image_store.status_reason
+        else:
+            _vision_image_loader = None
+            _vision_image_status_loader = None
         _judge_evaluators = {
             metric: factory(
                 base_url=settings.evaluation_judge_provider_base_url,
@@ -1735,6 +2078,13 @@ def build_application_services(
                 default_supply_resolver=_evaluation_default_judge_supply,
                 run_context_authorized=_evaluation_run_context_authorized,
                 tool_path_allowed=_evaluation_tool_path_allowed,
+                # 视觉缝（T4/T11）：部署级四条件出站门与独立 vision 供给；
+                # image_loader/image_status_loader 仅 B 类开启时注入——
+                # 缺省 fail-closed（vision 分支一律 policy_denied）
+                image_loader=_vision_image_loader,
+                image_status_loader=_vision_image_status_loader,
+                vision_supply_resolver=_evaluation_vision_supply,
+                vision_authorized=_evaluation_vision_authorize,
             )
             for metric, factory in JUDGE_EVALUATOR_FACTORIES.items()
         }
@@ -1793,6 +2143,18 @@ def build_application_services(
                 calibration_status_from_store(evaluation_store, definition)
             ),
             per_call_token_estimate=DEFAULT_EVALUATION_PER_CALL_TOKENS,
+            # T11（vision B 类缝）：vision 价格上界 provider 仅 B 类开启时
+            # 注入——未注入时 vision 作业价格未知即 price_unknown 跳过
+            vision_price_provider=(
+                (lambda: EVALUATION_VISION_PRICE_UPPER_BOUND_USD)
+                if settings.evaluation_vision_enabled
+                else None
+            ),
+            # T9（T11 接线）：受控副本早期释放端口（vision 作业门在 worker
+            # 内部：仅 vision 作业终态提交释放，默认关闭时零行为）
+            image_copy_releaser=evaluation_image_store.release,
+            # T9（T11 接线）：vision 跳过细分码计数（producer 计数单源）
+            counters=_evaluation_capture_counters,
         )
         # Langfuse sink（T9）：实例已在删除传播装配处构造（同一实例供
         # 投递 worker 与外部删除端复用）；四字段同时为空 = sink 关闭。
@@ -1850,6 +2212,8 @@ def build_application_services(
                 else None
             ),
             delivery_worker=evaluation_delivery_worker,
+            # T9（T11 接线）：删除/撤权传播到图片受控副本（立即释放）
+            image_store=evaluation_image_store,
         )
         # 双向依赖拆环：账本证据清理路由到删除传播，删除传播撤销回调
         # 账本——构造后注入（账本可重入守卫防递归，见 ledger 实现）。
@@ -2980,6 +3344,16 @@ def build_application_services(
                 if artifact_service is not None
                 else None
             ),
+            # T9（spec 92）：任务删除传播到评估子域（关联关闭、派生作业
+            # 撤销、远端分数撤销）；评估删除服务缺省（未装配）时零行为
+            on_task_deleted_handlers=(
+                [evaluation_deletion_service.handle_task_deleted]
+                if evaluation_deletion_service is not None
+                else None
+            ),
+            # T5/T11：task_api 直接创建路径的评估准入监听器（评估子域
+            # 装配时注入；后台消费、异常隔离，绝不阻断创建）
+            task_created_listener=_evaluation_task_created_listener,
             workspace_ref_validator=_validate_workspace_ref,
         )
         # TaskService.dispatch_tick delegates to TaskRunService (late-bind).
@@ -3044,6 +3418,68 @@ def build_application_services(
         )
         tool_service.executor = CompositeToolExecutor(
             routes, fallback=McpToolExecutor(mcp_service)
+        )
+
+    # ------------------------------------------------------------------
+    # 任务终态 reconciler 装配（plan T6/T11，spec 决策 5/9/10）：B 类
+    # evaluation_task_terminal_enabled 开启且依赖子域（task/artifact/
+    # evaluation）齐备才装配；任一缺失 fail-fast（闭环装配不全不启动，
+    # 对齐 B 类"装配失败即拒绝启动"语义）。关闭时循环永不启动（服务
+    # 保持 None，已落库关联由删除传播与 TTL 管控）。
+    # ------------------------------------------------------------------
+    if (
+        settings.evaluation_enabled
+        and settings.evaluation_task_terminal_enabled
+    ):
+        if (
+            task_registry is None
+            or task_service is None
+            or artifact_service is None
+        ):
+            raise ValueError(
+                "evaluation_task_terminal_enabled 需要 task_enabled 与 "
+                "artifacts_enabled 子域（终态补查/制品核验端口缺失，装配"
+                "期 fail-fast）"
+            )
+        from app.application.evaluation_task_terminal import (
+            EvaluationTaskTerminalService,
+        )
+
+        evaluation_task_terminal_service = EvaluationTaskTerminalService(
+            task_reader=task_registry,
+            manifest_reader=_EvaluationTerminalManifestReader(
+                task_service, task_registry
+            ),
+            artifact_port=artifact_service,
+            store=evaluation_store,
+            constraints=_evaluation_constraint_parser,
+            evidence_store=evidence_store,
+            evaluation_service=evaluation_ledger_service,
+            service="n-agent",
+            enabled=True,
+            scan_seconds=settings.evaluation_task_terminal_scan_seconds,
+            verify_window_seconds=(
+                settings.evaluation_task_terminal_verify_window_seconds
+            ),
+            counters=_evaluation_capture_counters,
+        )
+        # 终态通知接线（T11）：任务终态转移（TaskRunService notifier 端
+        # 口，仅 terminal/waiting_approval 目标）按键唤醒 reconciler；
+        # 无终态通知管道的路径（如 task_api 直接取消）依赖 30s 扫描循环
+        # 收敛（既有语义：唤醒仅是提前扫描，不改变判定）
+        if task_run_service is not None:
+            task_run_service.notifier = _EvaluationTaskTerminalNotifyAdapter(
+                task_run_service.notifier, evaluation_task_terminal_service
+            )
+
+    # wake_link 接线（T11，评审修复 1）：task_api 直接创建路径关联落库
+    # 成功后立即按键唤醒终态 reconciler——监听器先于终态服务创建，组合
+    # 根在此后填充引用；终态 B 类关闭时后填充 None（监听器跳过唤醒，
+    # 行为与未接线一致）。聊天工具路径 capture 链路无唤醒缝，其关联由
+    # 周期扫描收敛。
+    if _evaluation_task_created_listener is not None:
+        _evaluation_task_created_listener.set_terminal_service(
+            evaluation_task_terminal_service
         )
 
     # Sandbox assembly (T24)
@@ -4111,6 +4547,8 @@ def build_application_services(
         evaluation_annotation_service=evaluation_annotation_service,
         evaluation_analytics_service=evaluation_analytics_service,
         evaluation_execution_service=evaluation_execution_service,
+        evaluation_image_store=evaluation_image_store,
+        evaluation_task_terminal_service=evaluation_task_terminal_service,
     )
 
 
@@ -4473,6 +4911,23 @@ def application_runtime(settings: Settings | None = None):
             logger.exception("observability shutdown failed")
 
 
+@asynccontextmanager
+async def evaluation_capture_runtime(services: ApplicationServices):
+    """Run and drain capture in the CLI or ACP entry's event loop."""
+    capture = getattr(services, "evaluation_capture", None)
+    if capture is None:
+        yield
+        return
+    await capture.start()
+    try:
+        yield
+    finally:
+        try:
+            await capture.queue.drain()
+        finally:
+            await capture.stop()
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     from app.infrastructure.observability.setup import SERVICE_NAME
 
@@ -4564,6 +5019,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await services.evaluation_deletion_service.start()
                 except Exception:
                     logger.exception("evaluation deletion runner start failed")
+            # 任务终态 reconciler 周期循环（plan T6/T11）：启动即扫一次，
+            # 随后按 B 类 scan_seconds 周期或终态通知唤醒；B 类关闭时
+            # 服务未装配，循环永不启动
+            if services.evaluation_task_terminal_service is not None:
+                try:
+                    await services.evaluation_task_terminal_service.start()
+                except Exception:
+                    logger.exception("evaluation task terminal start failed")
             # C1（质量修复轮）+ #1 + T8：启动期幂等注册定义——
             # feedback.helpful（chat.js Run 详情反馈引用）与 spec 8 正式
             # 指标预设（自动 evaluator 的生产注册入口：线上样本作业展开
@@ -4851,6 +5314,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await services.evaluation_deletion_service.stop()
                 except Exception:
                     logger.exception("evaluation deletion runner stop failed")
+            if services.evaluation_task_terminal_service is not None:
+                try:
+                    await services.evaluation_task_terminal_service.stop()
+                except Exception:
+                    logger.exception("evaluation task terminal stop failed")
             if services.evaluation_worker is not None:
                 # m2：经公共方法收口 Judge HTTP 客户端生命周期（不穿透
                 # 私有属性）

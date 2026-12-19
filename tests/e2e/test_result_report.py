@@ -24,8 +24,10 @@ def test_otel_case_links_comparison_instead_of_one_trace_and_aggregate_rebases(t
     report.write_report(child, state)
     text = (child / "result.md").read_text()
     assert "[查看对比结果](comparison/comparison.md)" in text
-    assert "[查看Trace]" not in text
-    assert "2 条，见对比结果" in text
+    assert "[Trace]" not in text
+    assert "[Langfuse]" not in text
+    assert "| 分类 | 用例 | 结果 | Trace | Langfuse |" in text
+    assert "| PASS | [查看对比结果](comparison/comparison.md) | 无 |" in text
     parent = tmp_path / "all"
     merged = report.aggregate_report("all", [child], 0)
     report.write_report(parent, merged)
@@ -52,6 +54,7 @@ def test_trace_link_keeps_configured_origin_subpath_and_org():
 @pytest.mark.parametrize("value", ["", "bad-id", "0" * 32])
 def test_invalid_trace_id_has_no_link(value):
     assert report.trace_url("http://grafana.localhost/explore", value) is None
+    assert report.langfuse_url(value) is None
 
 
 def test_failed_case_keeps_trace_and_unstarted_case_has_no_fake_link(tmp_path):
@@ -65,8 +68,8 @@ def test_failed_case_keeps_trace_and_unstarted_case_has_no_fake_link(tmp_path):
     assert saved["cases"][1]["result"] == "SKIP"
     assert saved["cases"][1]["trace_url"] is None
     markdown = (tmp_path / "report.md").read_text()
-    assert markdown.count("[查看Trace](") == 1
-    assert "未执行" in markdown
+    assert markdown.count("[Trace](") == 1
+    assert "| SKIP | 无 | 无 |" in markdown
     assert "exemplar" not in markdown
 
 
@@ -77,10 +80,11 @@ def test_management_checks_have_persistent_results_and_explicit_trace_reason(tmp
     report.write_report(tmp_path, state)
     markdown = (tmp_path / "report.md").read_text()
     assert "Artifact" in markdown and "PASS" in markdown
-    assert "| 分类 | 用例 | 结果 | TraceID | 链接 |" in markdown
+    assert "| 分类 | 用例 | 结果 | Trace | Langfuse |" in markdown
     assert "| 制品 |" in markdown
-    assert "管理接口" in markdown
-    assert "查看Trace" not in markdown
+    assert "管理接口" not in markdown
+    assert "[Trace]" not in markdown
+    assert "| PASS | 无 | 无 |" in markdown
 
 
 def test_aggregate_flattens_all_categories_and_retains_trace(tmp_path):
@@ -97,9 +101,10 @@ def test_aggregate_flattens_all_categories_and_retains_trace(tmp_path):
     merged = report.aggregate_report("all-1", [tmp_path / name for name in ("conv-1", "art-1", "otel-1")], 1)
     report.write_report(tmp_path / "all-1", merged)
     markdown = (tmp_path / "all-1/report.md").read_text()
-    assert markdown.count("| 分类 | 用例 | 结果 | TraceID | 链接 |") == 2
+    assert markdown.count("| 分类 | 用例 | 结果 | Trace | Langfuse |") == 2
     assert all(f"| {category} |" in markdown for category in ("对话", "制品", "OTel"))
-    assert "a" * 32 in markdown and "[查看Trace](" in markdown
+    assert "a" * 32 in markdown and "[Trace](" in markdown
+    assert "[Langfuse](http://langfuse.localhost/project/n-agent-local-project/traces/" + "a" * 32 + ")" in markdown
     assert len(merged["cases"]) == 5
 
 
@@ -151,7 +156,8 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
     summaries = list((repo / "locals/e2e-reports").glob("e2e-*/report.json"))
     assert len(summaries) == 1
     merged = json.loads(summaries[0].read_text())
-    assert {c["category"] for c in merged["cases"]} == ({"对话", "制品"} if failed_suite else {"对话", "制品", "OTel", "评估"})
+    categories = list(dict.fromkeys(c["category"] for c in merged["cases"]))
+    assert categories == (["对话"] if failed_suite else ["对话", "制品", "OTel", "评估"])
     assert merged["exit_code"] == completed.returncode
     if failed_suite:
         assert any(case["result"] == "FAIL" for case in merged["cases"])
@@ -177,8 +183,8 @@ def test_report_separates_last_attempt_from_previous_attempts_with_identical_tab
     state = {"run_id": "retry", "suite": "all", "cases": [row(3, "PASS"), row(1, "FAIL"), row(2, "FAIL")]}
     report.write_report(tmp_path, state)
     markdown = (tmp_path / "result.md").read_text()
-    final, retries = markdown.split("## 最终结果\n\n")[1].split("## 重试记录\n\n")
-    header = "| 分类 | 用例 | 结果 | TraceID | 链接 |\n|---|---|---|---|---|"
+    final, retries = markdown.split("## 结果详情\n\n")[1].split("## 重试记录\n\n")
+    header = "| 分类 | 用例 | 结果 | Trace | Langfuse |\n|---|---|---|---|---|"
     assert header in final and header in retries
     assert "尝试3" in final and "尝试1" not in final and "尝试2" not in final
     assert "尝试1" in retries and "尝试2" in retries and "尝试3" not in retries
@@ -194,6 +200,40 @@ def test_summary_counts_cases_not_messages_traces_or_retry_attempts():
     ]
     cases += [{"category": "OTel", "id": "c1", "result": "FAIL"}]
     assert report.render_summary(cases) == "最终结果：通过1/2（失败1，跳过0）；其中1/2个用例进行了重试。"
+
+
+def test_overview_table_sits_above_final_results_and_counts_cases_by_category():
+    cases = [
+        {"category": "对话", "case_id": "c1", "attempt": 1, "attempt_result": "FAIL",
+         "result": "FAIL", "id": "m1"},
+        {"category": "对话", "case_id": "c1", "attempt": 2, "attempt_result": "FAIL",
+         "result": "FAIL", "id": "m1"},
+        {"category": "对话", "case_id": "c1", "attempt": 3, "attempt_result": "PASS",
+         "result": "PASS", "id": "m1"},
+        {"category": "对话", "case_id": "c2", "attempt": 1, "attempt_result": "PASS",
+         "result": "PASS", "id": "m2"},
+        {"category": "制品", "id": "artifacts", "result": "PASS"},
+        {"category": "评估", "id": "reconciliation", "result": "SKIP"},
+    ]
+    markdown = report.render_sections(cases)
+    summary = markdown.split("## 结果详情")[0]
+    assert "## 结果汇总" in summary
+    assert "| - | 总计 | 对话 | 制品 | 评估 |" in summary
+    assert "| 用例个数 | 4 | 2 | 1 | 1 |" in summary
+    assert "| 通过个数 | 3 | 2 | 1 | 0 |" in summary
+    assert "| 重试次数 | 2 | 2 | 0 | 0 |" in summary
+    assert markdown.index("## 结果汇总") < markdown.index("## 结果详情")
+
+
+def test_overview_places_online_evaluation_reconciliation_after_evaluation():
+    cases = [
+        {"category": "评估对账", "case_id": "r1", "attempt": 1, "result": "PASS"},
+        {"category": "评估", "id": "reconciliation", "result": "PASS"},
+        {"category": "对话", "case_id": "c1", "attempt": 1, "result": "PASS"},
+    ]
+    summary = report.render_overview(cases)
+    assert "| - | 总计 | 对话 | 评估 | 评估对账 |" in summary
+    assert "| 用例个数 | 3 | 1 | 1 | 1 |" in summary
 
 
 def test_aggregate_preserves_retry_identity_from_conversation_report(tmp_path):
@@ -222,11 +262,11 @@ def test_default_otel_report_excludes_manual_comparison():
     assert [c["id"] for c in report.new_report("manual", comparison_only=True)["cases"]] == ["langfuse-comparison"]
 
 
-def test_evaluation_suite_report_has_four_cases_and_persists(tmp_path):
+def test_evaluation_suite_report_has_three_cases_and_persists(tmp_path):
     state = report.new_evaluation_report("eval-1")
     assert state["suite"] == "evaluation-e2e"
     assert [case["id"] for case in state["cases"]] == [
-        "reconciliation", "experiment", "fault", "unlinked"]
+        "reconciliation", "experiment", "unlinked"]
     assert all(case["category"] == "评估" for case in state["cases"])
     state["cases"][0].update(result="PASS", reason="")
     report.finish(state, "http://grafana.localhost/explore", 0)
@@ -234,3 +274,45 @@ def test_evaluation_suite_report_has_four_cases_and_persists(tmp_path):
     markdown = (tmp_path / "result.md").read_text()
     assert "| 评估 |" in markdown
     assert "三元对账" in markdown
+
+
+def test_disconnect_probe_identity_is_trace_bound_and_unambiguous():
+    run = "1b4c2762-18b3-4688-acaa-b0f5f4bc266d"
+    session = "otel-smoke-cancel-batch"
+    span = {"name": "invoke_agent n-agent", "traceId": "a"*32,
+            "attrs": {"gen_ai.conversation.id": session, "nagent.agent.run_id": run}}
+    trace = {"traceId": "a"*32, "spans": [span]}
+    assert report.disconnect_probe_target(trace, "batch") == {
+        "target_service": "n-agent", "session_id": session, "run_id": run}
+    assert report.disconnect_probe_target(trace, "other") is None
+    assert report.disconnect_probe_target({**trace, "traceId": "b"*32}, "batch") is None
+    trace["spans"].append({**span, "attrs": {**span["attrs"], "nagent.agent.run_id": "b"*36}})
+    assert report.disconnect_probe_target(trace, "batch") is None
+
+
+def test_probe_report_keeps_scores_and_omits_trace_payload(tmp_path, monkeypatch):
+    import sys
+
+    run = "1b4c2762-18b3-4688-acaa-b0f5f4bc266d"
+    trace = tmp_path / "trace.json"
+    trace.write_text(json.dumps({"traceId": "a"*32, "spans": [{
+        "name": "invoke_agent n-agent", "traceId": "a"*32,
+        "attrs": {"gen_ai.conversation.id": "otel-smoke-cancel-batch",
+                  "nagent.agent.run_id": run, "other": "secret-marker"},
+    }]}))
+    for args in (["init", "batch"], ["trace", "cancel", str(trace)]):
+        monkeypatch.setattr(sys, "argv", ["result_report.py", str(tmp_path), *args])
+        report.main()
+    markdown = (tmp_path / "result.md").read_text()
+    assert "问答分保留" in markdown and run in markdown
+    raw = (tmp_path / "report.json").read_text()
+    assert "secret-marker" not in raw
+    assert json.loads(raw)["cases"][-1]["disconnect_probe"]["run_id"] == run
+
+
+def test_probe_malformed_identity_remains_unattributed():
+    span = {"name": "invoke_agent n-agent", "traceId": "a"*32,
+            "attrs": {"gen_ai.conversation.id": "otel-smoke-cancel-batch",
+                      "nagent.agent.run_id": 123}}
+    trace = {"traceId": "a"*32, "spans": [span]}
+    assert report.disconnect_probe_target(trace, "batch") is None

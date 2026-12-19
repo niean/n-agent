@@ -1319,3 +1319,50 @@ def test_evaluation_enabled_by_default_and_env_can_disable(monkeypatch):
     assert Settings(_env_file=None).evaluation_enabled is True
     monkeypatch.setenv('N_AGENT_EVALUATION_ENABLED', 'false')
     assert Settings(_env_file=None).evaluation_enabled is False
+
+
+# ---------------------------------------------------------------------------
+# Evaluation 视觉/任务终态 B 类配置（plan T11）
+# ---------------------------------------------------------------------------
+
+
+def test_evaluation_vision_and_task_terminal_defaults():
+    settings = Settings(_env_file=None)
+    assert settings.evaluation_vision_enabled is False
+    assert settings.evaluation_image_copy_key == ""
+    assert settings.evaluation_task_terminal_enabled is False
+    assert settings.evaluation_task_terminal_scan_seconds == 30
+    assert settings.evaluation_task_terminal_verify_window_seconds == 600
+
+
+def test_evaluation_vision_and_task_terminal_env_overrides(monkeypatch):
+    monkeypatch.setenv("N_AGENT_EVALUATION_VISION_ENABLED", "true")
+    monkeypatch.setenv("N_AGENT_EVALUATION_TASK_TERMINAL_ENABLED", "true")
+    monkeypatch.setenv("N_AGENT_EVALUATION_TASK_TERMINAL_SCAN_SECONDS", "15")
+    monkeypatch.setenv(
+        "N_AGENT_EVALUATION_TASK_TERMINAL_VERIFY_WINDOW_SECONDS", "1200"
+    )
+    settings = Settings(_env_file=None)
+    assert settings.evaluation_vision_enabled is True
+    assert settings.evaluation_task_terminal_enabled is True
+    assert settings.evaluation_task_terminal_scan_seconds == 15
+    assert settings.evaluation_task_terminal_verify_window_seconds == 1200
+
+
+@pytest.mark.parametrize(
+    "field",
+    ("evaluation_task_terminal_scan_seconds", "evaluation_task_terminal_verify_window_seconds"),
+)
+def test_evaluation_task_terminal_seconds_must_be_positive(field):
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, **{field: 0})
+
+
+def test_evaluation_task_terminal_requires_evaluation_enabled():
+    with pytest.raises(ValueError, match="evaluation_task_terminal_enabled"):
+        Settings(_env_file=None, evaluation_task_terminal_enabled=True, evaluation_enabled=False)
+
+
+def test_evaluation_vision_requires_evaluation_enabled():
+    with pytest.raises(ValueError, match="evaluation_vision_enabled"):
+        Settings(_env_file=None, evaluation_vision_enabled=True, evaluation_enabled=False)

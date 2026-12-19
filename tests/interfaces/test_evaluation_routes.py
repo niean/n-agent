@@ -4230,9 +4230,11 @@ class TestRunScoresRoute:
         # metrics 按 created_at DESC
         assert [m["result_id"] for m in run1["metrics"]] == [ts2, ts1]
         for metric in run1["metrics"]:
+            # T8 投影：成员行带 skip_reason/detail_code（值行为 None）
             assert set(metric) == {
                 "result_id", "metric_name", "typed_value", "passed",
                 "status", "provenance", "created_at",
+                "skip_reason", "detail_code",
             }
             assert isinstance(metric["result_id"], str)
             assert isinstance(metric["metric_name"], str)

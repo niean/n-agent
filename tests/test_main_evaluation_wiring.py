@@ -35,6 +35,7 @@ from app.config import Settings
 from app.infrastructure.evaluation.store import SQLiteEvaluationStore
 from app.main import (
     _EvaluationJudgeDispatch,
+    _evaluation_applicability_policy_provider,
     build_application_services,
     build_evaluation_services,
     create_app,
@@ -195,6 +196,68 @@ def test_enabled_assembles_evaluation_subsystem(tmp_path: Path):
     # Langfuse 未配置（B 类四字段空）-> 不装配投递 worker，worker 无 sink
     assert services.evaluation_delivery_worker is None
     assert services.evaluation_worker._sinks == ()
+
+
+def test_enabled_binds_applicability_policy_provider(tmp_path: Path):
+    """T3（spec-261216 准入与适用性）：组合根为捕获服务绑定采集端有效
+    启用定义策略——与 worker 线上选择同一语义；未启用定义/非自动方法
+    不进入策略集合；读取失败返回 None（拒采并计数）。"""
+    services = build_application_services(
+        _settings(tmp_path, evaluation_enabled=True)
+    )
+    capture = services.evaluation_capture
+    provider = capture._applicability_policy_provider
+    assert provider is not None
+    store = services.evaluation_store
+
+    async def _register():
+        from app.domain.evaluation.models import EvaluatorDefinition
+
+        for definition_id, version, method, kinds in (
+            ("agent.task_success", "v2", "deterministic", ("agent_run",)),
+            ("custom.metric", "v1", "deterministic", ("retrieval",)),
+        ):
+            await services.evaluation_ledger_service.register_definition(
+                EvaluatorDefinition(
+                    definition_id=definition_id,
+                    version=version,
+                    metric_name=definition_id,
+                    target_kind=kinds,
+                    method=method,
+                    required_fields=(),
+                    evidence_policy="snapshot",
+                    output_type="number",
+                    range_or_categories=(0.0, 1.0),
+                    direction="higher_is_better",
+                    material_hash={},
+                    judge_model=None,
+                    judge_params={},
+                    timeout_seconds=30,
+                    budget=None,
+                    ci_admissible=False,
+                )
+            )
+            usage = await store.get_definition_usage(definition_id, version)
+            await store.upsert_definition_usage(
+                definition_id,
+                version,
+                online_enabled=True,
+                expected_revision=usage["revision"] if usage else 0,
+                updated_by="test",
+            )
+
+    asyncio.run(_register())
+    enabled = provider()
+    assert "agent.task_success" in enabled
+    # agent_run 成员 + online_enabled 才进入策略集合
+    assert "custom.metric" not in enabled
+
+    class _BrokenStore:
+        def list_definitions_with_usage_sync(self, *, target_kind=None):
+            raise RuntimeError("store down")
+
+    broken = _evaluation_applicability_policy_provider(_BrokenStore())
+    assert broken() is None
 
 
 def test_enabled_wires_capture_hooks(tmp_path: Path):
@@ -1308,13 +1371,15 @@ def test_startup_backfill_enables_automatic_definitions(tmp_path: Path):
         else:
             assert row["usage"] is not None
             # 收敛语义：每评估器仅保留自然序最新启用版本（answer_relevance
-            # 最新为 v3，faithfulness 最新为 v2，旧版本均被收敛停用）
+            # 最新为 v4，faithfulness 最新为 v3，旧版本均被收敛停用）
             assert row["usage"]["online_enabled"] is (
                 (row["definition_id"], row["version"]) not in {
                     ("agent.scenario_quality", "v1"),
                     ("agent.answer_relevance", "v1"),
                     ("agent.answer_relevance", "v2"),
+                    ("agent.answer_relevance", "v3"),
                     ("agent.answer_faithfulness", "v1"),
+                    ("agent.answer_faithfulness", "v2"),
                 }
             )
     assert human_ids == {"feedback.helpful", "feedback.session_helpful"}
@@ -1375,7 +1440,7 @@ def test_restart_backfill_preserves_disabled_usage(tmp_path: Path):
     asyncio.run(
         store.upsert_definition_usage(
             "agent.task_success",
-            "v1",
+            "v2",
             online_enabled=False,
             expected_revision=1,
             updated_by="n-agent",
@@ -1407,8 +1472,8 @@ def test_restart_backfill_preserves_disabled_usage(tmp_path: Path):
     rows = asyncio.run(store.list_definitions_with_usage())
     by_key = {(r["definition_id"], r["version"]): r for r in rows}
     # 用户停用不复活（重启回填不触碰 enabled=0 用户状态）
-    assert by_key[("agent.task_success", "v1")]["usage"]["online_enabled"] is False
-    assert by_key[("agent.task_success", "v1")]["usage"]["updated_by"] == "n-agent"
+    assert by_key[("agent.task_success", "v2")]["usage"]["online_enabled"] is False
+    assert by_key[("agent.task_success", "v2")]["usage"]["updated_by"] == "n-agent"
     # 标记之后注册的定义保持 disabled
     assert by_key[("custom.metric", "v1")]["usage"]["online_enabled"] is False
     # 其余自动定义仍启用
@@ -1467,13 +1532,15 @@ def test_backfill_once_rolls_back_on_failure(tmp_path: Path, monkeypatch):
             assert row["usage"]["online_enabled"] is False
         else:
             # 收敛语义：每评估器仅保留自然序最新启用版本（answer_relevance
-            # 最新为 v3，faithfulness 最新为 v2，旧版本均被收敛停用）
+            # 最新为 v4，faithfulness 最新为 v3，旧版本均被收敛停用）
             assert row["usage"]["online_enabled"] is (
                 (row["definition_id"], row["version"]) not in {
                     ("agent.scenario_quality", "v1"),
                     ("agent.answer_relevance", "v1"),
                     ("agent.answer_relevance", "v2"),
+                    ("agent.answer_relevance", "v3"),
                     ("agent.answer_faithfulness", "v1"),
+                    ("agent.answer_faithfulness", "v2"),
                 }
             )
 
@@ -2466,7 +2533,7 @@ def test_v9_reset_wiring_preserves_config_clears_history_and_replays_backfill(
         expected_version=0,
         updated_by="manual",
     ))
-    # 降版构造旧账本：保留 1001/1002/1003 数据标记，清除 schema 9 版本行
+    # 降版构造旧账本：保留 1001/1002/1003 数据标记，清除 schema 版本行
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             "DELETE FROM evaluation_schema_migrations "
@@ -2485,7 +2552,7 @@ def test_v9_reset_wiring_preserves_config_clears_history_and_replays_backfill(
         finally:
             conn.close()
 
-    assert _read_wiring_user_version(db_path) == 9
+    assert _read_wiring_user_version(db_path) == 10
     # C 类覆盖值保留（evaluation_config 不在重置清单）
     overrides = json.loads(
         _rows("SELECT config_json FROM evaluation_config WHERE id = 1")[0][0]
@@ -2508,9 +2575,9 @@ def test_v9_reset_wiring_preserves_config_clears_history_and_replays_backfill(
     # 内建注册成功后回填重跑：自动定义启用，agent_run 预设为双目标数组
     rows = asyncio.run(SQLiteEvaluationStore(db_path).list_definitions_with_usage())
     by_key = {(r["definition_id"], r["version"]): r for r in rows}
-    assert by_key[("agent.task_success", "v1")]["usage"]["online_enabled"] is True
+    assert by_key[("agent.task_success", "v2")]["usage"]["online_enabled"] is True
     assert by_key[("feedback.helpful", "v1")]["usage"]["online_enabled"] is False
-    assert set(by_key[("agent.task_success", "v1")]["target_kind"]) == {
+    assert set(by_key[("agent.task_success", "v2")]["target_kind"]) == {
         "agent_run", "experiment_item",
     }
 
@@ -2518,7 +2585,7 @@ def test_v9_reset_wiring_preserves_config_clears_history_and_replays_backfill(
     store2 = SQLiteEvaluationStore(db_path)
     asyncio.run(store2.upsert_definition_usage(
         "agent.task_success",
-        "v1",
+        "v2",
         online_enabled=False,
         expected_revision=1,
         updated_by="manual-operator",
@@ -2552,10 +2619,10 @@ def test_v9_reset_wiring_preserves_config_clears_history_and_replays_backfill(
     by_key = {(r["definition_id"], r["version"]): r for r in rows}
     assert by_key[("custom.metric", "v1")]["target_kind"] == ["retrieval"]
     assert (
-        by_key[("agent.task_success", "v1")]["usage"]["online_enabled"] is False
+        by_key[("agent.task_success", "v2")]["usage"]["online_enabled"] is False
     )
     assert (
-        by_key[("agent.task_success", "v1")]["usage"]["updated_by"]
+        by_key[("agent.task_success", "v2")]["usage"]["updated_by"]
         == "manual-operator"
     )
     assert by_key[("kb.recall_at_5", "v1")]["usage"]["online_enabled"] is True

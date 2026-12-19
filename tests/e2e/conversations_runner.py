@@ -17,7 +17,8 @@
   第十四节 浏览器接管（BrowserTakeoverHelper：challenge 流程 + CDP 输密）
   第十五节 清单（validate_manifest + ManifestRecorder，删除的唯一权威依据）
   第十六节 清理（Cleaner：取消静止 -> 按序删除 -> 回读验证）
-  第十七节 编排入口（main + 回放/cleanup-only 编排）
+  第十七节 评估对账与 C 类配置注入（独立入口按需触发：隔离配置 PATCH/回读/恢复 + 收敛等待）
+  第十八节 编排入口（main + 回放/cleanup-only 编排）
 
 约束：
 - 禁止 import 任何 app.* 模块（黑盒客户端语义）。
@@ -56,6 +57,12 @@ _trace_spec = importlib.util.spec_from_file_location(
     "e2e_trace_report", Path(__file__).with_name("trace_report.py"))
 _trace_report = importlib.util.module_from_spec(_trace_spec)
 _trace_spec.loader.exec_module(_trace_report)
+
+_recon_spec = importlib.util.spec_from_file_location(
+    "e2e_evaluation_reconciliation",
+    Path(__file__).with_name("evaluation_reconciliation.py"))
+_recon = importlib.util.module_from_spec(_recon_spec)
+_recon_spec.loader.exec_module(_recon)
 
 # =============================================================================
 # 第一节: 异常与常量
@@ -836,6 +843,28 @@ class DashboardDriver:
             return response.status_code, payload
         return self._wrap_http("post", _do)
 
+    def patch(self, path, json_body=None, headers=None, timeout=None):
+        """通用 PATCH 辅助：返回 (status_code, parsed_json_or_None)。
+
+        不 raise_for_status：C 类配置 CAS 冲突（409）等业务码由调用方判定；
+        网络/传输错误仍经 _wrap_http 收敛为 ReplayError。
+        """
+        def _do():
+            kwargs = {}
+            if headers is not None:
+                kwargs["headers"] = headers
+            if json_body is not None:
+                kwargs["json"] = json_body
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            response = self._client.patch(path, **kwargs)
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            return response.status_code, payload
+        return self._wrap_http("patch", _do)
+
     def get_raw(self, path, params=None, headers=None, timeout=None):
         """通用 GET 辅助：返回 (status_code, parsed_json_or_None)。
 
@@ -1094,7 +1123,7 @@ class AcpDriver:
         return "".join(self.client.chunks)
 
     def close(self):
-        """关闭连接并 terminate/reap 子进程；未启动时为 no-op。"""
+        """关闭连接并等待子进程刷新采集与观测队列。"""
         if self._loop is None:
             return
         try:
@@ -1151,7 +1180,8 @@ class AcpDriver:
         from acp.transports import spawn_stdio_transport
 
         self._transport_cm = spawn_stdio_transport(
-            "n-agent", "acp", env=_acp_subprocess_env(os.environ))
+            "n-agent", "acp", env=_acp_subprocess_env(os.environ),
+            shutdown_timeout=5)
         reader, writer, self._process = await self._transport_cm.__aenter__()
         self._conn = connect_to_agent(
             self.client, input_stream=writer, output_stream=reader,
@@ -1207,28 +1237,28 @@ class AcpDriver:
             except Exception:
                 pass
             self._conn = None
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
-            await asyncio.gather(self._stderr_task, return_exceptions=True)
-            self._stderr_task = None
         process = self._process
         self._process = None
+        if self._transport_cm is not None:
+            try:
+                # SDK closes stdin first, then escalates if the process hangs.
+                await self._transport_cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+            self._transport_cm = None
         if process is not None:
             try:
-                process.terminate()
                 await asyncio.wait_for(process.wait(), timeout=5)
-            except (asyncio.TimeoutError, ProcessLookupError):
+            except asyncio.TimeoutError:
                 try:
                     process.kill()
                     await process.wait()
                 except ProcessLookupError:
                     pass
-        if self._transport_cm is not None:
-            try:
-                await self._transport_cm.__aexit__(None, None, None)
-            except Exception:
-                pass
-            self._transport_cm = None
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            await asyncio.gather(self._stderr_task, return_exceptions=True)
+            self._stderr_task = None
 
 
 # =============================================================================
@@ -3201,7 +3231,254 @@ Cleaner._HANDLERS = {
 
 
 # =============================================================================
-# 第十七节: 编排入口（main + 回放/cleanup-only 编排）
+# 第十七节: 评估对账与 C 类配置注入
+# =============================================================================
+#
+# T10（spec-261216）：conversations E2E 与线上评估共用隔离部署。本节承担：
+# - C 类隔离配置：GET /chat/evaluations/config -> PATCH（expected_version
+#   CAS，字段带 evaluation_ 前缀）-> GET 回读核对，再发请求；运行结束恢复
+#   原值（不覆盖用户配置）；
+# - 评估对账：在清理或切账本前按只读账本对账应评事件；无应评事件不等待；
+#   收敛窗口以最后一条应评业务事件为起点（更晚应评证据重置），最多等
+#   15 分钟常量；对账验收失败经 combine_exit_codes 返回非零（4），功能
+#   verdict 独立。
+# - A2 准入归因：capture 计数差（before=配置注入时快照）与逐例样本归因。
+
+EVALUATION_LEDGER_ENV = "N_AGENT_EVALUATION_LEDGER_PATH"
+EVALUATION_CONFIG_PATH = "/chat/evaluations/config"
+
+# 评估配置/自检等辅助端点的 HTTP 超时（driver 默认 180s 过长）。
+_EVAL_HTTP_TIMEOUT = 30.0
+
+
+def apply_evaluation_config(driver):
+    """C 类隔离配置注入：GET -> PATCH(CAS) -> GET 回读核对。
+
+    返回 {"patch", "restore", "effective", "effective_confirmed"}；restore
+    为被注入字段的原值映射（含未设置字段的 None），供运行结束恢复原配置。
+    原配置未覆盖的 allowlist/provider 字段以清除语义（None/空串）恢复，
+    避免在共享配置上留下 override。
+    PATCH 之前的失败抛 ReplayError（未注入无值可恢复）；PATCH 成功后的
+    回读失败或核对不一致不抛异常，返回 effective_confirmed=False 并保留
+    restore 快照——注入值可能已生效，调用方仍须执行恢复，不残留注入值。
+    """
+    current = driver.get(EVALUATION_CONFIG_PATH, timeout=_EVAL_HTTP_TIMEOUT)
+    if not isinstance(current, dict) or "version" not in current:
+        raise ReplayError("evaluations config 响应非法")
+    original_config = current.get("config") or {}
+    overridden = set(current.get("overridden_fields") or [])
+    providers = driver.get("/chat/providers", timeout=_EVAL_HTTP_TIMEOUT)
+    patch = _recon.build_evaluation_config_patch(
+        original_config, providers if isinstance(providers, list) else [])
+    if not patch:
+        return {"patch": {}, "restore": {},
+                "effective": dict(original_config),
+                "effective_confirmed": True}
+    status, payload = driver.patch(
+        EVALUATION_CONFIG_PATH,
+        json_body={"patch": patch, "expected_version": current["version"]},
+        timeout=_EVAL_HTTP_TIMEOUT)
+    if status != 200 or not isinstance(payload, dict):
+        raise ReplayError(f"evaluations config PATCH http {status}")
+    restore = {}
+    for key in patch:
+        if key in overridden:
+            restore[key] = original_config.get(key)
+        elif key == "evaluation_session_source_allowlist":
+            restore[key] = None  # null 清除覆盖，回落 env 基线
+        elif key in ("evaluation_judge_provider_id",
+                     "evaluation_vision_provider_id"):
+            restore[key] = ""  # 空串清除覆盖
+        else:
+            restore[key] = original_config.get(key)
+    try:
+        effective = driver.get(EVALUATION_CONFIG_PATH,
+                               timeout=_EVAL_HTTP_TIMEOUT)
+        effective_config = effective.get("config") \
+            if isinstance(effective, dict) else None
+    except ReplayError:
+        # 回读失败：PATCH 可能已生效，保留快照交由调用方恢复。
+        return {"patch": patch, "restore": restore, "effective": {},
+                "effective_confirmed": False}
+    confirmed = _recon.config_effective(effective_config, patch)
+    return {"patch": patch, "restore": restore,
+            "effective": effective_config or {},
+            "effective_confirmed": confirmed}
+
+
+def restore_evaluation_config(driver, snapshot):
+    """恢复注入前配置（best-effort）；返回是否恢复成功。"""
+    restore = (snapshot or {}).get("restore") or {}
+    if not restore:
+        return True
+    try:
+        current = driver.get(EVALUATION_CONFIG_PATH,
+                             timeout=_EVAL_HTTP_TIMEOUT)
+        if not isinstance(current, dict) or "version" not in current:
+            return False
+        status, _ = driver.patch(
+            EVALUATION_CONFIG_PATH,
+            json_body={"patch": restore,
+                       "expected_version": current["version"]},
+            timeout=_EVAL_HTTP_TIMEOUT)
+        return status == 200
+    except ReplayError:
+        return False
+
+
+def reconcile_evaluation(report, *, ledger_path, effective_config=None,
+                         trace_page_url="", capture_before=None, wait=True,
+                         monotonic=time.monotonic, sleep=time.sleep,
+                         expected_sinks=None):
+    """对账区：等待收敛 -> 分类 -> 汇总/验收 -> A2 归因 -> 报告行。
+
+    在清理或切账本前调用；无应评事件不等待、不读账本（skipped）。
+    回执免评回合（trace_context.receipt_exempt）不计入应评事件、不驱动
+    等待窗口，仍单独列示对账行。
+    配置开启但账本缺失/不可读/无采集计数时 disabled 不是合法出口：追加
+    gate 行（missing）令对账验收失败（控制器决策 7）。
+    预期投递 sink 集默认从部署环境推导（本进程运行于服务容器内，docker
+    exec 继承 compose 注入的 N_AGENT_OTEL_ENABLED / N_AGENT_EVALUATION_
+    LANGFUSE_* B 类 env；宿主单测无这些变量 -> 空集不预期），显式传参
+    可覆盖。对账失败由调用方经 combine_exit_codes 返回非零，功能 verdict
+    独立。
+    """
+    if expected_sinks is None:
+        expected_sinks = _recon.expected_sinks_from_env()
+    events_all = _recon.extract_evaluable_events(report)
+    final_attempts = {
+        case.get("id", ""): max(a.get("attempt", 1) for a in case["attempts"])
+        for case in report.get("cases", []) if case.get("attempts")
+    }
+
+    def _is_final(row):
+        return row.get("attempt", 1) == final_attempts.get(row.get("case_id"), 1)
+
+    events = [e for e in events_all
+              if _is_final(e) and not e.get("receipt_exempt")]
+    if not any(not e.get("receipt_exempt") for e in events_all):
+        return {"skipped": "无应评事件，不等待", "passed": True,
+                "timed_out": False, "waited": False, "rows": [],
+                "summary": _recon.compute_score_summary([]),
+                "classification": {"rows": [], "orphans": []}, "a2": None}
+    session_ids = {e.get("session_id") for e in events
+                   if e.get("session_id")}
+
+    def _read():
+        ledger = _recon.read_ledger(ledger_path, session_ids=session_ids)
+        if ledger is not None and effective_config is not None:
+            ledger = {**ledger,
+                      "evaluation_enabled": bool(effective_config.get(
+                          "evaluation_enabled", True))}
+        return ledger
+
+    def _rows(classification):
+        return classification["rows"] + classification["orphans"]
+
+    historical_sessions = {e.get("session_id") for e in events_all
+                           if not _is_final(e)} - {e.get("session_id") for e in events}
+
+    def _final_rows(rows):
+        return [r for r in rows if _is_final(r) and not (
+            r.get("kind") == "orphan" and r.get("session_id") in historical_sessions
+        )]
+
+    config_enabled = bool((effective_config or {}).get("evaluation_enabled",
+                                                       True))
+
+    def _with_gate(rows_):
+        if not config_enabled or not events:
+            return rows_
+        ledger_now = _read()
+        if ledger_now is not None and ledger_now.get("capture"):
+            return rows_
+        # 配置开启但账本缺失/不可读/无采集计数：disabled 不合法，验收失败。
+        return rows_ + [{
+            "case_id": None, "attempt": 1, "message_id": None,
+            "kind": "gate", "session_id": None, "task_id": None,
+            "source": "", "status": "missing", "wait_status": "timed_out",
+            "sample_id": None, "policy_version": None,
+            "decision": "missing", "trace_id": None,
+            "reason": "评估配置开启但账本缺失或无采集计数"
+                      "（disabled 不合法，验收失败）",
+            "metrics": []}]
+
+    classification = _recon.classify_events(
+        events_all, _read(), expected_sinks=expected_sinks)
+    rows = _with_gate(_rows(classification))
+    waited = False
+    timed_out = False
+    if wait and events and not _recon.is_converged(_final_rows(rows)):
+        waited = True
+        window = _recon.convergence_window(events)
+        # 事件集不变：窗口起点预计算一次，轮询只重读账本证据标记。
+        event_marker = window["initial_marker"]
+
+        def poll():
+            ledger = _read()
+            current = _recon.classify_events(
+                events_all, ledger, expected_sinks=expected_sinks)
+            marker = _recon.latest_evidence_marker(
+                events, ledger, initial_marker=event_marker)
+            return _recon.is_converged(_final_rows(_rows(current))), marker, current
+
+        classification, timed_out = _recon.wait_for_convergence(
+            poll, monotonic=monotonic, sleep=sleep,
+            already_elapsed=window["already_elapsed"],
+            initial_marker=window["initial_marker"])
+        if timed_out:
+            # 超时未收敛：已到评分却无结果记 missing_result，其余未终态
+            # 或出口未收敛仍 pending，且对账验收失败。
+            classification = _recon.classify_events(
+                events_all, _read(), deadline_crossed=True,
+                expected_sinks=expected_sinks)
+        rows = _with_gate(_rows(classification))
+    verdict = _recon.reconciliation_verdict(_final_rows(rows))
+    summary = _recon.compute_score_summary(_final_rows(classification["rows"]))
+    report_rows = _recon.report_rows(rows, summary, verdict=verdict)
+    for row in report_rows:
+        row["trace_url"] = _trace_report.trace_url(
+            trace_page_url, row.get("trace_id"))
+    # A2 准入归因：入口计数差与逐例样本归因（无法唯一归因记 unknown）。
+    a2 = None
+    ledger_after = _read()
+    capture_after = (ledger_after or {}).get("capture") if ledger_after \
+        else None
+    if capture_after is not None:
+        attributed = {}
+        policy_versions = set()
+        for row in classification["rows"]:
+            if row.get("decision") == "selected" and row.get("sample_id"):
+                attributed[row.get("case_id")] = \
+                    attributed.get(row.get("case_id"), 0) + 1
+            if row.get("policy_version"):
+                policy_versions.add(row["policy_version"])
+        a2 = _recon.attribute_capture(
+            (capture_before or {}).get("values"),
+            capture_after.get("values"),
+            attributed,
+            policy_version=sorted(policy_versions)[0]
+            if policy_versions else "",
+            evaluation_enabled=bool((effective_config or {}).get(
+                "evaluation_enabled", True)),
+            counter_epoch_changed=bool(
+                capture_before
+                and capture_before.get("counter_epoch")
+                != capture_after.get("counter_epoch")))
+    # 原始分类持久化（Data Flow 4 逐行字段 + 指标版本/值或原因/出口）；
+    # set（sinks 等）转有序 list 保证 JSON 可序列化。
+    classification_json = json.loads(json.dumps(
+        {"rows": classification["rows"], "orphans": classification["orphans"]},
+        default=lambda o: sorted(o) if isinstance(o, (set, frozenset))
+        else str(o)))
+    return {"skipped": None, "passed": bool(verdict["passed"]),
+            "timed_out": timed_out, "waited": waited, "rows": report_rows,
+            "summary": summary, "classification": classification_json,
+            "a2": a2}
+
+
+# =============================================================================
+# 第十八节: 编排入口（main + 回放/cleanup-only 编排）
 # =============================================================================
 #
 # 严格按 spec Data Flow 8 步编排：校验数据集 -> 逐用例 [预检（browser 项在建
@@ -4182,6 +4459,25 @@ def _run_replay_locked(args, deps):
         print(f"ERROR 初始化失败: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 
+    # 评估对账前置（仅独立入口 evaluation_reconciliation.sh 传入账本路径
+    # 时启用；核心对话 E2E 不注入评估 env、不改评估配置）：C 类隔离配置
+    # 注入（回读有效配置再发请求）与入口计数基线。注入失败记警告并降级
+    # （功能回放不阻断，对账按 disabled 处理）。
+    evaluation_ledger = deps.environ.get(EVALUATION_LEDGER_ENV) or ""
+    eval_config_snapshot = None
+    capture_before = None
+    if evaluation_ledger:
+        try:
+            eval_config_snapshot = apply_evaluation_config(driver)
+            if not eval_config_snapshot.get("effective_confirmed", True):
+                print("WARN 评估配置回读未生效，运行结束仍恢复原值",
+                      file=sys.stderr)
+        except ReplayError as exc:
+            print(f"WARN 评估配置注入失败，对账将按 disabled/未知处理: "
+                  f"{_truncate(str(exc), 300)}", file=sys.stderr)
+        pre_ledger = _recon.read_ledger(evaluation_ledger)
+        capture_before = pre_ledger.get("capture") if pre_ledger else None
+
     report = {"run_id": run_id,
               "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
               "finished_at": None, "cases": [],
@@ -4223,6 +4519,44 @@ def _run_replay_locked(args, deps):
         - report["summary"]["passed"]
     any_fail = report["summary"]["failed"] > 0
     report["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+
+    # 评估对账：在清理或切账本前完成（无应评事件不等待）；运行结束恢复
+    # 注入前配置（不覆盖用户配置）。对账验收失败 -> 退出码非零（4），
+    # 功能 verdict 独立。
+    reconciliation = None
+    recon_failed = False
+    if evaluation_ledger:
+        try:
+            trace_page_url = ""
+            try:
+                snapshot = driver.get("/chat/observations/otel", timeout=5)
+                if isinstance(snapshot, dict) \
+                        and snapshot.get("status") != "disabled":
+                    trace_page_url = (snapshot.get("links") or {}).get(
+                        "Trace", "") or ""
+            except ReplayError:
+                trace_page_url = ""
+            reconciliation = reconcile_evaluation(
+                report, ledger_path=evaluation_ledger,
+                effective_config=(eval_config_snapshot or {}).get("effective"),
+                trace_page_url=trace_page_url,
+                capture_before=capture_before)
+        except Exception as exc:
+            recon_failed = True
+            reconciliation = {"passed": False, "timed_out": False,
+                              "waited": False, "rows": [],
+                              "summary": {},
+                              "classification": {"rows": [], "orphans": []},
+                              "a2": None,
+                              "error": f"{type(exc).__name__}: "
+                                       f"{_truncate(str(exc), 300)}"}
+        if eval_config_snapshot is not None \
+                and not restore_evaluation_config(driver, eval_config_snapshot):
+            print("WARN 评估配置恢复失败（原值回写未确认）", file=sys.stderr)
+        if reconciliation and not reconciliation.get("passed", False):
+            recon_failed = True
+        report["reconciliation"] = reconciliation
+
     report_path = report_dir / "report.json"
     # 初始报告先落盘，清理结果随后并入重写。
     _write_report(report_path, report, secrets_)
@@ -4255,7 +4589,8 @@ def _run_replay_locked(args, deps):
     print(_trace_report.render_summary(_scrub_secrets(report, secrets_)))
     print(f"RESULT_FILE {report_dir / 'result.md'}")
     print(f"REPORT_DIR {report_dir}")
-    return compute_exit_code(any_fail, runner_error, cleanup_failed)
+    exit_code = compute_exit_code(any_fail, runner_error, cleanup_failed)
+    return _recon.combine_exit_codes(exit_code, recon_failed)
 
 
 def run_replay(args, deps):

@@ -153,7 +153,12 @@ def _cmd_create(args) -> int:
 def _create_task(args, service, facts) -> int:
     if service is None:
         return _disabled()
-    kwargs: dict[str, Any] = {"title": args.title, "created_by": getattr(args, "created_by", "") or "cli"}
+    kwargs: dict[str, Any] = {
+        "title": args.title,
+        "created_by": getattr(args, "created_by", "") or "cli",
+        # T5: 直接创建入口的受信来源（评估准入决策 11）；不虚构对话来源
+        "creation_source": "cli",
+    }
     if getattr(args, "body", None):
         kwargs["body"] = args.body
     if getattr(args, "priority", None) is not None:
@@ -178,7 +183,26 @@ def _create_task(args, service, facts) -> int:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         kwargs["scheduled_at"] = dt
-    task = asyncio.run(service.create_task(**kwargs))
+
+    async def _create_and_flush():
+        task = await service.create_task(**kwargs)
+        # T5: 退出前确认交接——创建监听器的后台消费在同一事件循环内
+        # 完成（进程退出会取消后台任务，待消费条目必须在本轮排空）
+        flush = getattr(service, "flush_task_created", None)
+        if flush is not None:
+            try:
+                await flush()
+            except Exception:
+                pass
+        stop = getattr(service, "stop_task_created_consumer", None)
+        if stop is not None:
+            try:
+                await stop()
+            except Exception:
+                pass
+        return task
+
+    task = asyncio.run(_create_and_flush())
     facts["details"].update(project_details(output_messages=_task_to_dict(task)))
     fmt = resolve_format(args)
     render_data(_task_to_dict(task), fmt=fmt, console=make_console())

@@ -21,7 +21,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from app.domain.evaluation.scenario import ScenarioCase
-from app.domain.evaluation.state import SkipReason
+from app.domain.evaluation.state import DETAIL_CODES, SkipReason
 
 def version_natural_key(version: str) -> tuple[tuple[int, int, str], ...]:
     """版本号自然序排序键：数字段按数值比较（v10 > v2），文本段按字典
@@ -72,6 +72,19 @@ MATERIAL_KEYS: tuple[str, ...] = ("rubric", "prompt", "code", "context_policy")
 # 该策略；启用由定义的显式策略决定，禁止依据版本数字猜测
 RUN_CONTEXT_POLICY_VISIBLE_V1: str = "visible.v1"
 
+# 视觉判分策略唯一允许值（T4）：携带 vision_policy 的定义只能声明该策略；
+# 语义为"仅本轮请求内嵌图片可出站（按原图评分）"，与 context_policy 同为
+# 定义冻结策略（material_hash 经 code 键参与定义哈希，漂移不得换供给）
+VISION_POLICY_SAME_TURN_IMAGES_V1: str = "same_turn_images.v1"
+
+# 图片证据上限（T2/T4 单一权威源）：采集端只查字节与数量；像素上限由
+# Judge 发送前图像管线消费（采集端不解码像素）。application 采集端与
+# infrastructure judge_provider 均从本模块导入，禁止消费方复制字面量。
+IMAGE_MAX_PER_TURN: int = 4
+IMAGE_MAX_BYTES_PER_IMAGE: int = 8 * 1024 * 1024
+IMAGE_MAX_BYTES_TOTAL: int = 16 * 1024 * 1024
+IMAGE_MAX_PIXELS: int = 16_000_000
+
 # 回答相关性新版规则（T8 冻结，与 v3 预设定义一起进入 material_hash；
 # 评分语义：当前明确请求优先 / 一致背景补指代 / 明确更正优先 / 仅同属性
 # 且时间可比且有明确更新关系才取新偏好 / 冲突不投票、接受澄清或合理对象 /
@@ -114,6 +127,10 @@ def validate_judge_material_consistency(
     - rubric 原文必须同时存在；
     - material_hash 必须同时包含 rubric 与 context_policy 两份摘要，
       分别与对应原文的 UTF-8 SHA-256 一致。
+    T4 扩展：携带 vision_policy 的定义额外要求：
+    - vision_policy 必须是封闭词表成员（VISION_POLICY_SAME_TURN_IMAGES_V1）；
+    - material_hash 必须包含 code 摘要且与 vision_policy 原文一致（视觉
+      策略经 code 键参与定义哈希，漂移不得换供给）。
     不携带 context_policy 的既有定义沿用旧格式，不做一致性强制
     （MATERIAL_KEYS 扩展不得破坏存量定义校验）。"""
     if not isinstance(judge_params, Mapping) or "context_policy" not in judge_params:
@@ -142,6 +159,21 @@ def validate_judge_material_consistency(
             "material_hash[context_policy] 与 judge_params.context_policy "
             "原文摘要不一致"
         )
+    if "vision_policy" in judge_params:
+        vision_policy = judge_params["vision_policy"]
+        if vision_policy != VISION_POLICY_SAME_TURN_IMAGES_V1:
+            raise EvaluationValidationError(
+                "judge_params.vision_policy 必须是 "
+                f"{VISION_POLICY_SAME_TURN_IMAGES_V1!r}: {vision_policy!r}"
+            )
+        if "code" not in material_hash:
+            raise EvaluationValidationError(
+                "携带 vision_policy 的定义 material_hash 缺少 'code' 摘要"
+            )
+        if material_hash["code"] != material_digest(vision_policy):
+            raise EvaluationValidationError(
+                "material_hash[code] 与 judge_params.vision_policy 原文摘要不一致"
+            )
 
 # 实验运行模式（spec 9.1：两种显式模式）
 EXPERIMENT_MODES: tuple[str, ...] = ("execute", "replay")
@@ -242,6 +274,160 @@ def _require_hex_id(value: Any, length: int, label: str) -> None:
         )
 
 
+# 快照 applicability 块的状态值域（spec 适用性判定）：definition_id ->
+# 三态判定；条目可附 detail 原因（可选，任意状态下均可携带，值为
+# detail_code 词表内的机器可读码）。常量供 worker 消费与采集端产出
+# 共用，禁止消费方复制字面量。
+APPLICABILITY_VALUES: tuple[str, ...] = (
+    "applicable",
+    "not_applicable",
+    "unknown",
+)
+
+# 快照 images 块条目的受控引用格式（eimage:{copy_id}）：快照只存受控
+# 引用，URL / base64 直址禁止入快照（原图字节仅存短期加密副本）
+_IMAGE_REF_PATTERN = re.compile(r"^eimage:[0-9a-zA-Z_-]{1,128}$")
+
+# images 条目禁止的直址键：出现即拒绝，防止直址绕过受控引用
+_SNAPSHOT_IMAGE_FORBIDDEN_KEYS: tuple[str, ...] = (
+    "url",
+    "data",
+    "data_url",
+    "base64",
+)
+
+# images 条目必填字段：版本、模态、位置、字节摘要、受控引用
+_SNAPSHOT_IMAGE_REQUIRED_KEYS: tuple[str, ...] = (
+    "version",
+    "media_type",
+    "ordinal",
+    "digest",
+    "ref",
+)
+
+
+def _validate_snapshot_images(images: Any) -> None:
+    """EvidenceSnapshot content 内可选 images 块的形状校验（仅形状，不
+    引入新聚合）：逐条校验版本/模态/位置/摘要/受控引用，拒绝直址；
+    旧快照缺块不校验（完全兼容）。"""
+    if not isinstance(images, (list, tuple)):
+        raise EvaluationValidationError(
+            f"images 块必须是条目列表: {images!r}"
+        )
+    seen_ordinals: set[int] = set()
+    for entry in images:
+        if not isinstance(entry, Mapping):
+            raise EvaluationValidationError(
+                f"images 条目必须是 Mapping: {entry!r}"
+            )
+        for key in _SNAPSHOT_IMAGE_FORBIDDEN_KEYS:
+            if key in entry:
+                raise EvaluationValidationError(
+                    f"images 条目禁止携带直址键 {key!r}"
+                    "（快照只允许受控引用 eimage:{copy_id}）"
+                )
+        missing = [
+            key
+            for key in _SNAPSHOT_IMAGE_REQUIRED_KEYS
+            if key not in entry
+        ]
+        if missing:
+            raise EvaluationValidationError(
+                f"images 条目缺少必填字段: {missing}"
+            )
+        version = entry["version"]
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version < 1
+        ):
+            raise EvaluationValidationError(
+                f"images 条目 version 必须是正整数: {version!r}"
+            )
+        media_type = entry["media_type"]
+        if (
+            not isinstance(media_type, str)
+            or not media_type.startswith("image/")
+            or len(media_type) <= len("image/")
+        ):
+            raise EvaluationValidationError(
+                f"images 条目 media_type 必须是 image/* 模态: {media_type!r}"
+            )
+        ordinal = entry["ordinal"]
+        if (
+            isinstance(ordinal, bool)
+            or not isinstance(ordinal, int)
+            or ordinal < 0
+        ):
+            raise EvaluationValidationError(
+                f"images 条目 ordinal 必须是非负整数: {ordinal!r}"
+            )
+        if ordinal in seen_ordinals:
+            raise EvaluationValidationError(
+                f"images 条目 ordinal 重复: {ordinal!r}"
+            )
+        seen_ordinals.add(ordinal)
+        _require_sha256_hex(entry["digest"], "images 条目 digest")
+        ref = entry["ref"]
+        if not isinstance(ref, str) or not _IMAGE_REF_PATTERN.match(ref):
+            raise EvaluationValidationError(
+                "images 条目 ref 必须是受控引用 eimage:{copy_id}"
+                f"（拒绝 URL/base64 直址）: {ref!r}"
+            )
+
+
+def _validate_snapshot_applicability(applicability: Any) -> None:
+    """EvidenceSnapshot content 内可选 applicability 块的形状校验（仅形状，
+    不引入新聚合）：definition_id -> 三态判定；条目可附 detail 原因
+    （可选，任意状态下均可携带，值为 DETAIL_CODES 词表成员）。旧快照
+    缺块不校验（完全兼容）。"""
+    if not isinstance(applicability, Mapping):
+        raise EvaluationValidationError(
+            "applicability 块必须是 Mapping（definition_id -> 判定）: "
+            f"{applicability!r}"
+        )
+    for definition_id, verdict in applicability.items():
+        _require_non_empty_str(
+            definition_id, "applicability 键（definition_id）"
+        )
+        if isinstance(verdict, str):
+            if verdict not in APPLICABILITY_VALUES:
+                raise EvaluationValidationError(
+                    f"applicability[{definition_id!r}] 非法判定: {verdict!r}，"
+                    f"仅允许 {APPLICABILITY_VALUES}"
+                )
+            continue
+        if not isinstance(verdict, Mapping):
+            raise EvaluationValidationError(
+                f"applicability[{definition_id!r}] 必须是状态字符串或 "
+                f"Mapping（applicability + 可选 detail）: {verdict!r}"
+            )
+        unknown_keys = set(verdict) - {"applicability", "detail"}
+        if unknown_keys:
+            raise EvaluationValidationError(
+                f"applicability[{definition_id!r}] 携带未知键: "
+                f"{sorted(unknown_keys)}"
+            )
+        status = verdict.get("applicability")
+        if status not in APPLICABILITY_VALUES:
+            raise EvaluationValidationError(
+                f"applicability[{definition_id!r}] 非法判定: {status!r}，"
+                f"仅允许 {APPLICABILITY_VALUES}"
+            )
+        if "detail" in verdict:
+            detail = verdict["detail"]
+            if not isinstance(detail, str) or not detail:
+                raise EvaluationValidationError(
+                    f"applicability[{definition_id!r}] detail 为 None 或"
+                    "非空字符串"
+                )
+            if detail not in DETAIL_CODES:
+                raise EvaluationValidationError(
+                    f"applicability[{definition_id!r}] detail 必须是 "
+                    f"DETAIL_CODES 词表成员: {detail!r}"
+                )
+
+
 @dataclass(frozen=True)
 class EvaluationTarget:
     """被评估目标的身份（spec 6.1）。
@@ -332,6 +518,11 @@ class EvidenceSnapshot:
     redaction_version 必填：脱敏版本是快照可复现性的一部分。正文超过
     EVIDENCE_SNAPSHOT_MAX_BYTES（2MiB）拒绝构造。
 
+    content 内可选 images / applicability 块仅做形状校验（不引入新
+    聚合）：images 条目只允许受控引用 eimage:{copy_id}，禁止 URL /
+    base64 直址；applicability 为 definition_id -> 三态判定 + 可选
+    detail 码。块缺失（旧快照）完全兼容；键显式存在（含 null）即校验。
+
     注意：JSON 规范化不折叠数值表示，1 与 1.0、0.0 与 -0.0 会产生不同
     hash；跨服务重算/比对 hash 前必须先钉死同一套规范化算法（如
     RFC 8785 JCS 风格），本实现的 canonical_json_bytes 即该契约的锚点。
@@ -348,6 +539,12 @@ class EvidenceSnapshot:
         _require_non_empty_str(self.redaction_version, "redaction_version")
         # 先用构造期副本算 hash，再整体冻结，防止外部字典事后变更
         content_copy = dict(self.content)
+        # 可选 images / applicability 块形状校验（仅形状，不引入新聚合）：
+        # 键显式存在即校验（显式 null 拒绝），键缺失不校验（旧快照兼容）
+        if "images" in content_copy:
+            _validate_snapshot_images(content_copy["images"])
+        if "applicability" in content_copy:
+            _validate_snapshot_applicability(content_copy["applicability"])
         data = canonical_json_bytes(content_copy)
         if len(data) > EVIDENCE_SNAPSHOT_MAX_BYTES:
             raise EvidenceSnapshotOversizedError(

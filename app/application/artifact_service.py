@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from difflib import unified_diff
+from typing import Any
 
 from app.application.information_flow_service import InformationFlowService, ReleaseResult
 from app.application.policy_audit_service import PolicyAuditService
@@ -702,6 +703,86 @@ class ArtifactService:
             )
         self._verify_revision_checksum(rev, data)
         return data, rev
+
+    # ------------------------------------------------------------------
+    # 任务终态清单按键核验端口（plan T6，spec-261216 3）
+    # ------------------------------------------------------------------
+
+    async def task_registered_artifacts(
+        self, task_id: str,
+    ) -> tuple[dict[str, Any], ...]:
+        """按键核验端口：任务归属的已注册制品投影（评估终态 reconciler 消费）。
+
+        仅返回 ``source_kind=task_artifact`` 且 ``source_context_ref=task_id``
+        的注册项 —— 评估核验不借父任务/子任务制品（spec：父交付仅认明确
+        关联的制品）。条目只投影核验所需元数据（注册状态/数量/类型/版本/
+        校验和），不携带制品正文。
+        """
+        page = await self._registry.list_artifacts(
+            source_kind=ArtifactSource.TASK_ARTIFACT,
+            source_context_ref=task_id,
+            limit=100,
+        )
+        entries: list[dict[str, Any]] = []
+        for art in page.items:
+            kind = art.kind
+            entries.append({
+                "artifact_id": art.id,
+                "name": art.name,
+                "kind": kind.value if hasattr(kind, "value") else str(kind),
+                "mime": art.mime,
+                "size": art.size,
+                "checksum": art.checksum,
+                "revision_id": art.current_revision_id,
+                "source_ref": art.source_ref,
+                "source_context_ref": art.source_context_ref,
+            })
+        entries.sort(key=lambda e: e["artifact_id"])
+        return tuple(entries)
+
+    async def read_task_submission_content(self, artifact_id: str) -> bytes:
+        """按终态提交时固化的初始修订读取制品内容（有界读取 + 校验和核验）。
+
+        spec：按终态提交的不可变版本核对，无法证明当前字节属于该次提交
+        时记缺证，不用后来改写的文件判分。读取目标固定为注册时创建的
+        ``revision_number=1`` 提交修订（后续修订是改写，不参与判分）；
+        校验和经 ``get_revision_content`` 复核，不符抛
+        ``ArtifactContentUnavailableError``。未迁移旧制品的 legacy 内容
+        即提交版本（注册即固化）。制品缺失抛 ArtifactNotFoundError。
+        """
+        art = await self._registry.get_artifact(artifact_id)
+        if art is None:
+            raise ArtifactNotFoundError(f"artifact not found: {artifact_id}")
+        if art.current_revision_id is None:
+            # 未迁移旧制品：legacy 内容即提交版本（有界读取）。
+            # 已知局限（评审缺陷 12 注记，行为不变）：此路径不做提交版本
+            # 校验和复核——legacy 内容在注册时即固化、无修订链可对账，
+            # 存储损坏只能由读取方按解码/读取异常按缺证处理。
+            if art.inline_content is not None:
+                return art.inline_content.encode("utf-8")
+            if art.content_ref is None:
+                raise ArtifactContentUnavailableError(
+                    f"artifact has no content: {artifact_id}"
+                )
+            return await self._content_store.read(
+                art.content_ref, max_bytes=self._config.artifact_max_bytes,
+            )
+        # 已知局限（评审缺陷 12 注记，行为不变）：提交修订定位走
+        # list_revisions 单页（limit=100，最新优先）。修订数超过 100 的
+        # 制品（正常任务终态提交只产生修订 1，此形态仅出现在被反复修订
+        # 的制品上）其修订 1 不在首页，会按"提交修订缺失"记缺证——
+        # 保守失败，绝不误用改写内容判分；如需精确覆盖应改用按
+        # revision_number 的点查端口。
+        page = await self._registry.list_revisions(artifact_id, limit=100)
+        submission = next(
+            (r for r in page.items if r.revision_number == 1), None,
+        )
+        if submission is None:
+            raise ArtifactContentUnavailableError(
+                f"submission revision not found: {artifact_id}"
+            )
+        data, _rev = await self.get_revision_content(artifact_id, submission.id)
+        return data
 
     # ------------------------------------------------------------------
     # Create

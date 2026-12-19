@@ -536,8 +536,8 @@ def build_config(public_key, secret_key, endpoint=DEFAULT_ENDPOINT, kb_endpoint=
     kb_spanevent.append('set(name, "event") where not IsMatch(name, "^(' + '|'.join(x.replace('.', '[.]') for x in KB_EVENTS) + ')$")')
 
     def exporter(auth_value, target):
-        return {'traces_endpoint': target, 'headers': {'Authorization': 'Basic ' + auth_value, 'x-langfuse-ingestion-version': '4'}, 'timeout': '10s',
-            'sending_queue': dict(enabled=True, sizer='bytes', queue_size=16777216, block_on_overflow=False, wait_for_result=False, num_consumers=2),
+        return {'traces_endpoint': target, 'headers': {'Authorization': 'Basic ' + auth_value, 'x-langfuse-ingestion-version': '4'}, 'timeout': '30s',
+            'sending_queue': dict(enabled=True, sizer='bytes', queue_size=16777216, block_on_overflow=False, wait_for_result=False, num_consumers=4),
             'retry_on_failure': dict(initial_interval='1s', max_interval='5s', max_elapsed_time='60s')}
 
     return {'processors': {

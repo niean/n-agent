@@ -912,6 +912,30 @@ class TestChannelCli:
 
 
 class TestChannelAcp:
+    @pytest.mark.asyncio
+    async def test_shutdown_waits_for_eof_before_signaling(self):
+        import asyncio
+
+        eof = asyncio.Event()
+
+        class Connection:
+            async def close(self):
+                eof.set()
+
+        class Process:
+            async def wait(self):
+                await eof.wait()
+                return 0
+
+            def terminate(self):
+                pytest.fail("a process exiting on EOF should not be terminated")
+
+        driver = cr.AcpDriver("/workspace")
+        driver._conn = Connection()
+        driver._process = Process()
+        await driver._ashutdown()
+        assert driver._process is None
+
     def test_driver_initial_state(self):
         driver = cr.AcpDriver(cwd="/tmp/x")
         assert driver.session_id is None

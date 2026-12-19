@@ -231,6 +231,9 @@ class UserTaskToolExecutor(ToolExecutor):
         created_by = str((ctx.trusted_metadata or {}).get("actor_id") or "chat")
         idempotency_key = f"chat:{origin_session_id}:{request.id}"
 
+        # T5 分流（design decision 11）：聊天工具创建不传 creation_source
+        # ——任务关联跟随父 run 的 capture 链路（已选样本提取本工具成功
+        # 结果写关联），task_api 直接创建路径的监听器不接管本路径。
         task = await self.service.create_task(
             title=title,
             body=goal,

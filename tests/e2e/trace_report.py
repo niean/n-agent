@@ -182,19 +182,37 @@ class TraceCollector:
         raise TraceCollectionError(reason, found.values())
 
 
+def _wait_otel_ready(driver, *, attempts=6, interval=2.0):
+    """自检就绪轮询：单次导出失败会把信号短暂打到 degraded（下一次成功
+    导出即恢复），对瞬时 degraded/自检请求超时在窗口内重试；disabled
+    立即返回（显式跳过，不算失败）。窗口耗尽抛出最后观测到的异常。"""
+    last_error = None
+    for _ in range(attempts):
+        try:
+            snapshot = driver.get("/chat/observations/otel", timeout=5)
+        except Exception as exc:
+            last_error = exc
+            time.sleep(interval)
+            continue
+        status = snapshot.get("status")
+        if status in ("disabled", "healthy"):
+            return snapshot
+        last_error = ValueError("OTel 自检非 healthy")
+        time.sleep(interval)
+    raise last_error if last_error is not None else ValueError("OTel 自检非 healthy")
+
+
 def collect_case(result, driver, environ):
     """Collect each sent message and its independent Task run before cleanup."""
     sent = [m for m in result.get("messages", []) if m.get("trace_context")]
     if not sent:
         return
     try:
-        snapshot = driver.get("/chat/observations/otel", timeout=5)
+        snapshot = _wait_otel_ready(driver)
         if snapshot.get("status") == "disabled":
             for message in sent:
                 message.update(traces=[], trace_reason="OTel 未启用")
             return
-        if snapshot.get("status") != "healthy":
-            raise ValueError("OTel 自检非 healthy")
         collector = TraceCollector(
             environ.get("N_AGENT_E2E_TEMPO_URL", "http://host.docker.internal:3200"),
             snapshot.get("links", {}).get("Trace", ""))
@@ -245,6 +263,12 @@ def _trace_failure(message, reason):
     message["reason"] = "; ".join(filter(None, [message.get("reason"), reason]))
 
 
+def trace_url(base_url, trace_id):
+    """公开转发 result_report.trace_url（runner 等外部模块统一入口，
+    不穿透 _report 内部属性）。"""
+    return _report.trace_url(base_url, trace_id)
+
+
 def report_cases(report):
     rows = []
     def add(name, result, trace=None, reason="", *, case_id, attempt, attempt_result):
@@ -273,11 +297,26 @@ def report_cases(report):
     if report.get("cleanup", {}).get("failed"):
         add("套件清理", "FAIL", reason="清理失败，详见 report.json 和运行日志",
             case_id="__cleanup__", attempt=1, attempt_result="FAIL")
+    # 评估对账区（T10）：runner 预构建的"评估对账"行，复用两节表约定；
+    # attempts 保留逐次（行带 attempt），汇总由 split_attempts 取最终尝试。
+    for row in (report.get("reconciliation") or {}).get("rows") or []:
+        rows.append({"category": row.get("category") or "评估对账",
+                     "id": row.get("name"), "name": row.get("name"),
+                     "result": row.get("result", "SKIP"),
+                     "trace_id": row.get("trace_id"),
+                     "trace_url": row.get("trace_url"),
+                     "reason": row.get("reason", ""),
+                     "case_id": row.get("case_id") or "__reconciliation__",
+                     "attempt": row.get("attempt", 1),
+                     "attempt_result": row.get("result", "SKIP")})
     return rows
 
 
 def render_summary(report):
-    return _report.render_summary(report_cases(report))
+    # 功能汇总只计功能用例；评估对账行仅进 result.md 两节表，不并入
+    # "最终结果：X/Y" 的用例计数。
+    return _report.render_summary([r for r in report_cases(report)
+                                   if r["category"] != "评估对账"])
 
 
 def render_report(report):

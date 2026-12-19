@@ -251,6 +251,9 @@ def register_task_routes(
                 model_override=payload.get("model_override"),
                 max_runtime_seconds=payload.get("max_runtime_seconds"),
                 scheduled_at=scheduled_at,
+                # T5: 直接创建入口的受信来源（评估准入决策 11）；不虚构
+                # 对话来源，任务关联由监听器按该来源独立准入
+                creation_source="dashboard",
             )
         except TaskValidationError as exc:
             return _task_error_response("task_invalid", str(exc), 422)

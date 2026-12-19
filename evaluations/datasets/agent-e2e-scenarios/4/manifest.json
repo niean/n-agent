@@ -215,7 +215,7 @@
         "source": {
           "repo_path": "tests/e2e/conversations/browser-login-pod.json",
           "source_case_id": "browser-login-pod",
-          "source_sha256": "95e87d27b23234986ca5107fb626f4d0e79bda75797cc406be65ec9ca8441dcb",
+          "source_sha256": "9cfeeabebff4435c8537e8e8cb6bfcfb10fbcbf75a7508f32dae792f7a1e7e30",
           "rules_version": "e2e-conversion-v2",
           "transformations": [
             "原样保留",
@@ -474,7 +474,7 @@
         "source": {
           "repo_path": "tests/e2e/conversations/memory-mem0-chat.json",
           "source_case_id": "memory-mem0-chat",
-          "source_sha256": "ca4a13d6f3c20c2dc429e9db4271c731caf94aeea102313d92f687590fca175a",
+          "source_sha256": "c707dd0af839bb26aa6ca1899de1a215135606818030cb11cbfc1dea455ca267",
           "rules_version": "e2e-conversion-v2",
           "transformations": [
             "mem0 原个人事实改为同文案的合成测试事实（专用测试命名空间，不读取用户个人记忆）",

@@ -392,6 +392,31 @@ class Settings(BaseSettings):
     # （重启后），不假定环境变量热加载。默认开启（2026-12-15 产品决策），
     # 部署可用 N_AGENT_EVALUATION_RUN_CONTEXT_ENABLED=false 显式关闭。
     evaluation_run_context_enabled: bool = Field(default=True)
+    # 线上评估视觉 Judge 总开关（B 类启动期 env-only，Dashboard 无写入口；
+    # 任务安全策略 A/B/C 三类中的 B 类）。四条件 AND 门之一：关闭时任何
+    # 图片不出站（vision 定义作业按 capability_disabled 跳过）；开启后仍
+    # 需 C 类 evaluation_vision_data_release_enabled 数据释放允许、独立
+    # vision Provider（supports_vision=True）与预算足够（worker 预留路径）。
+    # 按部署生效（重启后），不假定环境变量热加载。默认 False。
+    evaluation_vision_enabled: bool = Field(default=False)
+    # 评估图片副本 Fernet 密钥（B 类启动期 env-only，Dashboard 无写入口）。
+    # 空串 = 首次装配时生成并持久化到 {evaluation_ledger_path 所在目录}/
+    # evaluation_image.key（0600）；非空必须是合法 Fernet 密钥（非法值装配
+    # 期 fail-fast）。凭据不落库不进日志。
+    evaluation_image_copy_key: str = Field(default="")
+    # 线上评估任务终态 reconciler 总开关（B 类启动期 env-only，Dashboard
+    # 无写入口；任务安全策略 A/B/C 三类中的 B 类）。开启后组合根装配
+    # EvaluationTaskTerminalService 并在 lifespan 启动周期扫描循环（启动
+    # 即扫一次）；关闭时循环永不启动，已落库任务关联不补查。依赖 task
+    # 与 artifact 子域（终态补查/制品核验端口），任一缺失装配期 fail-fast。
+    evaluation_task_terminal_enabled: bool = Field(default=False)
+    # 终态扫描循环间隔秒数（B 类；>0）
+    evaluation_task_terminal_scan_seconds: int = Field(default=30, gt=0)
+    # 终态后制品完成确认重查期秒数（B 类；绝对截止持久化于关联记录，
+    # 重启不续期；>0）
+    evaluation_task_terminal_verify_window_seconds: int = Field(
+        default=600, gt=0
+    )
 
     model_config = SettingsConfigDict(env_file=".env", env_prefix="N_AGENT_", extra="ignore")
 
@@ -492,6 +517,21 @@ class Settings(BaseSettings):
             raise ValueError(
                 "evaluation_worker_concurrency must be <= "
                 "evaluation_worker_max_concurrency"
+            )
+        # 视觉/终态是评估子域的能力开关（B 类）：总闸关闭时开启子开关是
+        # 矛盾配置（静默 no-op 会掩盖部署错误），启动期 fail-fast
+        if self.evaluation_vision_enabled and not self.evaluation_enabled:
+            raise ValueError(
+                "evaluation_vision_enabled=True requires evaluation_enabled"
+                "=True（评估子域总闸关闭时视觉能力不可用）"
+            )
+        if (
+            self.evaluation_task_terminal_enabled
+            and not self.evaluation_enabled
+        ):
+            raise ValueError(
+                "evaluation_task_terminal_enabled=True requires "
+                "evaluation_enabled=True（评估子域总闸关闭时终态补查不可用）"
             )
         return self
 

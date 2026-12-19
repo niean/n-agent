@@ -197,15 +197,27 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION: int = 9
+SCHEMA_VERSION: int = 10
 
-# v9 schema 版本行名称（迁移日志）。v9 = target_kind 多值化：定义专用列
+# v10 schema 版本行名称（迁移日志）。v10 = 纯增量迁移（spec
+# spec-261216-online-evaluation-evidence 决策 8）：evaluation_results 增
+# detail_code TEXT 列（存量行保持 NULL）+ 新表 evaluation_task_links；
+# v9 账本在 _ensure_schema 事务内经 _upgrade_schema_v9_to_v10 增量升级，
+# 保留账本历史（旧结果行原样可读），不触发整体重置；更早版本（< 9）
+# 沿用整体重置路径，重建时按当前全量 DDL 直接获得 v10 形态。旧读者
+# 忽略新列。
+_SCHEMA_VERSION_NAME: str = "v10-detail-code-task-links"
+
+# v10 增量升级的起点版本：仅 user_version == 9 的账本走增量分流
+# （在 _reset_ledger_schema 之前拦截）；其余 legacy 版本仍整体重置。
+_V9_SCHEMA_VERSION: int = 9
+
+# v9 迁移历史（已被 v10 取代为当前版本）：v9 = target_kind 多值化：定义专用列
 # 改存规范 JSON 数组文本；旧账本（user_version < 9）不做增量迁移，而是
 # 在单个写事务内整体原子重置（历史账本清空重建，evaluation_config 与
 # 同库非账本数据保留；spec spec-261125-evaluator-multi-target-kind）。
 # 预设版本名规则（hash 后缀 -> 顺序整数 v{n}）为纯数据迁移、无 DDL 变化，
 # 不占 schema 版本：走独立迁移段 1004（_PRESET_VERSION_RENAME_VERSION）。
-_SCHEMA_VERSION_NAME: str = "v9-multi-target-kind"
 
 # T8 数据回填迁移（spec 4.3 usage 回填时序）：与 schema 版本共用
 # evaluation_schema_migrations 账本，但使用独立版本号段（1001 起），
@@ -297,7 +309,8 @@ _JSON_EACH_PROBE_SQL: str = "SELECT value FROM json_each(?) LIMIT 1"
 # - 增列 explanation（Judge 解释正文，worker 提交时按 spec 13 限长
 #   2000 UTF-8 字节；Langfuse 投影经 T9 comment 路径自动消费）。
 # results 表 DDL 与索引/触发器由 SCHEMA_SQL 装配共用（v9 重置整表重建
-# 后由同一清单重立索引与触发器）。
+# 后由同一清单重立索引与触发器）。v10 增列 detail_code：低基数细分原因
+# （词表 DETAIL_CODES，state.py），纯增量迁移对 v9 旧库 ALTER TABLE ADD。
 _EVALUATION_RESULTS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS evaluation_results (
     result_id TEXT PRIMARY KEY,
@@ -309,6 +322,7 @@ CREATE TABLE IF NOT EXISTS evaluation_results (
     metric_version TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     skip_reason TEXT,
+    detail_code TEXT,
     typed_value_json TEXT,
     passed INTEGER,
     explanation TEXT,
@@ -347,6 +361,43 @@ BEGIN
     SELECT RAISE(ABORT, 'evaluation_results is immutable (revisions create new results)');
 END""",
 )
+
+# 任务关联记录（v10，spec spec-261216-online-evaluation-evidence 决策 5/9）：
+# 已选样本与本轮成功 create_task 的关联。task_id 全局唯一（按 task_id
+# 幂等 upsert，重复 capture 不重复写）；status='pending' 是等待终态的
+# 唯一开放态（三种 pending 区分之一），终态由轮询 reconciler 按键补查
+# （禁遍历重准入）后经 close_task_link 离开 pending。constraint_summary
+# 只落规则标识/计数/摘要版本，不落明文预期内容。Additive table：v9 旧库
+# 经 _upgrade_schema_v9_to_v10 幂等补建，不重置历史。
+_EVALUATION_TASK_LINKS_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS evaluation_task_links ("
+    "task_id TEXT PRIMARY KEY, "
+    "service TEXT NOT NULL DEFAULT '', "
+    "owner TEXT, "
+    "selected INTEGER NOT NULL DEFAULT 1, "
+    "parent_task_id TEXT, "
+    "protected_goal TEXT, "
+    "terminal_version TEXT, "
+    "frozen_submission TEXT, "
+    "revoked_at TEXT, "
+    "source TEXT NOT NULL DEFAULT '', "
+    "origin_session_id TEXT, "
+    "parent_run_id TEXT, "
+    "policy_version TEXT, "
+    "constraint_summary_json TEXT, "
+    "status TEXT NOT NULL DEFAULT 'pending', "
+    "terminal_deadline_at TEXT, "
+    "created_at TEXT NOT NULL, "
+    "updated_at TEXT NOT NULL)"
+)
+_EVALUATION_TASK_LINKS_INDEX_DDL: str = (
+    "CREATE INDEX IF NOT EXISTS idx_task_links_status "
+    "ON evaluation_task_links(status, terminal_deadline_at)"
+)
+
+# 任务关联状态封闭词表（决策 9：status='pending' 是等待终态的唯一开放态，
+# 终态快照提交后经 close_task_link 离开 pending；禁止消费方自造状态）
+TASK_LINK_STATUSES: frozenset[str] = frozenset({"pending", "closed"})
 
 # T10 窗口快照的目标 trace 身份 GLOB 模式（32 位 / 16 位小写 hex）；
 # 与 EvaluationTarget 的 hex 校验同一判定，用于 unlinked 计数。
@@ -695,7 +746,20 @@ _SCHEMA_SQL_RESULTS_SECTION = (
     + "".join(ddl + ";\n" for ddl in _EVALUATION_RESULTS_INDEX_DDL)
 )
 
-SCHEMA_SQL = SCHEMA_SQL_HEAD + _SCHEMA_SQL_RESULTS_SECTION + SCHEMA_SQL_TAIL
+# 任务关联表与其索引由 _EVALUATION_TASK_LINKS_TABLE_SQL /
+# _EVALUATION_TASK_LINKS_INDEX_DDL 常量装配（SCHEMA_SQL 与 v9->v10 增量
+# 升级共用同一 DDL，避免双处维护漂移）。
+
+SCHEMA_SQL = (
+    SCHEMA_SQL_HEAD
+    + _SCHEMA_SQL_RESULTS_SECTION
+    + SCHEMA_SQL_TAIL
+    + "\n"
+    + _EVALUATION_TASK_LINKS_TABLE_SQL
+    + ";\n"
+    + _EVALUATION_TASK_LINKS_INDEX_DDL
+    + ";\n"
+)
 
 
 def _split_sql_statements(sql: str) -> tuple[str, ...]:
@@ -1121,7 +1185,7 @@ class SQLiteEvaluationStore:
             raise EvaluationStoreError(
                 "评估账本 schema 落后：user_version="
                 f"{version} 低于当前支持的 v{SCHEMA_VERSION}，"
-                "只读入口不触发重置（请先启动服务完成 v9 升级再执行"
+                "只读入口不触发重置（请先启动服务完成账本升级再执行"
                 "只读诊断）"
             )
 
@@ -1146,26 +1210,29 @@ class SQLiteEvaluationStore:
         return conn
 
     def _ensure_schema(self) -> None:
-        """Schema 初始化与版本判定（v9）。
+        """Schema 初始化与版本判定（v10）。
 
         库状态以 ``PRAGMA user_version`` + 实际旧账本表存在性区分，不以
         数据行或共享迁移表最大版本号判版（子适配器 1002/1003 等标记不
         参与 schema 版本比较）：
         - 空库（user_version=0 且无账本表）：直接初始化；
-        - 旧账本（user_version < 当前版本，含无版本标记但有历史表的
-          未打标库）：在单个写事务内整体原子重置（历史清空重建，
-          evaluation_config 与同库非账本数据保留），全部成功才提交
-          当前 schema 版本；
+        - v9 账本（user_version == 9）：在单个写事务内纯增量升级
+          （detail_code 列 + evaluation_task_links 表），保留账本历史，
+          不整体重置（决策 8：旧结果保持可读）；
+        - 其余旧账本（user_version < 9，含无版本标记但有历史表的未打标
+          库）：在单个写事务内整体原子重置（历史清空重建，evaluation_config
+          与同库非账本数据保留），全部成功才提交当前 schema 版本；
         - 当前库（user_version == SCHEMA_VERSION）：幂等补建缺失表/索引，
           保留数据；
         - 未来版本（user_version > SCHEMA_VERSION）：拒绝打开，内容原样。
 
         json_each 探测先于任何可能写入的初始化（含 journal mode 变更与
         建表脚本）；版本判定在 ``BEGIN IMMEDIATE`` 写锁后进行，并发首启
-        串行化后重判（旧账本只重置一次）。重置全程逐条 execute DDL，
-        禁止 executescript（隐式提交会破坏重置事务原子性）；异常整体
+        串行化后重判（旧账本只迁移/重置一次）。迁移全程逐条 execute DDL，
+        禁止 executescript（隐式提交会破坏迁移事务原子性）；异常整体
         回滚并向上报告，禁止删库文件切换版本。"""
         self._probe_json_each_support()
+        upgraded_incrementally = False
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1179,6 +1246,13 @@ class SQLiteEvaluationStore:
                 if state == "current":
                     self._apply_schema_statements(conn)
                     self._record_version_row(conn)
+                elif state == "legacy" and old_version == _V9_SCHEMA_VERSION:
+                    # v9 -> v10 独立增量分流（在 _reset_ledger_schema 之前
+                    # 拦截）：纯增量迁移保留账本历史，不整体重置
+                    self._apply_schema_statements(conn)
+                    self._upgrade_schema_v9_to_v10(conn)
+                    self._record_version_row(conn)
+                    upgraded_incrementally = True
                 else:
                     self._reset_ledger_schema(conn)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -1186,12 +1260,18 @@ class SQLiteEvaluationStore:
             except Exception:
                 conn.rollback()
                 raise
-        if state == "legacy":
+        if state == "legacy" and not upgraded_incrementally:
             # 提交成功后才记录一次重置（单条，不含任何行内容）
             logger.info(
                 "评估账本 schema 重置完成：旧账本（user_version=%s）历史数据 "
                 "已清空并重建为 %s；evaluation_config 与同库非账本数据保留",
                 old_version,
+                _SCHEMA_VERSION_NAME,
+            )
+        elif upgraded_incrementally:
+            logger.info(
+                "评估账本 schema 增量升级完成：v9 -> %s（detail_code 列 + "
+                "任务关联表），账本历史保留",
                 _SCHEMA_VERSION_NAME,
             )
         elif state == "empty":
@@ -1229,8 +1309,9 @@ class SQLiteEvaluationStore:
         """在写锁内判定库状态，返回 (state, user_version)。
 
         state ∈ empty / legacy / current / future：空库与"仅配置库"（有
-        evaluation_config 但无账本表）都归 empty；user_version < 9 且存在
-        任一账本表（含未打标的 user_version=0 旧库）归 legacy。"""
+        evaluation_config 但无账本表）都归 empty；user_version < 10 且存在
+        任一账本表（含未打标的 user_version=0 旧库）归 legacy；v9（== 9）
+        由 _ensure_schema 独立分流为增量升级，其余 legacy 整体重置。"""
         row = conn.execute("PRAGMA user_version").fetchone()
         user_version = int(row[0])
         if user_version > SCHEMA_VERSION:
@@ -1271,6 +1352,28 @@ class SQLiteEvaluationStore:
                 # Lost a concurrent-startup race: the other starter
                 # recorded the same version row. Idempotent success.
                 pass
+
+    @staticmethod
+    def _upgrade_schema_v9_to_v10(conn: sqlite3.Connection) -> None:
+        """v9 -> v10 纯增量升级（决策 8，不重置账本历史）。
+
+        - evaluation_results 增 detail_code TEXT 列：先 PRAGMA table_info
+          探测（幂等），缺列才 ALTER TABLE ADD；存量行保持 NULL；
+        - 幂等补建 evaluation_task_links（CREATE TABLE IF NOT EXISTS，
+          与新库 DDL 同源）。
+
+        任一步失败由调用方整体回滚，v9 库原样保留。"""
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(evaluation_results)")
+        }
+        # columns 为空说明 results 表尚不存在：_apply_schema_statements
+        # 已按当前全量 DDL 建表（自带 detail_code），无需 ALTER
+        if columns and "detail_code" not in columns:
+            conn.execute(
+                "ALTER TABLE evaluation_results ADD COLUMN detail_code TEXT"
+            )
+        conn.execute(_EVALUATION_TASK_LINKS_TABLE_SQL)
 
     @staticmethod
     def _reset_ledger_schema(conn: sqlite3.Connection) -> None:
@@ -2347,6 +2450,16 @@ class SQLiteEvaluationStore:
             out.append(item)
         return out
 
+    def list_definitions_with_usage_sync(
+        self, *, target_kind: str | None = None
+    ) -> list[Mapping[str, Any]]:
+        """``list_definitions_with_usage`` 的同步直读版本（T3）。
+
+        采集端适用性判定在捕获入口（同步路径）查询有效启用定义策略——
+        与 worker 线上选择（definitions_for_target）同一查询语义；单表
+        读取开销可忽略，不经线程池。行形状与异步版本完全一致。"""
+        return self._list_definitions_with_usage_sync(target_kind)
+
     # ------------------------------------------------------------------
     # Experiments
     # ------------------------------------------------------------------
@@ -2760,10 +2873,11 @@ class SQLiteEvaluationStore:
         conn.execute(
             "INSERT INTO evaluation_results (result_id, job_id, feedback_id, "
             "provenance, metric_name, metric_version, status, skip_reason, "
-            "typed_value_json, passed, explanation, explanation_ref, "
-            "evidence_hash, evaluation_trace_id, evaluation_span_id, "
-            "evaluated_at, supersedes_result_id, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "detail_code, typed_value_json, passed, explanation, "
+            "explanation_ref, evidence_hash, evaluation_trace_id, "
+            "evaluation_span_id, evaluated_at, supersedes_result_id, "
+            "created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 result_id,
                 result.get("job_id"),
@@ -2773,6 +2887,8 @@ class SQLiteEvaluationStore:
                 result.get("metric_version") or "",
                 result["status"],
                 result.get("skip_reason"),
+                # v10 detail_code 透传（未携带时为 NULL，None 安全）
+                result.get("detail_code"),
                 (
                     _json_dumps(typed_value)
                     if typed_value is not None
@@ -2915,6 +3031,274 @@ class SQLiteEvaluationStore:
                 conn.rollback()
                 raise
             return result_id
+
+    # ------------------------------------------------------------------
+    # Task links (v10, spec 决策 5/9: 任务关联记录)
+    # ------------------------------------------------------------------
+
+    _TASK_LINK_UPDATABLE_COLUMNS: tuple[str, ...] = (
+        "service",
+        "owner",
+        "selected",
+        "parent_task_id",
+        "protected_goal",
+        "terminal_version",
+        "frozen_submission",
+        "revoked_at",
+        "source",
+        "origin_session_id",
+        "parent_run_id",
+        "policy_version",
+        "constraint_summary_json",
+        "status",
+        "terminal_deadline_at",
+    )
+
+    async def upsert_task_link(self, link: Mapping[str, Any]) -> str:
+        """按 task_id 幂等写入任务关联（重复 capture 不重复写）。
+
+        内容与既有行完全一致时不改写（created_at/updated_at 保持）；
+        内容有变化时更新可变字段并刷新 updated_at。task_id 缺失抛
+        ValueError。"""
+        return await asyncio.to_thread(self._upsert_task_link_sync, link)
+
+    def _task_link_column_values(
+        self, link: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """任务关联入参按列归一化（selected bool -> int，constraint_summary
+        Mapping -> JSON 文本，status 缺省 pending 且按封闭词表校验）。"""
+        values: dict[str, Any] = {}
+        for column in self._TASK_LINK_UPDATABLE_COLUMNS:
+            value = link.get(column)
+            if column == "selected":
+                values[column] = 1 if (value is None or value) else 0
+            elif column == "status":
+                status = value or "pending"
+                if status not in TASK_LINK_STATUSES:
+                    raise ValueError(
+                        f"非法 task_link status: {status!r}，"
+                        f"仅允许 {sorted(TASK_LINK_STATUSES)}"
+                    )
+                values[column] = status
+            elif column == "constraint_summary_json":
+                values[column] = (
+                    _json_dumps(value)
+                    if isinstance(value, Mapping)
+                    else value
+                )
+            else:
+                values[column] = value
+        return values
+
+    def _upsert_task_link_sync(self, link: Mapping[str, Any]) -> str:
+        task_id = link.get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError("task_link 需要 task_id")
+        now = _iso()
+        values = self._task_link_column_values(link)
+        columns = self._TASK_LINK_UPDATABLE_COLUMNS
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM evaluation_task_links WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                if row is not None and all(
+                    row[column] == values[column] for column in columns
+                ):
+                    # 内容一致：幂等不改写（不刷新 updated_at）
+                    conn.commit()
+                    return task_id
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO evaluation_task_links (task_id, "
+                        + ", ".join(columns)
+                        + ", created_at, updated_at) "
+                        "VALUES (?, "
+                        + ", ".join("?" * len(columns))
+                        + ", ?, ?)",
+                        (task_id, *(values[c] for c in columns), now, now),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE evaluation_task_links SET "
+                        + ", ".join(f"{c} = ?" for c in columns)
+                        + ", updated_at = ? WHERE task_id = ?",
+                        (*(values[c] for c in columns), now, task_id),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return task_id
+
+    async def insert_task_link_if_absent(self, link: Mapping[str, Any]) -> bool:
+        """仅插入式写入任务关联（task_id 冲突时 DO NOTHING，绝不覆盖）。
+
+        返回是否新建成功。与 upsert_task_link 的区别：已存在行时无论内
+        容是否差异都不改写（不加 UPDATE 分支）——供监听器在
+        get-then-upsert 竞态窗口下保证聊天路径关联不被 task_api 路径
+        覆盖（原子性由单条 INSERT ON CONFLICT 提供）。task_id 缺失抛
+        ValueError。"""
+        return await asyncio.to_thread(
+            self._insert_task_link_if_absent_sync, link
+        )
+
+    def _insert_task_link_if_absent_sync(self, link: Mapping[str, Any]) -> bool:
+        task_id = link.get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError("task_link 需要 task_id")
+        now = _iso()
+        values = self._task_link_column_values(link)
+        columns = self._TASK_LINK_UPDATABLE_COLUMNS
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = conn.execute(
+                    "INSERT INTO evaluation_task_links (task_id, "
+                    + ", ".join(columns)
+                    + ", created_at, updated_at) "
+                    "VALUES (?, "
+                    + ", ".join("?" * len(columns))
+                    + ", ?, ?) "
+                    "ON CONFLICT(task_id) DO NOTHING",
+                    (task_id, *(values[c] for c in columns), now, now),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return cursor.rowcount > 0
+
+    async def get_task_link(self, task_id: str) -> Mapping[str, Any]:
+        """按 task_id 读取任务关联；缺失抛 EvaluationNotFoundError。"""
+        return await asyncio.to_thread(self._get_task_link_sync, task_id)
+
+    @staticmethod
+    def _task_link_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        """任务关联行投影（_row_to_result 同款模式）：selected 转 bool，
+        constraint_summary_json 解析为 constraint_summary。"""
+        link = _row_to_dict(row)
+        link["selected"] = bool(link["selected"])
+        link["constraint_summary"] = _json_loads(
+            link.pop("constraint_summary_json"), {}
+        )
+        return link
+
+    def _get_task_link_sync(self, task_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM evaluation_task_links WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        if row is None:
+            raise EvaluationNotFoundError(f"task link not found: {task_id}")
+        return self._task_link_from_row(row)
+
+    async def list_open_task_links(self) -> list[Mapping[str, Any]]:
+        """列出等待终态的任务关联（status='pending'）。"""
+        return await asyncio.to_thread(self._list_open_task_links_sync)
+
+    def _list_open_task_links_sync(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM evaluation_task_links WHERE status = 'pending' "
+                "ORDER BY created_at, task_id"
+            ).fetchall()
+        return [self._task_link_from_row(row) for row in rows]
+
+    async def close_task_link(
+        self, task_id: str, *, status: str = "closed"
+    ) -> bool:
+        """关闭任务关联（终态快照提交后离开 pending 集合）。
+
+        幂等：行缺失或已处于目标状态时不改写（updated_at 不变），返回
+        是否发生变更。"""
+        return await asyncio.to_thread(
+            self._close_task_link_sync, task_id, status
+        )
+
+    def _close_task_link_sync(self, task_id: str, status: str) -> bool:
+        if status not in TASK_LINK_STATUSES:
+            raise ValueError(
+                f"非法 task_link status: {status!r}，"
+                f"仅允许 {sorted(TASK_LINK_STATUSES)}"
+            )
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = conn.execute(
+                    "UPDATE evaluation_task_links SET status = ?, "
+                    "updated_at = ? WHERE task_id = ? AND status != ?",
+                    (status, _iso(), task_id, status),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return cursor.rowcount > 0
+
+    async def freeze_task_link(
+        self,
+        task_id: str,
+        *,
+        terminal_version: str,
+        terminal_deadline_at: str | None = None,
+    ) -> bool:
+        """条件冻结任务关联（终态版本/绝对截止，列级 UPDATE，绝不整行
+        覆盖）。
+
+        仅当行存在且 status='pending' 且 terminal_version IS NULL（提供
+        terminal_deadline_at 时还要求其 IS NULL）才写入；已关闭链接不可
+        复活，已冻结版本/截止不可换键或延长。返回是否实际冻结。并发竞
+        争下恰好一个写入者生效（WHERE 条件原子判定）。
+
+        与 upsert_task_link（全列幂等写，供采集端建链）不同：冻结必须
+        条件化，否则过期快照的整行覆盖会把 closed 行重写回 pending 并
+        重置绝对截止（评审缺陷 2）。
+        """
+        return await asyncio.to_thread(
+            self._freeze_task_link_sync,
+            task_id,
+            terminal_version,
+            terminal_deadline_at,
+        )
+
+    def _freeze_task_link_sync(
+        self,
+        task_id: str,
+        terminal_version: str,
+        terminal_deadline_at: str | None,
+    ) -> bool:
+        if terminal_deadline_at is not None:
+            sql = (
+                "UPDATE evaluation_task_links SET terminal_version = ?, "
+                "terminal_deadline_at = ?, updated_at = ? "
+                "WHERE task_id = ? AND status = 'pending' "
+                "AND terminal_version IS NULL "
+                "AND terminal_deadline_at IS NULL"
+            )
+            params = (
+                terminal_version, terminal_deadline_at, _iso(), task_id,
+            )
+        else:
+            sql = (
+                "UPDATE evaluation_task_links SET terminal_version = ?, "
+                "updated_at = ? "
+                "WHERE task_id = ? AND status = 'pending' "
+                "AND terminal_version IS NULL"
+            )
+            params = (terminal_version, _iso(), task_id)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = conn.execute(sql, params)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return cursor.rowcount > 0
 
     # ------------------------------------------------------------------
     # Calibration reports (plan T8, spec 10)
@@ -4304,6 +4688,35 @@ class SQLiteEvaluationStore:
             self._save_capture_counters_sync, dict(values), counter_epoch
         )
 
+    async def increment_capture_counters(
+        self, increments: Mapping[str, int], counter_epoch: str,
+    ) -> Mapping[str, Any]:
+        """Merge local increments without overwriting concurrent producers."""
+        return await asyncio.to_thread(
+            self._increment_capture_counters_sync, dict(increments), counter_epoch,
+        )
+
+    def _increment_capture_counters_sync(
+        self, increments: Mapping[str, int], counter_epoch: str,
+    ) -> Mapping[str, Any]:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT counter_epoch, values_json FROM evaluation_capture_counters WHERE id=1"
+            ).fetchone()
+            values = json.loads(row["values_json"]) if row else {}
+            epoch = str(row["counter_epoch"]) if row else counter_epoch
+            for name, count in increments.items():
+                values[name] = values.get(name, 0) + count
+            conn.execute(
+                "INSERT INTO evaluation_capture_counters "
+                "(id, counter_epoch, values_json, updated_at) VALUES (1, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET values_json = excluded.values_json, "
+                "updated_at = excluded.updated_at",
+                (epoch, json.dumps(values, sort_keys=True), _iso(_utcnow())),
+            )
+        return {"counter_epoch": epoch, "values": values}
+
     def _save_capture_counters_sync(
         self, values: Mapping[str, int], counter_epoch: str
     ) -> None:
@@ -5016,6 +5429,9 @@ class SQLiteEvaluationStore:
             " WHEN j.status IN ('queued', 'running', 'error', 'cancelled')"
             " THEN j.status ELSE 'unavailable' END) AS status,"
             " r.typed_value_json, r.skip_reason, r.provenance,"
+            " s.snapshot_ref AS snapshot_ref,"
+            " j.definition_id AS definition_id,"
+            " j.definition_version AS definition_version,"
             " ROW_NUMBER() OVER (PARTITION BY s.target_service, s.run_id,"
             " COALESCE(r.metric_name, d.metric_name) ORDER BY"
             " (r.result_id IS NULL), r.created_at DESC, r.result_id DESC,"
@@ -5032,7 +5448,9 @@ class SQLiteEvaluationStore:
             " SELECT g.target_service, g.run_id,"
             " CASE WHEN g.session_count = 1 THEN g.session_id END AS session_id,"
             " s.snapshot_ref, m.metric_name, m.status, m.typed_value_json,"
-            " m.skip_reason, m.provenance"
+            " m.skip_reason, m.provenance,"
+            " m.snapshot_ref AS metric_snapshot_ref,"
+            " m.definition_id, m.definition_version"
             " FROM run_groups g JOIN sample_ranks s USING (target_service, run_id)"
             " LEFT JOIN ranked_metrics m ON m.target_service = g.target_service"
             " AND m.run_id = g.run_id AND m.rank = 1"
@@ -5060,6 +5478,9 @@ class SQLiteEvaluationStore:
                     "typed_value": _json_loads(row["typed_value_json"], None),
                     "skip_reason": row["skip_reason"],
                     "provenance": row["provenance"],
+                    "snapshot_ref": row["metric_snapshot_ref"],
+                    "definition_id": row["definition_id"],
+                    "definition_version": row["definition_version"],
                 })
         return list(runs.values())
 
@@ -5232,20 +5653,31 @@ class SQLiteEvaluationStore:
             " ORDER BY r.created_at DESC, r.result_id DESC LIMIT ?"
         )
         params.append(limit + 1)
+        next_cursor: str | None = None
         with self._connect() as conn:
+            # BEGIN 必须在 totals 判定之外：无论是否请求计数，页查询与
+            # 投递聚合共用同一读事务（快照一致，与 run-scores 助手同规）
+            conn.execute("BEGIN")
             if totals is not None:
-                conn.execute("BEGIN")
                 totals["total_count"] = conn.execute(
                     "SELECT COUNT(*) " + self._RESULTS_PAGE_JOIN_SQL
                     + " AND ".join(count_where), count_params,
                 ).fetchone()[0]
             rows = conn.execute(sql, params).fetchall()
-        next_cursor: str | None = None
-        if len(rows) > limit:
-            rows = rows[:limit]
-            last = rows[-1]
-            next_cursor = f"{last['created_at']}|{last['result_id']}"
-        return [self._row_to_result(row) for row in rows], next_cursor, None
+            if len(rows) > limit:
+                rows = rows[:limit]
+                last = rows[-1]
+                next_cursor = f"{last['created_at']}|{last['result_id']}"
+            # T8 投递投影：先分页结果后同事务聚合各 sink 与投影版本
+            delivery_map = self._load_deliveries_for_results(
+                conn, [row["result_id"] for row in rows]
+            )
+        result_rows = []
+        for row in rows:
+            item = self._row_to_result(row)
+            item["deliveries"] = delivery_map.get(item["result_id"], [])
+            result_rows.append(item)
+        return result_rows, next_cursor, None
 
     def _query_results_page_v2_sync(
         self,
@@ -5275,22 +5707,61 @@ class SQLiteEvaluationStore:
             " ORDER BY r.created_at DESC, r.result_id DESC LIMIT ?"
         )
         params.append(limit + 1)
+        next_cursor: str | None = None
         with self._connect() as conn:
+            # BEGIN 必须在 totals 判定之外：无论是否请求计数，页查询与
+            # 投递聚合共用同一读事务（快照一致，与 run-scores 助手同规）
+            conn.execute("BEGIN")
             if totals is not None:
-                conn.execute("BEGIN")
                 totals["total_count"] = conn.execute(
                     "SELECT COUNT(*) " + self._RESULTS_PAGE_JOIN_SQL
                     + " AND ".join(count_where), count_params,
                 ).fetchone()[0]
             rows = conn.execute(sql, params).fetchall()
-        next_cursor: str | None = None
-        if len(rows) > limit:
-            rows = rows[:limit]
-            last = rows[-1]
-            next_cursor = _encode_result_cursor_v2(
-                fingerprint, snap, last["created_at"], last["result_id"]
+            if len(rows) > limit:
+                rows = rows[:limit]
+                last = rows[-1]
+                next_cursor = _encode_result_cursor_v2(
+                    fingerprint, snap, last["created_at"], last["result_id"]
+                )
+            # T8 投递投影：先分页结果后同事务聚合各 sink 与投影版本
+            delivery_map = self._load_deliveries_for_results(
+                conn, [row["result_id"] for row in rows]
             )
-        return [self._row_to_result(row) for row in rows], next_cursor, snap
+        result_rows = []
+        for row in rows:
+            item = self._row_to_result(row)
+            item["deliveries"] = delivery_map.get(item["result_id"], [])
+            result_rows.append(item)
+        return result_rows, next_cursor, snap
+
+    @staticmethod
+    def _load_deliveries_for_results(
+        conn: sqlite3.Connection, result_ids: Sequence[str]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """页内结果 -> 投递投影（T8）：按 (result_id, sink,
+        projection_version) 聚合（表唯一键粒度），行含 sink/status/
+        projection_version；调用方在结果分页同一读事务内调用，避免
+        N+1 与跨事务不一致。"""
+        if not result_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in result_ids)
+        rows = conn.execute(
+            "SELECT result_id, sink, status, projection_version "
+            f"FROM evaluation_deliveries WHERE result_id IN ({placeholders}) "
+            "ORDER BY result_id, sink, projection_version",
+            list(result_ids),
+        ).fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            grouped.setdefault(row["result_id"], []).append(
+                {
+                    "sink": row["sink"],
+                    "status": row["status"],
+                    "projection_version": row["projection_version"],
+                }
+            )
+        return grouped
 
     def _query_run_scores_page_sync(
         self,
@@ -5366,7 +5837,8 @@ class SQLiteEvaluationStore:
                 members_sql = (
                     "SELECT target_service, run_id, session_id, result_id, "
                     "metric_name, typed_value_json, passed, status, "
-                    "provenance, created_at FROM (" + base_sql + ") WHERE "
+                    "provenance, skip_reason, detail_code, created_at "
+                    "FROM (" + base_sql + ") WHERE "
                     + " OR ".join(
                         "(target_service = ? AND run_id = ?)" for _ in page_rows
                     )
@@ -5403,6 +5875,9 @@ class SQLiteEvaluationStore:
                 "passed": None if row["passed"] is None else bool(row["passed"]),
                 "status": row["status"],
                 "provenance": row["provenance"],
+                # T8 投影：成员行带跳过原因与细分码（跳过行无数值）
+                "skip_reason": row["skip_reason"],
+                "detail_code": row["detail_code"],
                 "created_at": row["created_at"],
             })
             if row["session_id"]:

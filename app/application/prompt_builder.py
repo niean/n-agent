@@ -23,7 +23,10 @@ SAFETY_GUIDANCE = (
 
 KNOWLEDGE_GUIDANCE = (
     "When the user asks for general knowledge, factual lookup, or information that may benefit from the knowledge base, "
-    "use the search_knowledge tool when it is available, then ground your answer in the returned snippets."
+    "use the search_knowledge tool when it is available, then ground your answer in the returned snippets. "
+    "Attribute user-supplied aliases to the user unless the source confirms them. "
+    "Limit absence claims to complete entries you actually saw. If asked for only the result, "
+    "call tools without progress narration and quote requested passages verbatim."
 )
 
 SKILL_GUIDANCE = (
@@ -86,6 +89,8 @@ TASK_DELEGATION_GUIDANCE = (
     "The task engine executes the task in the current session and reports lifecycle state as system "
     "messages. After delegating, reply with one sentence confirming the created task id; do not also "
     "complete the whole goal yourself in the chat. "
+    "For a Chinese creation receipt use 已创建后台任务（ID：`<task_id>`）。 "
+    "Replace <task_id> with the actual successful tool result. Never promise or claim delivery in a receipt. "
     "Set goal_mode=true only for open-ended goals that need the multi-turn judge verification loop; "
     "otherwise omit it. "
     "Do not delegate single-step questions, factual lookups, simple calculations, or one-shot lookups -- "

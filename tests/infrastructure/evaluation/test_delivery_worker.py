@@ -118,9 +118,9 @@ class LangfuseTestAPI:
 
     @staticmethod
     def _read_back_body(payload: dict, external_id: str) -> dict:
-        # 4.76.0 v3 Score 条目形态：不含 configId/traceId/observationId/
-        # sessionId/comment（目标与 config 关联不可回读）
-        return {
+        # T8 后 v3 回读合同：core+subject+details 随条目返回（绑定字段
+        # 可核），严格核验据此判定 verified/unverifiable
+        body = {
             "id": external_id,
             "timestamp": "2026-11-11T00:00:00.000000Z",
             "source": "API",
@@ -128,7 +128,12 @@ class LangfuseTestAPI:
             "value": payload.get("value"),
             "dataType": payload.get("dataType"),
             "environment": "default",
+            "projectId": PROJECT,
         }
+        for field in ("traceId", "observationId", "sessionId", "configId"):
+            if payload.get(field) is not None:
+                body[field] = payload.get(field)
+        return body
 
     def score_posts(self) -> list[dict]:
         return [

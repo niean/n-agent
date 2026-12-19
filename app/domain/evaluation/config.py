@@ -19,6 +19,12 @@ C 类 = 运行时调参旋钮（非安全边界）：Dashboard 可编辑 + 热�
 - ``evaluation_judge_provider_id``：Judge 默认评估 Provider id（空串 =
   跟随 env 基线/清除覆盖；非空校验见 ``validate_model_name_string``
   单一来源）；
+- ``evaluation_vision_provider_id``：视觉 Judge 独立绑定的 Provider id
+  （T4；空串 = 关闭视觉供给引用/清除覆盖；须指向 supports_vision=True
+  的 Provider，运行时校验在组合根 vision supply resolver）；
+- ``evaluation_vision_data_release_enabled``：部署级数据释放允许（T4）：
+  允许将本轮请求图片发往指定 vision Provider（四条件 AND 门之一；
+  与 B 类 ``evaluation_vision_enabled`` 叠加，任一关闭不出站）；
 - ``evaluation_session_source_allowlist``：线上评估会话类型准入白名单
   （按 SessionSource 枚举序归一的元组；空元组 = 关闭会话评估；归一
   单一来源在 ``normalize_session_source_allowlist``）。
@@ -115,6 +121,8 @@ class EvaluationConfig:
     evaluation_worker_concurrency: int = 1
     evaluation_daily_call_ceiling: int = 0
     evaluation_judge_provider_id: str = ""
+    evaluation_vision_provider_id: str = ""
+    evaluation_vision_data_release_enabled: bool = False
     evaluation_session_source_allowlist: tuple[str, ...] = ("dashboard",)
 
 
@@ -126,6 +134,8 @@ EVALUATION_CONFIG_FIELDS: tuple[str, ...] = (
     "evaluation_worker_concurrency",
     "evaluation_daily_call_ceiling",
     "evaluation_judge_provider_id",
+    "evaluation_vision_provider_id",
+    "evaluation_vision_data_release_enabled",
     "evaluation_session_source_allowlist",
 )
 
@@ -141,6 +151,8 @@ class EvaluationConfigOverrides:
     evaluation_worker_concurrency: int | None = None
     evaluation_daily_call_ceiling: int | None = None
     evaluation_judge_provider_id: str | None = None
+    evaluation_vision_provider_id: str | None = None
+    evaluation_vision_data_release_enabled: bool | None = None
     evaluation_session_source_allowlist: tuple[str, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -168,12 +180,20 @@ class EvaluationConfigOverrides:
                     raise EvaluationConfigStoreError(
                         f"覆盖 {key} 必须是 bool，收到 {type(value).__name__}"
                     )
+            elif key == "evaluation_vision_data_release_enabled":
+                if not isinstance(value, bool):
+                    raise EvaluationConfigStoreError(
+                        f"覆盖 {key} 必须是 bool，收到 {type(value).__name__}"
+                    )
             elif key == "evaluation_sampling_policy_version":
                 if not isinstance(value, str) or not value:
                     raise EvaluationConfigStoreError(
                         f"覆盖 {key} 必须是非空字符串"
                     )
-            elif key == "evaluation_judge_provider_id":
+            elif key in (
+                "evaluation_judge_provider_id",
+                "evaluation_vision_provider_id",
+            ):
                 if not isinstance(value, str):
                     raise EvaluationConfigStoreError(
                         f"覆盖 {key} 必须是字符串，收到 {type(value).__name__}"
@@ -312,6 +332,13 @@ def validate_evaluation_config(
     validate_model_name_string(
         cfg.evaluation_judge_provider_id, allow_empty=True
     )
+    validate_model_name_string(
+        cfg.evaluation_vision_provider_id, allow_empty=True
+    )
+    if not isinstance(cfg.evaluation_vision_data_release_enabled, bool):
+        raise EvaluationConfigValidationError(
+            "evaluation_vision_data_release_enabled 必须是布尔值"
+        )
     if (
         judge_configured or bool(cfg.evaluation_judge_provider_id)
     ) and cfg.evaluation_daily_call_ceiling <= 0:

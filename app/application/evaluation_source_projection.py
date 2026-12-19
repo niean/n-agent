@@ -11,6 +11,9 @@ n_kb）时派生为 "N-KB"，拒绝外部传入。source 为路径或 URL 时仅
 片段忽略，不以 ID 代替正文；禁止按数组位置跨列表拼接来源；禁止二次
 查询 KB 或从答案补来源。正文内伪造的来源头不得提升为元数据（text 原样
 保留）。评估版本记录经 SOURCE_PROJECTION_VERSION 标明投影版本。
+T7 增加 v3 范围投影（project_contexts_v3 / SOURCE_PROJECTION_VERSION_V3）：
+在同一脱敏规则上为每个检索调用补充调用隔离 ID、边界与完整性标记；
+v2 投影输出冻结不变。
 """
 
 import json
@@ -19,6 +22,10 @@ import urllib.parse
 from typing import Any
 
 SOURCE_PROJECTION_VERSION = "faithfulness-contexts.v2"
+# T7（spec-261216 范围校准）：v3 范围投影版本。v2 常量冻结不动——v2
+# 预设定义与既有冻结实验重放按定义携带的 v2 版本原路径解析，不随 v3
+# 升版漂移；仅新版本定义与新增采集消费 v3。
+SOURCE_PROJECTION_VERSION_V3 = "faithfulness-contexts.v3"
 MAX_SOURCE_LENGTH = 256
 
 _LEGACY_KB_ID = "legacy-n-kb"
@@ -44,7 +51,8 @@ def project_contexts(retrievals: Any) -> list[str]:
     实验兼容纯字符串片段（字符串本身即正文，无独立 source）；其余非
     mapping 片段（None/数值/容器）跳过。条目任一字段（正文/元数据/
     来源）含未配对代理字符等无法严格 UTF-8 编码的内容时整条省略
-    （降级省略，不抛异常）。
+    （降级省略，不抛异常）。片段规范化与 v3 共用 _project_chunk_fields，
+    行为以既有测试锁定。
     """
     contexts: list[str] = []
     if not isinstance(retrievals, (list, tuple)):
@@ -59,41 +67,180 @@ def project_contexts(retrievals: Any) -> list[str]:
         backend_type = _clean_meta(record.get("backend_type"))
         kb_alias = _derive_kb_alias(record)
         for chunk in chunks:
-            if isinstance(chunk, str):
-                # 实验兼容：纯字符串片段本身就是正文，无独立 source 元数据
-                if not chunk.strip():
-                    continue
-                text = chunk
-                source = None
-            elif isinstance(chunk, dict):
-                text = _chunk_text(chunk)
-                if text is None:
-                    continue
-                source = _chunk_source(chunk)
-            else:
-                # 非 mapping 且非纯字符串的片段（None/数值/容器）跳过
+            projected = _project_chunk_fields(
+                chunk, kb_name, backend_type, kb_alias
+            )
+            if projected is None:
                 continue
-            if not _is_utf8_safe(text):
-                # 正文无法严格 UTF-8 编码（如未配对代理字符）时整条省略
-                continue
-            item: dict[str, str] = {}
-            if kb_name is not None:
-                item["kb_name"] = kb_name
-            if backend_type is not None:
-                item["backend_type"] = backend_type
-            if kb_alias is not None:
-                item["kb_alias"] = kb_alias
-            if source is not None:
-                item["source"] = source
+            meta, text, _rank, _truncated = projected
+            item: dict[str, str] = dict(meta)
             item["text"] = text
-            # 条目任一字段（正文/kb_name/backend_type/kb_alias/source）无
-            # 法严格 UTF-8 编码（如未配对代理字符）时整条省略（降级省略，
-            # 不抛异常）：只查正文会让坏元数据漏到快照规范化编码期，
-            # 把单条坏字段放大为整份快照降级
-            if not all(_is_utf8_safe(value) for value in item.values()):
-                continue
             contexts.append(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
     return contexts
+
+
+def project_contexts_v3(retrievals: Any) -> list[str]:
+    """v3 范围投影（T7，spec-261216）：v2 脱敏规则之上为每个检索调用
+    补充调用隔离与完整性记账。
+
+    每个含 chunks/results 键的记录视为一次检索调用，先产出一条调用
+    标记 JSON 对象（固定键序 call_id、entries_total、entries_visible、
+    complete），再为每个含正文片段产出一条条目 JSON 对象（固定键序
+    call_id、rank、kb_name、backend_type、kb_alias、source、truncated、
+    text，缺省键省略）：
+
+    - call_id：调用隔离 ID。按记录遍历序号派生"call-{n}"（确定性，仅
+      依赖输入顺序）；禁止使用 retrieval_id 等内部身份（来源溯源边界：
+      内部身份不得进入投影输出）；
+    - entries_total / entries_visible：该调用登记的规范片段（字符串/
+      对象）总数与投影可见条目数（缺正文、空白正文、无法严格 UTF-8
+      编码的片段计入总数但不产生条目；非规范片段不计入总数——生产
+      登记只产出字符串/对象片段）；记账对象是快照可见集合，登记侧
+      整记录淘汰（drops）不在此列，由采集端适用性判定兜底；
+    - complete：entries_total == entries_visible，即该调用的快照登记
+      条目全部可见；
+    - rank：片段携带的整数 rank 原样透传（调用内边界序号）；
+    - truncated：片段登记期标注 excerpt_truncated=true 时输出
+      truncated=true（正文被截断，不得以缺失证否定），其余不写键。
+
+    正文与来源元数据的脱敏、省略、别名派生、UTF-8 安全规则与 v2
+    完全一致（片段规范化共用 _project_chunk_fields）；v2 投影
+    （project_contexts）输出保持不变，冻结实验重放与 v2 定义不受本
+    函数影响。
+    """
+    contexts: list[str] = []
+    if not isinstance(retrievals, (list, tuple)):
+        return contexts
+    call_ordinal = 0
+    for record in retrievals:
+        if not isinstance(record, dict):
+            continue
+        chunks = _select_chunk_list_v3(record)
+        if chunks is None:
+            continue
+        call_ordinal += 1
+        call_id = _derive_call_id(call_ordinal)
+        kb_name = _clean_meta(record.get("kb_name"))
+        backend_type = _clean_meta(record.get("backend_type"))
+        kb_alias = _derive_kb_alias(record)
+        entries: list[str] = []
+        entries_total = 0
+        for chunk in chunks:
+            if not _chunk_conforming(chunk):
+                # 非规范片段（None/数值/容器）不计入总数：生产登记只
+                # 产出字符串/对象片段，垃圾项不属于该调用的条目集合
+                continue
+            entries_total += 1
+            projected = _project_chunk_fields(
+                chunk, kb_name, backend_type, kb_alias
+            )
+            if projected is None:
+                continue
+            meta, text, rank, truncated = projected
+            item: dict[str, Any] = {"call_id": call_id}
+            if rank is not None:
+                item["rank"] = rank
+            item.update(meta)
+            if truncated:
+                item["truncated"] = True
+            item["text"] = text
+            entries.append(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+        marker = {
+            "call_id": call_id,
+            "entries_total": entries_total,
+            "entries_visible": len(entries),
+            "complete": entries_total == len(entries),
+        }
+        contexts.append(json.dumps(marker, ensure_ascii=False, separators=(",", ":")))
+        contexts.extend(entries)
+    return contexts
+
+
+def _chunk_conforming(chunk: Any) -> bool:
+    """v3 记账口径：片段是否规范（纯字符串或对象）。非规范片段
+    （None/数值/容器）不进入 entries_total。"""
+    return isinstance(chunk, (str, dict))
+
+
+def _project_chunk_fields(
+    chunk: Any,
+    kb_name: str | None,
+    backend_type: str | None,
+    kb_alias: str | None,
+) -> tuple[dict[str, str], str, int | None, bool] | None:
+    """片段规范化（v2/v3 共用）：返回 (元数据条目, 正文, rank, truncated)，
+    None 表示该片段不产生条目。
+
+    元数据条目固定键序 kb_name、backend_type、kb_alias、source（缺省键
+    省略）；正文缺失（缺正文/纯空白）、非规范片段（None/数值/容器）、
+    任一字符串字段（正文/元数据/来源）无法严格 UTF-8 编码（如未配对
+    代理字符）时返回 None（降级省略，不抛异常）。rank 为片段携带的
+    整数原值（非整数为 None），truncated 为登记期截断标注。"""
+    truncated = (
+        isinstance(chunk, dict)
+        and chunk.get("excerpt_truncated") is True
+    )
+    if isinstance(chunk, str):
+        # 实验兼容：纯字符串片段本身就是正文，无独立 source 元数据
+        if not chunk.strip():
+            return None
+        text = chunk
+        source = None
+        rank = None
+    elif isinstance(chunk, dict):
+        text = _chunk_text(chunk)
+        if text is None:
+            return None
+        source = _chunk_source(chunk)
+        rank = chunk.get("rank")
+        if not isinstance(rank, int) or isinstance(rank, bool):
+            rank = None
+    else:
+        # 非 mapping 且非纯字符串的片段（None/数值/容器）不产生条目
+        return None
+    if not _is_utf8_safe(text):
+        # 正文无法严格 UTF-8 编码（如未配对代理字符）时整条省略
+        return None
+    meta: dict[str, str] = {}
+    if kb_name is not None:
+        meta["kb_name"] = kb_name
+    if backend_type is not None:
+        meta["backend_type"] = backend_type
+    if kb_alias is not None:
+        meta["kb_alias"] = kb_alias
+    if source is not None:
+        meta["source"] = source
+    # 条目任一字符串字段（元数据/来源）无法严格 UTF-8 编码时整条省略；
+    # rank 为透传整数，不参与编码校验
+    if not all(_is_utf8_safe(value) for value in meta.values()):
+        return None
+    return meta, text, rank, truncated
+
+
+def _derive_call_id(ordinal: int) -> str:
+    """调用隔离 ID：按遍历序号派生（call-{n}，确定性，仅依赖输入顺序）。
+
+    禁止使用记录 retrieval_id 等内部身份作隔离 ID（来源溯源边界：内部
+    身份不得进入 contexts 投影输出，见线上 provenance 集成回归）；同
+    一快照内序号与记录顺序一致，跨调用隔离语义由同标记分组表达。"""
+    return f"call-{ordinal}"
+
+
+def _select_chunk_list_v3(record: dict) -> list | None:
+    """v3 调用片段列表选取：chunks 键携带列表时优先——含空列表（零结果
+    调用仍产出调用标记，支持"该调用未返回条目"的范围核对），且空列表
+    不再回退 results（与 v2 的差异：chunks=[] 且 results 非空时 v3 只
+    出调用标记、不消费 results 条目，行为由
+    test_project_contexts_v3_empty_chunks_does_not_fall_back_to_results
+    锁定）；chunks 缺失或非列表时回退 results；两键均缺时该记录不是
+    有效检索调用，跳过。"""
+    chunks = record.get("chunks")
+    if isinstance(chunks, (list, tuple)):
+        return list(chunks)
+    results = record.get("results")
+    if isinstance(results, (list, tuple)):
+        return list(results)
+    return None
 
 
 def _select_chunk_list(record: dict) -> list | None:

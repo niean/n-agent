@@ -223,3 +223,319 @@ async def test_session_scores_page_forwards_session_filter_and_scopes_inputs():
     assert nagent["human_feedback"] == []
     assert other["composite"] == {"status": "unscored", "value": None, "scored_runs": 0, "total_runs": None}
     assert other["human_feedback"] == [{"result_id": "fb"}]
+
+
+def _dialogue_sample(**overrides):
+    sample = {
+        "answer": "answer", "contexts": [],
+        "tool_calls": [{"tool": "write_file"}],
+        "capture_completeness": {
+            "tool_trace_count": 1, "retrieval_count": 0, "evidence_drops": 0,
+        },
+        **overrides,
+    }
+    return sample
+
+
+def _task_row(run_id="run-a", *, run_ref="run-ref", task_ref="task-ref",
+              run_metrics=None, version="v1", skip_reason="evidence_missing",
+              definition_id="agent.task_success"):
+    metrics = [
+        {"metric_name": "agent.answer_relevance", "status": "value", "typed_value": .9},
+        {"metric_name": "agent.tool_contract", "status": "value", "typed_value": True},
+        *(run_metrics or []),
+        {
+            "metric_name": "agent.task_success", "status": "skipped",
+            "typed_value": None, "skip_reason": skip_reason,
+            "definition_id": definition_id, "definition_version": version,
+            "snapshot_ref": task_ref,
+        },
+    ]
+    return {
+        "target_service": "n-agent", "session_id": "conversation",
+        "run_id": run_id, "snapshot_ref": run_ref, "metrics": metrics,
+    }
+
+
+@pytest.mark.asyncio
+async def test_score_uses_task_job_snapshot_without_exposing_internal_refs():
+    explicit = {"agent.task_success": "not_applicable"}
+    snapshots = {
+        "run-ref": _dialogue_sample(),
+        "task-ref": {"applicability": explicit},
+    }
+    loads = []
+
+    async def snapshot(ref):
+        loads.append(ref)
+        return SimpleNamespace(content=snapshots[ref])
+
+    class Evaluations:
+        async def list_run_scores_page(self, **filters):
+            return {"items": [{"target_service": "n-agent", "run_id": "run-a"}],
+                    "snapshot_at": "evaluation-snapshot"}
+
+    class Ledger:
+        async def query_composite_run_inputs(self, keys, *, snapshot_at, session_id=None):
+            return [_task_row()]
+
+    async def lookup(run_id):
+        return _run(run_id, session_id="conversation")
+
+    service = EvaluationScoreService(
+        Ledger(), Evaluations(), load_snapshot=snapshot, lookup_run=lookup,
+    )
+    item = (await service.list_run_scores_page())["items"][0]
+    assert item["composite"]["status"] == "value"
+    assert item["composite"]["value"] == pytest.approx(.925)
+    task = next(c for c in item["composite"]["components"]
+                if c["metric_name"] == "agent.task_success")
+    assert task["status"] == "not_applicable"
+    assert task["reason"] == "本轮为对话或任务受理，不评价任务执行结果"
+    assert loads == ["run-ref", "task-ref"]
+    assert "run-ref" not in str(item) and "task-ref" not in str(item)
+    assert all("snapshot_ref" not in c and "definition_id" not in c
+               for c in item["composite"]["components"])
+
+
+@pytest.mark.asyncio
+async def test_score_reuses_same_snapshot_ref_for_task_metric():
+    explicit = {"agent.task_success": "not_applicable"}
+    shared = _dialogue_sample(applicability=explicit)
+    loads = []
+
+    async def snapshot(ref):
+        loads.append(ref)
+        return SimpleNamespace(content=shared)
+
+    class Evaluations:
+        async def list_run_scores_page(self, **filters):
+            return {"items": [{"target_service": "n-agent", "run_id": "run-a"}],
+                    "snapshot_at": "evaluation-snapshot"}
+
+    class Ledger:
+        async def query_composite_run_inputs(self, keys, *, snapshot_at, session_id=None):
+            return [_task_row(run_ref="shared", task_ref="shared")]
+
+    async def lookup(run_id):
+        return _run(run_id, session_id="conversation")
+
+    service = EvaluationScoreService(
+        Ledger(), Evaluations(), load_snapshot=snapshot, lookup_run=lookup,
+    )
+    item = (await service.list_run_scores_page())["items"][0]
+    assert item["composite"]["value"] == pytest.approx(.925)
+    assert loads == ["shared"]
+
+
+@pytest.mark.asyncio
+async def test_task_snapshot_failure_degrades_to_legacy_inference():
+    loads = []
+
+    async def snapshot(ref):
+        loads.append(ref)
+        if ref == "task-ref":
+            raise ValueError("secret body must not be logged")
+        return SimpleNamespace(content=_dialogue_sample())  # write_file 旧逻辑缺证
+
+    class Evaluations:
+        async def list_run_scores_page(self, **filters):
+            return {"items": [{"target_service": "n-agent", "run_id": "run-a"}],
+                    "snapshot_at": "evaluation-snapshot"}
+
+    class Ledger:
+        async def query_composite_run_inputs(self, keys, *, snapshot_at, session_id=None):
+            return [_task_row()]
+
+    async def lookup(run_id):
+        return _run(run_id, session_id="conversation")
+
+    service = EvaluationScoreService(
+        Ledger(), Evaluations(), load_snapshot=snapshot, lookup_run=lookup,
+    )
+    item = (await service.list_run_scores_page())["items"][0]
+    assert loads == ["run-ref", "task-ref"]
+    assert item["composite"]["status"] == "insufficient"
+
+
+@pytest.mark.asyncio
+async def test_non_builtin_task_metric_does_not_load_extra_snapshot():
+    loads = []
+
+    async def snapshot(ref):
+        loads.append(ref)
+        return SimpleNamespace(content=_dialogue_sample(
+            applicability={"agent.task_success": "not_applicable"},
+        ))
+
+    class Evaluations:
+        async def list_run_scores_page(self, **filters):
+            return {"items": [{"target_service": "n-agent", "run_id": "run-a"}],
+                    "snapshot_at": "evaluation-snapshot"}
+
+    class Ledger:
+        async def query_composite_run_inputs(self, keys, *, snapshot_at, session_id=None):
+            return [_task_row(definition_id="custom.task_success")]
+
+    async def lookup(run_id):
+        return _run(run_id, session_id="conversation")
+
+    service = EvaluationScoreService(
+        Ledger(), Evaluations(), load_snapshot=snapshot, lookup_run=lookup,
+    )
+    item = (await service.list_run_scores_page())["items"][0]
+    assert loads == ["run-ref"]
+    assert item["composite"]["status"] == "insufficient"
+
+
+@pytest.mark.asyncio
+async def test_session_scores_use_task_snapshot_same_as_run_scores():
+    explicit = {"agent.task_success": "not_applicable"}
+    snapshots = {
+        "run-ref": _dialogue_sample(),
+        "task-ref": {"applicability": explicit},
+    }
+    loads = []
+
+    async def snapshot(ref):
+        loads.append(ref)
+        return SimpleNamespace(content=snapshots[ref])
+
+    class Ledger:
+        async def query_composite_session_page(self, **filters):
+            return {
+                "items": [{"target_service": "n-agent", "session_id": "conversation",
+                           "human_feedback": []}],
+                "snapshot_at": "evaluation-snapshot",
+            }
+
+        async def query_composite_run_inputs(self, keys, *, by_session, snapshot_at, session_id=None):
+            return [{**_task_row(), "session_id": "conversation"}]
+
+    async def registry(session_id):
+        return [_run("run-a", session_id=session_id)]
+
+    service = EvaluationScoreService(
+        Ledger(), None, load_snapshot=snapshot, list_session_runs=registry,
+    )
+    item = (await service.list_session_scores_page())["items"][0]
+    assert item["composite"] == {
+        "status": "value", "value": .925, "scored_runs": 1, "total_runs": 1,
+    }
+    assert loads == ["run-ref", "task-ref"]
+
+
+@pytest.mark.asyncio
+async def test_task_exemption_blocked_when_ledger_session_conflicts_with_registry():
+    explicit = {"agent.task_success": "not_applicable"}
+    snapshots = {
+        "run-ref": _dialogue_sample(),
+        "task-ref": {"applicability": explicit},
+    }
+
+    async def snapshot(ref):
+        return SimpleNamespace(content=snapshots[ref])
+
+    class Evaluations:
+        async def list_run_scores_page(self, **filters):
+            return {"items": [{"target_service": "n-agent", "run_id": "run-a"}],
+                    "snapshot_at": "evaluation-snapshot"}
+
+    class Ledger:
+        async def query_composite_run_inputs(self, keys, *, snapshot_at, session_id=None):
+            return [_task_row()]
+
+    async def lookup(run_id):
+        return _run(run_id, session_id="other-session")
+
+    service = EvaluationScoreService(
+        Ledger(), Evaluations(), load_snapshot=snapshot, lookup_run=lookup,
+    )
+    unfiltered = (await service.list_run_scores_page())["items"][0]["composite"]
+    filtered = (await service.list_run_scores_page(
+        session_id="conversation",
+    ))["items"][0]["composite"]
+    # 账本会话 conversation 与登记会话 other-session 冲突：两路径都不得应用任务豁免
+    assert unfiltered["status"] == "insufficient"
+    assert unfiltered["value"] is None
+    assert filtered == unfiltered
+
+
+@pytest.mark.asyncio
+async def test_session_task_exemption_blocked_when_registry_session_conflicts():
+    explicit = {"agent.task_success": "not_applicable"}
+    snapshots = {
+        "run-ref": _dialogue_sample(),
+        "task-ref": {"applicability": explicit},
+    }
+
+    async def snapshot(ref):
+        return SimpleNamespace(content=snapshots[ref])
+
+    class Ledger:
+        async def query_composite_session_page(self, **filters):
+            return {
+                "items": [{"target_service": "n-agent", "session_id": "conversation",
+                           "human_feedback": []}],
+                "snapshot_at": "evaluation-snapshot",
+            }
+
+        async def query_composite_run_inputs(self, keys, *, by_session, snapshot_at, session_id=None):
+            return [{**_task_row(), "session_id": "conversation"}]
+
+    async def registry(session_id):
+        return [_run("run-a", session_id="other-session")]
+
+    service = EvaluationScoreService(
+        Ledger(), None, load_snapshot=snapshot, list_session_runs=registry,
+    )
+    item = (await service.list_session_scores_page())["items"][0]
+    assert item["composite"]["status"] == "unscored"
+    assert item["composite"]["value"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version,ref,expected", [
+    ("v3", "sample", ["text_only_image"]), ("v4", "sample", []), ("v3", "other", []),
+])
+async def test_image_score_scope_is_bound_to_metric_snapshot(version, ref, expected):
+    row = _input("a", 0)
+    row["metrics"][0].update(definition_id="agent.answer_relevance",
+                             definition_version=version, snapshot_ref=ref)
+
+    class Ledger:
+        async def query_composite_session_page(self, **kw):
+            return {"items": [{"target_service": "n-agent", "session_id": "conversation"}],
+                    "snapshot_at": "cutoff"}
+
+        async def query_composite_run_inputs(self, *args, **kw):
+            return [row]
+
+    async def snapshot(_):
+        return SimpleNamespace(content={**SAMPLE, "images": [{"ref": "never-expose"}]})
+
+    async def registry(_):
+        return [_run("a", session_id="conversation")]
+
+    service = EvaluationScoreService(Ledger(), None, load_snapshot=snapshot, list_session_runs=registry)
+    item = (await service.list_session_scores_page())["items"][0]
+    assert item["composite"]["value"] == 0
+    assert item["composite"].get("notices", []) == expected
+    assert "never-expose" not in str(item)
+
+
+@pytest.mark.parametrize("value,ref,tools,notes", [
+    (.8, "sample", ["search_knowledge"], ["unsupported_claims"]),
+    (1, "sample", ["search_knowledge"], []),
+    (.8, "other", ["search_knowledge"], []),
+    (.8, "sample", ["create_task"], ["unsupported_claims", "task_request"]),
+    (None, "sample", ["create_task"], ["task_request"]),
+])
+def test_score_notices_use_same_evidence_without_content(value, ref, tools, notes):
+    from app.application.evaluation_scores import _score_notices
+
+    row = _input("a", value)
+    row["metrics"][0].update(metric_name="agent.answer_faithfulness",
+                             definition_id="agent.answer_faithfulness", snapshot_ref=ref)
+    evidence = {"tool_calls": [{"tool": name, "args": "private"} for name in tools]}
+    assert _score_notices(row, evidence) == notes

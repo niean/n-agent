@@ -25,7 +25,11 @@ from app.application.browser_tool_audit import project_browser_tool_arguments
 from app.application.context_service import ContextService
 from app.application.events import ChatEvent, ChatEventType
 from app.application.agent_run_service import AgentRunService, RunExecution
-from app.application.evaluation_capture import derive_agent_run_subject
+from app.application.evaluation_capture import (
+    RequestMediaHandover,
+    derive_agent_run_subject,
+    freeze_request_media,
+)
 from app.application.external_memory_manager import ExternalMemoryManager
 from app.application.information_flow_service import InformationFlowService
 from app.application.policy_snapshot import (
@@ -409,9 +413,52 @@ class AgentGraphRunner:
         # finalize 捕获时清除；容量超限按插入序淘汰最旧，不清空全部——
         # 并发在途 run 的条目不被误伤）
         self._run_models: OrderedDict[str, str] = OrderedDict()
+        # T2: 每次 run 冻结的本轮请求媒体清单（预处理前冻结，finalize
+        # 捕获消费；run 级注册表与 _run_models 同模式）
+        self._run_request_media: OrderedDict[str, RequestMediaHandover] = OrderedDict()
 
     # T16: 模型名容量上限（异常路径残留的条目按插入序淘汰）
     _RUN_MODELS_MAX = 1024
+    # T2: 冻结媒体清单容量上限（清单持有图片字节，上限小于模型名表；
+    # 异常路径残留的条目按插入序淘汰）
+    _RUN_REQUEST_MEDIA_MAX = 64
+
+    def _freeze_request_media(self, state: AgentState) -> None:
+        """T2: 预处理前冻结本轮可信请求媒体（原图数/位置/逐项摘要）。
+
+        数据来源仅限本次 run 的 input_messages，禁止事后从会话历史的最后
+        一条 user 消息恢复；评估捕获未接线（evaluation_capture is None）时
+        不冻结（文本 run 零开销）。冻结失败 best-effort 跳过，绝不影响业务。
+        """
+        if self.evaluation_capture is None:
+            return
+        try:
+            inventory = freeze_request_media(state.input_messages)
+        except Exception:
+            logger.warning(
+                "evaluation request media freeze failed for session=%s",
+                state.session_id,
+                exc_info=True,
+            )
+            return
+        if len(self._run_request_media) >= self._RUN_REQUEST_MEDIA_MAX:
+            self._run_request_media.popitem(last=False)
+        self._run_request_media[state.run_id] = inventory
+
+    def _chat_options_with_media(
+        self, state: AgentState, options: dict[str, Any],
+    ) -> dict[str, Any]:
+        """T2: 在模型实际提交边界交接本轮冻结媒体句柄（内部键）。
+
+        经 ``_INTERNAL_OPTION_KEYS`` 过滤，绝不进入 Provider SDK 出站参数；
+        无冻结清单时原样返回（零开销路径）。
+        """
+        media = self._run_request_media.get(state.run_id)
+        if media is None or not isinstance(options, dict):
+            return options
+        chat_options = dict(options)
+        chat_options["evaluation_request_media"] = media
+        return chat_options
 
     def _remember_run_model(self, run_id: str, model: str) -> None:
         """按插入序记录 run 模型名；容量超限淘汰最旧，不清空全部
@@ -953,6 +1000,9 @@ class AgentGraphRunner:
     async def prepare_context(
         self, state: AgentState, config: Optional[RunnableConfig] = None,
     ) -> AgentState:
+        # T2: 预处理前冻结本轮可信请求媒体（原图数/位置/逐项摘要）；
+        # 禁止事后从会话历史的最后一条 user 消息恢复
+        self._freeze_request_media(state)
         state = await self.context_service.build_context_state(state)
         # T10: on_pre_compress -- only when ContextEngine.should_compress is True
         # AND actually compressing. Check the ContextPlan from build_context_state;
@@ -1266,7 +1316,7 @@ class AgentGraphRunner:
                         tools,
                         False,
                         selected_model,
-                        options,
+                        self._chat_options_with_media(state, options),
                     )
             except Exception:
                 # T5: 调用失败也占号（序号不回收），仅释放该次投影候选
@@ -2645,6 +2695,17 @@ class AgentGraphRunner:
                 # unavailable）。任何投影异常由外层捕获隔离，不吞业务异常
                 # 或取消。
                 capture_kwargs.update(self._run_context_capture_kwargs(state))
+                # T5: 透传本轮 create_task 工具成功结果的 id/goal 摘要，
+                # 供已选样本写任务关联（goal 是 create_task 原始请求文本，
+                # 约束解析以原始请求为准，工具不得放宽）
+                created_tasks = collect_created_tasks(state)
+                if created_tasks:
+                    capture_kwargs["created_tasks"] = created_tasks
+                # T2: 交接预处理前冻结的本轮请求媒体清单（含提交边界核验
+                # 结论）；图片数据唯一来源是冻结清单，不从历史恢复
+                request_media = self._run_request_media.pop(state.run_id, None)
+                if request_media is not None:
+                    capture_kwargs["request_media"] = request_media
                 self.evaluation_capture.capture_agent_run(**capture_kwargs)
             except Exception:
                 logger.warning(
@@ -2737,6 +2798,96 @@ def _error_message_for_user(state: AgentState) -> str:
             return f"已达到工具调用上限，模型没有生成最终回答。最近一次工具调用已返回以下结果：\n\n{content}"
         return "已达到工具调用上限，模型没有生成最终回答。请查看工具调用，或缩小问题后重试。"
     return state.error or "error"
+
+
+def collect_created_tasks(state: AgentState) -> list[dict[str, str]]:
+    """T5: 从本轮 working_messages 提取 create_task 工具成功结果。
+
+    只认服务端可信轨迹：assistant tool_calls 中的 create_task 原始请求
+    （goal 参数）+ 对应 tool 消息中 ``success=true`` 的结果载荷（task.id）。
+    失败/权限拒绝结果、无法解析的载荷、重复 task_id 均排除。任何解析
+    异常按"无该条"处理（best-effort 提取，绝不抛错）。
+
+    goal 保留原始请求文本：约束解析以原始请求为准，工具不得放宽。
+    """
+    goals: dict[str, str] = {}
+    for message in state.working_messages or ():
+        if not isinstance(message, Mapping):
+            continue
+        for call in message.get("tool_calls") or ():
+            if not isinstance(call, Mapping):
+                continue
+            function = call.get("function")
+            if not isinstance(function, Mapping):
+                continue
+            if function.get("name") != "create_task":
+                continue
+            arguments = function.get("arguments")
+            if isinstance(arguments, (str, bytes)):
+                try:
+                    parsed_args = json.loads(arguments)
+                except Exception:
+                    continue
+            elif isinstance(arguments, Mapping):
+                parsed_args = dict(arguments)
+            else:
+                continue
+            goal = parsed_args.get("goal") if isinstance(parsed_args, Mapping) else None
+            call_id = call.get("id")
+            if (
+                isinstance(call_id, str) and call_id
+                and isinstance(goal, str) and goal.strip()
+            ):
+                goals[call_id] = goal
+
+    created: list[dict[str, str]] = []
+    seen_task_ids: set[str] = set()
+    for message in state.working_messages or ():
+        if not isinstance(message, Mapping):
+            continue
+        if message.get("role") != "tool" or message.get("name") != "create_task":
+            continue
+        call_id = message.get("tool_call_id")
+        goal = goals.get(call_id) if isinstance(call_id, str) else None
+        if not goal:
+            continue
+        task_id = _created_task_id_from_tool_message(message.get("content"))
+        if not task_id or task_id in seen_task_ids:
+            continue
+        seen_task_ids.add(task_id)
+        created.append({"task_id": task_id, "goal": goal})
+    return created
+
+
+def _created_task_id_from_tool_message(content: Any) -> str | None:
+    """解析 tool 消息 content（result_payload JSON）中的 create_task 成功 task.id。
+
+    content = json.dumps({tool_call_id, name, status, content, ...})，其中
+    内层 content 是 create_task 执行器的 JSON 文本
+    ``{"success": true, "task": {"id": ...}}``。transform_tool_result 可能
+    已替换外层字段：任何解析失败按"无成功结果"处理。
+    """
+    payload = content
+    if isinstance(payload, (str, bytes)):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            return None
+    if not isinstance(payload, Mapping):
+        return None
+    inner = payload.get("content")
+    if isinstance(inner, (str, bytes)):
+        try:
+            inner = json.loads(inner)
+        except Exception:
+            return None
+    if not isinstance(inner, Mapping) or inner.get("success") is not True:
+        return None
+    task = inner.get("task")
+    if not isinstance(task, Mapping):
+        return None
+    task_id = task.get("id")
+    return task_id if isinstance(task_id, str) and task_id else None
 
 
 def _latest_tool_result_summary(messages: list[dict[str, Any]]) -> str:

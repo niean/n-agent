@@ -1041,6 +1041,7 @@ class SQLiteTaskRegistry:
             error=command.error,
             is_recover=False,
             target_task_status=command.target_task_status,
+            artifact_registration_pending=command.artifact_registration_pending,
         )
 
     def _recover_run_sync(self, command: RecoverRunCommand) -> FinishRunResult:
@@ -1066,6 +1067,7 @@ class SQLiteTaskRegistry:
         error: str | None,
         is_recover: bool,
         target_task_status: TaskStatus | None = None,
+        artifact_registration_pending: bool = False,
     ) -> FinishRunResult:
         now = _now()
         with self._connect() as conn:
@@ -1213,6 +1215,10 @@ class SQLiteTaskRegistry:
                             "summary": summary,
                             "is_recover": is_recover,
                             "error": error,
+                            **({"traceparent": metadata["traceparent"]}
+                               if metadata.get("traceparent") else {}),
+                            **({"artifact_registration_pending": True}
+                               if artifact_registration_pending else {}),
                         }
                     ),
                     _dt_to_str(now),
@@ -1970,6 +1976,35 @@ class SQLiteTaskRegistry:
             self._list_events_sync, task_id, since, limit
         )
         return tuple(result)
+
+    async def list_events_tail(
+        self, task_id: str, limit: int = 100
+    ) -> tuple[TaskEvent, ...]:
+        """按 id 倒序读取最近 N 条任务事件（新→旧）。
+
+        供"只关心日志尾部"的消费者使用（如评估终态清单按键核验）：
+        任务事件随 heartbeat 每次续约追加，ASC 窗口读取在长日志任务上
+        永远看不到尾部的完成意图事件。"""
+        result = await asyncio.to_thread(
+            self._list_events_tail_sync, task_id, limit
+        )
+        return tuple(result)
+
+    def _list_events_tail_sync(
+        self, task_id: str, limit: int = 100
+    ) -> list[TaskEvent]:
+        limit = max(1, min(limit, 500))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM task_events
+                WHERE task_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (task_id, limit),
+            ).fetchall()
+        return [self._row_to_event(r) for r in rows]
 
     async def list_runs(
         self, task_id: str, limit: int = 50

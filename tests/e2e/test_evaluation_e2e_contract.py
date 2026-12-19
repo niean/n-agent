@@ -1,10 +1,8 @@
 """T22 静态合同测试（宿主机，无 Docker 依赖）。
 
-锁定评估闭环 E2E 的编排合同，不执行任何业务逻辑：
+锁定评估 E2E 的编排合同，不执行任何业务逻辑：
 
-- tests/e2e/evaluation_e2e.sh 存在且可执行，结构覆盖 plan T22 S1 全部
-  用例（固定 3 样本三元对账 / execute-replay 实验 / Langfuse 停机故障
-  注入与恢复补发 / 未采样 unlinked）与补充故障矩阵项；
+- 评估覆盖固定 3 样本三元对账、实验和接入边界，禁止主动启停 Langfuse；
 - tests/e2e/run.sh 接入评估用例（all 套件 + 独立入口），保持既有两节
   报告契约与串行编排约束（无套件并行）；
 - result_report.py 支持评估套件报告（评估分类、case 初始化、finish 落
@@ -50,7 +48,7 @@ class TestEvaluationScriptExists:
 
 
 class TestEvaluationScriptStructure:
-    """S1 四个核心用例与补充故障矩阵的结构合同（关键标记逐项锁定）。"""
+    """S1 三个核心用例与补充故障矩阵的结构合同（关键标记逐项锁定）。"""
 
     def _content(self) -> str:
         return _read("evaluation_e2e.sh")
@@ -73,18 +71,27 @@ class TestEvaluationScriptStructure:
         # 固定 3 个已知 sample（对账分母）
         assert re.search(r"e2e-eval-fixed-[0-9]", content)
 
-    def test_ledger_path_run_unique_and_shared(self) -> None:
+    def test_ledger_path_shared_with_sessions(self) -> None:
         content = self._content()
-        # T8 隔离账本：路径按 RUN_TAG 唯一，经 compose override 注入容器，
-        # 应用/容器内 CLI/账本探针共用同一配置，不留固定路径残留
-        assert 'EVALUATION_DB="/app/locals/evaluations-$RUN_TAG.db"' in content
+        # 共享账本：与会话库同生命周期，经 compose override 注入默认路径，
+        # 应用/容器内 CLI/账本探针共用同一配置；不按 RUN_TAG 隔离、不删除
+        assert 'EVALUATION_DB="/app/locals/evaluations.db"' in content
         assert "N_AGENT_EVALUATION_LEDGER_PATH" in content
+        assert "evaluations-$RUN_TAG" not in content
+        assert "INSTALL_ROOT" not in content
         # 账本探针使用同一变量（容器内只读 SQLite）
         assert 'compose exec -T n-agent python - "$EVALUATION_DB"' in content
-        # 运行结束清理本轮唯一账本文件（套件自有测试数据，按 RUN_TAG 精确匹配）
-        assert 'rm -f "$INSTALL_ROOT/locals/evaluations-$RUN_TAG.db"' in content
         # v9 多值 target_kind（T1）：容器内定义注册载荷归一为非空元组
         assert "target_kind = tuple(" in content
+
+    def test_judge_uses_shared_deployment_config(self) -> None:
+        content = self._content()
+        # Judge 不注入覆盖，使用共享部署配置并从自检端点取生效模型
+        assert "N_AGENT_EVALUATION_JUDGE_PROVIDER_BASE_URL" not in content
+        assert "/chat/evaluations/judge-model" in content
+        assert "effective_model" in content
+        assert 'register_definition "$METRIC_JUDGE-replay"' in content
+        assert "$EFFECTIVE_JUDGE_MODEL" in content
 
     def test_three_way_reconciliation(self) -> None:
         content = self._content()
@@ -105,11 +112,11 @@ class TestEvaluationScriptStructure:
         assert "evaluate run" in content
         assert "evaluate replay" in content
 
-    def test_langfuse_fault_injection_and_recovery(self) -> None:
+    def test_suite_does_not_control_langfuse_stack(self) -> None:
         content = self._content()
-        # Langfuse 停机注入 + 恢复后补发 verified（AC12）
-        assert "langfuse-web" in content
-        assert "verified" in content
+        assert "langfuse/restart.sh" not in content
+        assert "lf_stack" not in content
+        assert "report_case begin fault" not in content
 
     def test_unsampled_unlinked_case(self) -> None:
         content = self._content()
@@ -151,24 +158,43 @@ class TestEvaluationScriptStructure:
 
 
 class TestRunShIntegration:
-    def test_all_suite_includes_evaluation(self) -> None:
+    def test_all_includes_evaluation_but_excludes_reconciliation(self) -> None:
         content = _read("run.sh")
-        assert re.search(
-            r'CASE_SCRIPTS=\(.*"?\$SCRIPT_DIR/evaluation_e2e\.sh"?', content,
-            re.S,
-        ), "run.sh all 套件未接入 evaluation_e2e.sh"
+        all_line = next(
+            (line for line in content.splitlines() if "all) CASE_SCRIPTS=" in line),
+            "",
+        )
+        assert re.findall(r"/(\w+\.sh)", all_line) == [
+            "conversations.sh", "artifacts.sh", "otel_smoke.sh", "evaluation_e2e.sh"]
+        assert "evaluation_e2e.sh" in all_line
+        assert "evaluation_reconciliation.sh" not in all_line
 
-    def test_standalone_suite_entry(self) -> None:
+    def test_all_with_evaluation_includes_both_evaluation_suites(self) -> None:
+        content = _read("run.sh")
+        full_line = next(
+            (line for line in content.splitlines()
+             if "all-with-evaluation) CASE_SCRIPTS=" in line),
+            "",
+        )
+        assert "evaluation_e2e.sh" in full_line
+        assert "evaluation_reconciliation.sh" in full_line
+
+    def test_standalone_suite_entries(self) -> None:
         content = _read("run.sh")
         assert "evaluation-e2e) CASE_SCRIPTS=" in content, (
             "run.sh 缺少 evaluation-e2e 独立套件入口"
         )
+        assert "evaluation-reconciliation) CASE_SCRIPTS=" in content, (
+            "run.sh 缺少 evaluation-reconciliation 独立套件入口"
+        )
 
     def test_evaluation_category_mapping(self) -> None:
         content = _read("run.sh")
-        # 汇总分类映射：evaluation_e2e.sh → 评估
+        # 汇总分类映射：两个评估套件 → 评估
         assert "评估" in content
-        assert re.search(r"evaluation_e2e\.sh.*评估|评估.*evaluation_e2e", content)
+        assert re.search(
+            r"evaluation_e2e\.sh\|evaluation_reconciliation\.sh\)\s*"
+            r"category=评估", content)
 
     def test_suite_stays_serial(self) -> None:
         content = _read("run.sh")
@@ -186,8 +212,8 @@ class TestResultReportEvaluationSuite:
 
     def test_evaluation_cases_defined(self) -> None:
         content = _read("result_report.py")
-        # 四个评估用例身份（与 evaluation_e2e.sh 的 report_case begin 对齐）
-        for case_id in ("reconciliation", "experiment", "fault", "unlinked"):
+        # 三个评估用例身份（与 evaluation_e2e.sh 的 report_case begin 对齐）
+        for case_id in ("reconciliation", "experiment", "unlinked"):
             assert f'"{case_id}"' in content, f"评估用例缺失: {case_id}"
 
     def test_evaluation_category_is_chinese(self) -> None:

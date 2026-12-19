@@ -861,8 +861,9 @@ async def test_faithfulness_v2_snapshot_without_projection_marker_appends_hint()
 
 
 async def test_faithfulness_v2_matching_marker_no_hint_and_mismatch_appends():
-    """快照携带一致投影标记时不附加提示；标记版本与定义不一致按缺失
-    标记处理（同样附加固定提示）。"""
+    """快照携带一致投影标记时不附加提示；标记缺失按旧快照附加纯正文
+    提示；携带不同版本标记时条目仍为受信 JSON 对象，附加版本不一致
+    提示（缺失标记按证据不足处理，不作为元数据否定的依据）。"""
     definition = _faithfulness_preset("v2")
     recorder: list[httpx.Request] = []
     judge = _make_judge(
@@ -876,11 +877,107 @@ async def test_faithfulness_v2_matching_marker_no_hint_and_mismatch_appends():
             definition, _snapshot(_faithfulness_content(projected=True)),
         )
         assert "未携带来源投影标记" not in _faithfulness_system_of(recorder)
+        assert "投影版本与本定义不一致" not in _faithfulness_system_of(recorder)
+        missing = _faithfulness_content(projected=False)
+        recorder.clear()
+        await judge.evaluate(definition, _snapshot(missing))
+        assert "未携带来源投影标记" in _faithfulness_system_of(recorder)
         mismatched = _faithfulness_content(projected=True)
         mismatched["contexts_projection"] = "faithfulness-contexts.v0"
         recorder.clear()
         await judge.evaluate(definition, _snapshot(mismatched))
-        assert "未携带来源投影标记" in _faithfulness_system_of(recorder)
+        system = _faithfulness_system_of(recorder)
+        assert "未携带来源投影标记" not in system
+        assert "投影版本与本定义不一致" in system
+        assert "不得以缺失证否定" in system
+    finally:
+        await judge.aclose()
+
+
+async def test_faithfulness_v3_definition_mismatch_hint_on_v2_snapshot():
+    """T7 范围校准：v3 定义重放 v2 投影快照时附加版本不一致提示
+    （条目仍为 JSON 对象，缺失的调用隔离/完整性标记按证据不足处理）；
+    v3 快照与 v3 定义一致时不附加任何提示。"""
+    from app.application.evaluation_source_projection import (
+        SOURCE_PROJECTION_VERSION_V3,
+    )
+
+    definition = _faithfulness_preset("v3")
+    recorder: list[httpx.Request] = []
+    judge = _make_judge(
+        "agent.answer_faithfulness", recorder,
+        lambda request: _chat_response(_claims_payload([
+            {"claim": "c1", "supported": True, "evidence_refs": []},
+        ])),
+    )
+    try:
+        await judge.evaluate(
+            definition, _snapshot(_faithfulness_content(projected=True)),
+        )
+        system = _faithfulness_system_of(recorder)
+        assert "未携带来源投影标记" not in system
+        assert "投影版本与本定义不一致" in system
+        assert "调用隔离" in system
+        # v3 快照与 v3 定义一致：无提示
+        v3_content = _faithfulness_content(projected=True)
+        v3_content["contexts_projection"] = SOURCE_PROJECTION_VERSION_V3
+        recorder.clear()
+        await judge.evaluate(definition, _snapshot(v3_content))
+        system = _faithfulness_system_of(recorder)
+        assert "未携带来源投影标记" not in system
+        assert "投影版本与本定义不一致" not in system
+    finally:
+        await judge.aclose()
+
+
+async def test_faithfulness_marker_only_contexts_skip_evidence_missing():
+    """T7 范围校准：同版投影快照仅剩调用标记、无可见正文条目时，
+    全无可用证据本地 skipped(evidence_missing)，零 HTTP 请求；快照
+    至少含一个正文条目时正常评估。"""
+    marker_only = {
+        "answer": "some answer",
+        "contexts_projection": "faithfulness-contexts.v3",
+        "contexts": [
+            '{"call_id":"call-1","entries_total":3,'
+            '"entries_visible":0,"complete":false}',
+        ],
+    }
+    definition = _faithfulness_preset("v3")
+    recorder: list[httpx.Request] = []
+    judge = _make_judge(
+        "agent.answer_faithfulness", recorder,
+        lambda request: _chat_response(_claims_payload([
+            {"claim": "c1", "supported": True, "evidence_refs": []},
+        ])),
+    )
+    try:
+        output = await judge.evaluate(definition, _snapshot(marker_only))
+        assert output["status"] == "skipped"
+        assert output["skip_reason"] == SkipReason.evidence_missing.value
+        assert recorder == []
+        # 有正文条目：正常评估
+        with_text = {
+            "answer": "some answer",
+            "contexts_projection": "faithfulness-contexts.v3",
+            "contexts": [
+                '{"call_id":"call-1","entries_total":3,'
+                '"entries_visible":0,"complete":false}',
+                '{"call_id":"call-1","rank":1,"text":"fact body"}',
+            ],
+        }
+        output = await judge.evaluate(definition, _snapshot(with_text))
+        assert output["status"] == "value"
+        assert len(recorder) == 1
+        # 旧版定义（无投影键）对纯正文快照不做 JSON 解析假设，保持既有
+        # 跳过语义（非 JSON context 不触发新跳过路径）
+        v1_definition = _faithfulness_preset("v1")
+        plain_contexts = {
+            "answer": "some answer",
+            "contexts": ["plain text context"],
+        }
+        output = await judge.evaluate(v1_definition, _snapshot(plain_contexts))
+        assert output["status"] == "value"
+        assert len(recorder) == 2
     finally:
         await judge.aclose()
 

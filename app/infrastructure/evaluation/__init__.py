@@ -36,7 +36,9 @@ from app.infrastructure.evaluation.judge_provider import (
     JudgeProviderError,
     JudgeSupplyOverride,
     JudgeTransientError,
+    JudgeVisionSupply,
     LLMJudgeEvaluator,
+    VISION_PREPROCESS_VERSION,
 )
 from app.infrastructure.evaluation.langfuse_sink import (
     LangfuseScoreSink,
@@ -70,6 +72,8 @@ __all__ = [
     "JudgeFormatError",
     "JudgePermanentError",
     "JudgeSupplyOverride",
+    "JudgeVisionSupply",
+    "VISION_PREPROCESS_VERSION",
     "JUDGE_EVALUATOR_FACTORIES",
     "LangfuseScoreSink",
     "LangfuseSinkError",

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# 会话数据集 E2E 宿主编排：重建服务 -> 解析容器挂载 -> 容器内执行 Runner。
+# 核心会话数据集 E2E 宿主编排：重建服务 -> 解析容器挂载 -> 容器内执行 Runner。
 # 容器内仓库路径不固定，必须用 docker inspect 实际 Mounts 解析，不硬编码。
+# 仅验证核心对话功能；评估注入与线上评估对账由 evaluation_reconciliation.sh
+# 独立入口触发，不默认注入评估 env、不改评估配置、不读评估账本。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -204,6 +206,15 @@ if [ "$MODE" = "replay" ]; then
     done
   fi
   for name in "${SECRET_NAMES[@]}"; do
+    if [ -n "${!name:-}" ]; then
+      EXEC_ENV+=(-e "$name")
+    fi
+  done
+  # 可选额外 env 透传（仅白名单变量名，值不回显）；独立入口按需设置。
+  for name in ${N_AGENT_E2E_EXTRA_EXEC_ENV:-}; do
+    case "$name" in
+      ''|*[!A-Za-z0-9_]*) continue ;;
+    esac
     if [ -n "${!name:-}" ]; then
       EXEC_ENV+=(-e "$name")
     fi

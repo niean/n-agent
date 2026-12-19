@@ -106,3 +106,24 @@ def test_ports_declare_five_async_protocols():
             assert isinstance(method, ast.AsyncFunctionDef), (
                 f"{name}.{method.name} 必须是 async 方法"
             )
+
+
+def test_application_evaluation_modules_do_not_import_infrastructure():
+    """application 层 evaluation 模块不 import app.infrastructure（依赖
+    方向：Infrastructure 适配 application 端口，组合根 main.py 负责
+    装配；本约束与 tests/test_architecture_boundaries.py 的全层检查
+    互补，聚焦 evaluation 子域增量文件）。"""
+    application = ROOT / "app" / "application"
+    evaluation_files = sorted(application.glob("evaluation*.py"))
+    assert evaluation_files, "evaluation 子域文件缺失"
+    for path in evaluation_files:
+        modules = _imported_modules(path)
+        violations = [
+            m
+            for m in modules
+            if m == "app.infrastructure"
+            or m.startswith("app.infrastructure.")
+        ]
+        assert not violations, (
+            f"{path.relative_to(ROOT)} imports infrastructure: {violations}"
+        )

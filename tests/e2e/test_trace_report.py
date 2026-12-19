@@ -152,12 +152,13 @@ def test_report_renders_failed_attempt_and_each_trace(tmp_path):
                 {"id": "m1", "verdict": "PASS", "traces": [],
                  "trace_reason": "OTel 未启用"}]}]}]}
     markdown = module.render_report(report)
-    assert "| 分类 | 用例 | 结果 | TraceID | 链接 |" in markdown
+    assert "| 分类 | 用例 | 结果 | Trace | Langfuse |" in markdown
     assert "| 对话 |" in markdown
     assert "c1 / 尝试1 / m1" in markdown
     assert "FAIL" in markdown and TRACE in markdown
-    assert "c1 / 尝试2 / m1" in markdown and "OTel 未启用" in markdown
-    assert "查看Trace" in markdown
+    assert "c1 / 尝试2 / m1" in markdown and "| PASS | 无 | 无 |" in markdown
+    assert "[Trace](" in markdown
+    assert f"[Langfuse](http://langfuse.localhost/project/n-agent-local-project/traces/{TRACE})" in markdown
 
 
 def message_result(task=False, replay="channel"):
@@ -233,6 +234,74 @@ def test_disabled_otel_is_explicit_not_a_fake_link():
     assert result["verdict"] == "PASS"
     assert result["messages"][0]["traces"] == []
     assert result["messages"][0]["trace_reason"] == "OTel 未启用"
+
+
+class FlappyDriver:
+    """前 N 次返回瞬时 degraded / 抛超时，之后恢复 healthy。"""
+
+    def __init__(self, degraded_calls=2, raise_on=None):
+        self.calls = 0
+        self.degraded_calls = degraded_calls
+        self.raise_on = raise_on
+
+    def get(self, path, timeout):
+        self.calls += 1
+        if self.raise_on is not None and self.calls <= self.raise_on:
+            raise TimeoutError("self-check timeout")
+        if self.calls <= self.degraded_calls:
+            return {"status": "degraded", "links": {"Trace": BASE}}
+        return {"status": "healthy", "links": {"Trace": BASE}}
+
+
+def test_transient_degraded_self_check_retries_before_init_failure(monkeypatch):
+    module = support()
+    seen = []
+
+    class Collector:
+        def __init__(self, *args):
+            pass
+
+        def collect(self, *args, **kwargs):
+            seen.append("collected")
+            return [{"trace_id": TRACE, "trace_url": BASE}]
+
+    monkeypatch.setattr(module, "TraceCollector", Collector)
+    monkeypatch.setattr(module.time, "sleep", lambda *_: None)
+    result = message_result()
+    module.collect_case(result, FlappyDriver(degraded_calls=2), {})
+    assert seen == ["collected"]
+    assert result["verdict"] == "PASS"
+    assert result["messages"][0]["traces"][0]["trace_id"] == TRACE
+
+
+def test_transient_self_check_timeout_retries_before_init_failure(monkeypatch):
+    module = support()
+    monkeypatch.setattr(module, "TraceCollector",
+                        lambda *a, **k: type("C", (), {"collect": lambda self, *a, **k: []})())
+    monkeypatch.setattr(module.time, "sleep", lambda *_: None)
+    result = message_result()
+    module.collect_case(result, FlappyDriver(raise_on=2), {})
+    assert result["messages"][0]["trace_reason"] == ""
+
+
+def test_persistent_degraded_self_check_fails_after_window(monkeypatch):
+    module = support()
+    monkeypatch.setattr(module.time, "sleep", lambda *_: None)
+    result = message_result()
+    module.collect_case(result, Driver(status="degraded"), {})
+    assert result["verdict"] == "FAIL"
+    assert result["reason"] == "trace_incomplete"
+    assert "Trace 采集初始化失败: ValueError" in result["messages"][0]["trace_reason"]
+
+
+def test_persistent_self_check_timeout_fails_after_window(monkeypatch):
+    module = support()
+    monkeypatch.setattr(module.time, "sleep", lambda *_: None)
+    result = message_result()
+    module.collect_case(result, FlappyDriver(raise_on=10**9), {})
+    assert result["verdict"] == "FAIL"
+    assert result["reason"] == "trace_incomplete"
+    assert "Trace 采集初始化失败: TimeoutError" in result["messages"][0]["trace_reason"]
 
 
 @pytest.mark.parametrize("task, expected", [
@@ -320,7 +389,9 @@ def test_report_displays_attempt_failure_when_messages_pass():
         "attempts": [{"attempt": 1, "verdict": "FAIL", "reason": "artifact count mismatch",
                       "messages": [{"id": "m1", "verdict": "PASS", "traces": []}]}]}]}
     rendered = support().render_report(report)
-    assert "FAIL" in rendered and "artifact count mismatch" in rendered
+    assert "FAIL" in rendered and "c1 / 尝试1 / 验收汇总" in rendered
+    rows = support().report_cases(report)
+    assert any(row.get("reason") == "artifact count mismatch" for row in rows)
 
 
 def test_task_waits_for_every_expected_run_not_just_first_completed_root():

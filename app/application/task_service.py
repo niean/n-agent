@@ -163,6 +163,8 @@ class TaskService:
         artifact_id_lookup: Callable[[str], Awaitable[str | None]] | None = None,
         artifact_delete_callback: Callable[[str], Awaitable[None]] | None = None,
         workspace_ref_validator: Callable[[str], Awaitable[None]] | None = None,
+        task_created_listener: Callable[[Any, str | None], Awaitable[Any]] | None = None,
+        on_task_deleted_handlers: list[Callable[[str], Awaitable[Any]]] | None = None,
     ):
         self.registry = registry
         self.policy = policy
@@ -179,6 +181,26 @@ class TaskService:
         self._artifact_id_lookup = artifact_id_lookup
         self._artifact_delete_callback = artifact_delete_callback
         self._workspace_ref_validator = workspace_ref_validator
+        # T5（spec-261216）：任务创建监听器（task_api 直接创建路径的评估
+        # 准入 + 关联写入）。best-effort：创建成功后 put_nowait 入有界队
+        # 列，后台消费；异常隔离计数（task_listener_errors），绝不阻断创
+        # 建。聊天工具路径不传 creation_source -> 监听器不被调用（关联由
+        # 父 run 的 capture 链路负责）。
+        self._task_created_listener = task_created_listener
+        # T9（spec 92）：任务删除传播 handler 列表（评估子域接线：
+        # EvaluationDeletionService.handle_task_deleted —— 关联关闭、
+        # 派生作业撤销、远端分数撤销）。post-delete best-effort：handler
+        # 失败只记日志，不回滚业务删除（评估侧 tombstone 先行，重试删除
+        # 事件幂等收敛）。无 handler 时零行为。
+        self._on_task_deleted_handlers: list[
+            Callable[[str], Awaitable[Any]]
+        ] = list(on_task_deleted_handlers or [])
+        self._task_created_queue: asyncio.Queue | None = None
+        self._task_created_consumer: asyncio.Task | None = None
+        # 串行化消费者装配：两个并发 create_task 协程可能同时看到
+        # consumer None/done，各自 spawn 会造成首个引用被覆盖、任务泄漏
+        self._task_created_lock = asyncio.Lock()
+        self.task_listener_errors = 0
 
     async def _snapshot(self) -> TaskConfig:
         if self._task_config_provider is not None:
@@ -243,6 +265,7 @@ class TaskService:
         max_retries: int | None = None,
         goal_mode: bool = False,
         goal_max_turns: int | None = None,
+        creation_source: str | None = None,
     ) -> Task:
         # max_retries None means "caller did not specify"; resolve to the
         # configured task_failure_limit default. Explicit 0 (or any int) is
@@ -299,7 +322,97 @@ class TaskService:
         await self.registry.append_event(
             created.id, "created", {"title": created.title}
         )
+        # T5：创建成功后 best-effort 通知任务关联监听器（绝不阻断创建）
+        await self._notify_task_created(created, creation_source)
         return created
+
+    # ------------------------------------------------------------------
+    # 任务创建监听器（T5，spec-261216）
+    # ------------------------------------------------------------------
+
+    async def _notify_task_created(
+        self, task: Task, creation_source: str | None,
+    ) -> None:
+        """创建成功后 put_nowait 交给后台消费者（best-effort，绝不抛错）。
+
+        仅在显式携带 creation_source（dashboard/cli 等受信直接创建入口）
+        时通知：聊天工具路径（user_task_management）不传 creation_source，
+        其任务关联由父 run 的 capture 链路负责（design decision 11）。
+        消费者装配经 asyncio.Lock 串行化，防止并发 create_task 双重 spawn。
+        """
+        if self._task_created_listener is None:
+            return
+        if not isinstance(creation_source, str) or not creation_source.strip():
+            return
+        try:
+            async with self._task_created_lock:
+                if self._task_created_queue is None:
+                    self._task_created_queue = asyncio.Queue(maxsize=256)
+                if (
+                    self._task_created_consumer is None
+                    or self._task_created_consumer.done()
+                ):
+                    self._task_created_consumer = asyncio.create_task(
+                        self._consume_task_created()
+                    )
+                self._task_created_queue.put_nowait(
+                    (task, creation_source.strip())
+                )
+        except Exception:
+            self.task_listener_errors += 1
+            logger.warning(
+                "task_created_listener enqueue failed: task_id=%s",
+                task.id,
+                exc_info=True,
+            )
+
+    async def _consume_task_created(self) -> None:
+        """后台逐条消费创建事件并调用注入监听器（异常隔离，不停摆）。"""
+        while True:
+            task, creation_source = await self._task_created_queue.get()
+            try:
+                await self._task_created_listener(task, creation_source)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.task_listener_errors += 1
+                logger.warning(
+                    "task_created_listener failed: task_id=%s",
+                    getattr(task, "id", "?"),
+                    exc_info=True,
+                )
+            finally:
+                self._task_created_queue.task_done()
+
+    async def flush_task_created(self, timeout: float = 5.0) -> None:
+        """等待队列中待处理的创建事件全部消费完成（进程退出前交接确认）。
+
+        仅 CLI 自建 service 等短生命周期进程需要显式调用；常驻服务由后台
+        消费者自然消化。超时只告警，不抛错。
+        """
+        queue = self._task_created_queue
+        if queue is None:
+            return
+        try:
+            await asyncio.wait_for(queue.join(), timeout)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "task_created_listener drain timed out: pending=%s",
+                queue.qsize(),
+            )
+        except Exception:
+            logger.warning("task_created_listener drain failed", exc_info=True)
+
+    async def stop_task_created_consumer(self) -> None:
+        """停止后台消费者（测试收尾/短生命周期进程交接完成后调用）。"""
+        task = self._task_created_consumer
+        self._task_created_consumer = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     async def get_task(self, task_id: str) -> Task:
         task = await self.registry.get_task(task_id)
@@ -427,7 +540,25 @@ class TaskService:
                         execution_sid,
                         exc,
                     )
+        # T9（spec 92）：任务删除传播到评估子域（post-delete best-effort，
+        # 失败不回滚删除；评估侧 tombstone 先行保证重试事件幂等收敛）
+        for handler in self._on_task_deleted_handlers:
+            try:
+                await handler(task_id)
+            except Exception as exc:
+                logger.warning(
+                    "failed to propagate task deletion to evaluation "
+                    "handler: task=%s: %s",
+                    task_id,
+                    exc,
+                )
         return True
+
+    def add_task_deleted_handler(
+        self, handler: Callable[[str], Awaitable[Any]]
+    ) -> None:
+        """追加任务删除传播 handler（构造后注入，如拆环依赖回填）。"""
+        self._on_task_deleted_handlers.append(handler)
 
     async def delete_tasks_by_session(self, session_id: str) -> int:
         """Delete every task associated with a conversation session.
@@ -1003,6 +1134,17 @@ class TaskService:
         return await self.registry.get_attachment(attachment_id)
 
     async def delete_attachment(self, attachment_id: str) -> bool:
+        """删除附件（文件 + 登记行 + 事件）。
+
+        T9/spec 92 删除传播裁决：附件删除不触发评估子域主动传播——
+        评估可见的派生记录是终态核验用的制品注册项（上传时经
+        artifact_register_callback 复制进 ArtifactService 自有存储，
+        按提交修订 + 校验和读取），不依赖附件文件；附件删除既不产生
+        待处理作业/已投递分数/图片副本，也不使制品注册项失效（注册项
+        随 delete_task 的 artifact_delete_callback 级联清理）。制品
+        内容不可读时终态核验 fail-closed 落 unknown
+        (skipped(evidence_missing, artifact_unreadable))，绝不推定
+        false/true（测试钉死）。"""
         att = await self.registry.get_attachment(attachment_id)
         if att is None:
             return False
@@ -1256,6 +1398,101 @@ class TaskService:
             task_id, _INTENT_FAIL, intent, run_id=task.current_run_id,
         )
         return intent
+
+    # ------------------------------------------------------------------
+    # 任务终态清单按键核验端口（plan T6，spec-261216 3）
+    # ------------------------------------------------------------------
+
+    # 终态清单制品条目的安全投影字段：绝不携带 content/summary 正文
+    _TASK_MANIFEST_ARTIFACT_FIELDS = (
+        "name", "storage_ref", "mime", "size", "type",
+    )
+
+    # 终态清单尾部读取窗口（完成意图总在日志尾部附近：任务终态后不再
+    # 产生 heartbeat/执行事件）
+    _MANIFEST_TAIL_LIMIT = 100
+
+    async def task_terminal_manifest(self, task_id: str) -> dict[str, Any] | None:
+        """按键核验最近一次任务终态清单（完成信号 + 提交摘要 + 声明制品）。
+
+        持久化载体是 ``complete`` 注册回调追加的单条原子完成意图事件
+        （终态清单 + 提交摘要 + 完成信号同行落库，spec"权威的原子终态
+        清单"）；本方法按 task_id 投影最近一次意图事件，供评估终态
+        reconciler（EvaluationTaskTerminalService）核验制品完成标记。
+        制品条目只保留安全投影字段（name/storage_ref/mime/size/type），
+        绝不携带制品正文 content 与 summary。无完成意图事件（含只有
+        fail 意图的失败路径）返回 None —— 失败/取消终态没有完成清单，
+        由 reconciler 按终态状态判分，不等待本清单。
+
+        查询失败向上传播（调用方按缺证/重试处理），不吞异常。
+
+        读取策略（评审缺陷 1）：任务事件随 heartbeat 续约持续追加，
+        ASC 窗口（list_events since=0 limit）在长日志任务上永远读不到
+        尾部的完成意图事件。优先走注册表的尾部读取端口
+        ``list_events_tail``（ORDER BY id DESC）；注册表不支持时按
+        since 游标翻页到日志尾部后再投影。完成意图按事件 id 取最新
+        （与返回顺序无关）。
+        """
+        events = await self._read_manifest_events(task_id)
+        best = None
+        for event in events:
+            if event.kind != _INTENT_COMPLETE:
+                continue
+            if best is None or event.id > best.id:
+                best = event
+        if best is None:
+            return None
+        payload = best.payload if isinstance(best.payload, dict) else {}
+        raw_artifacts = payload.get("artifacts")
+        artifacts: list[dict[str, Any]] = []
+        if isinstance(raw_artifacts, list):
+            for item in raw_artifacts:
+                if isinstance(item, dict):
+                    artifacts.append({
+                        key: item[key]
+                        for key in self._TASK_MANIFEST_ARTIFACT_FIELDS
+                        if key in item
+                    })
+        # worker 执行 trace 身份载体（W3C traceparent，来自完成意图
+        # metadata）：评估目标绑定真实 worker trace/span 用，缺失为
+        # None（绝不构造假 ID）
+        metadata = payload.get("metadata")
+        traceparent = (
+            metadata.get("traceparent")
+            if isinstance(metadata, dict)
+            and isinstance(metadata.get("traceparent"), str)
+            else None
+        )
+        return {
+            "task_id": task_id,
+            "completion_reported": True,
+            "summary": payload.get("summary") or "",
+            "artifacts": artifacts,
+            "run_id": best.run_id,
+            "traceparent": traceparent,
+            "requested_at": (
+                best.created_at.isoformat()
+                if best.created_at is not None else None
+            ),
+        }
+
+    async def _read_manifest_events(
+        self, task_id: str,
+    ) -> tuple[Any, ...]:
+        """终态清单事件读取：优先注册表尾部读取端口，不支持时翻页到
+        日志尾部（旧注册表/旧 fake 仅提供 ASC 窗口 list_events）。"""
+        tail_reader = getattr(self.registry, "list_events_tail", None)
+        if callable(tail_reader):
+            return await tail_reader(task_id, self._MANIFEST_TAIL_LIMIT)
+        events: list[Any] = []
+        since = 0
+        while True:
+            page = await self.registry.list_events(task_id, since, 100)
+            events.extend(page)
+            if len(page) < 100:
+                break
+            since = page[-1].id
+        return tuple(events)
 
     async def heartbeat(self, task_id: str, note: str) -> dict[str, Any]:
         """Record heartbeat (CAS on claim_lock) and renew lease."""

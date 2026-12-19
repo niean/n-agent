@@ -19,6 +19,9 @@ _INTERNAL_OPTION_KEYS = {
     "max_iterations",
     "persist_messages",
     "activated_skills",
+    # T2: 评估采集的本轮请求媒体受控句柄（预处理前冻结），仅在模型实际
+    # 提交边界核验，绝不进入 SDK 出站参数
+    "evaluation_request_media",
 }
 
 
@@ -116,6 +119,21 @@ class OpenAICompatibleProvider:
         model: str,
         options: dict[str, Any],
     ) -> LLMResult | AsyncIterator[LLMEvent]:
+        # T2: 模型实际提交边界核验本轮请求媒体（duck-typed 受控句柄，见
+        # evaluation_capture.RequestMediaHandover.verify_boundary；仅核验
+        # 不恢复，best-effort，绝不影响业务提交路径）。禁止从消息历史恢复
+        # 图片——数据唯一来源是预处理前冻结的清单。
+        media_handover = (
+            options.get("evaluation_request_media")
+            if isinstance(options, dict) else None
+        )
+        if media_handover is not None:
+            verify = getattr(media_handover, "verify_boundary", None)
+            if callable(verify):
+                try:
+                    verify(messages)
+                except Exception:
+                    pass
         kwargs = {
             "model": resolve_model(model, self.default_model),
             "messages": messages,

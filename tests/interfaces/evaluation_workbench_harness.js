@@ -4852,7 +4852,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   }), sessionRow('j1.unknown', {
     composite: { status: 'value', value: 0.6, scored_runs: 1, total_runs: null },
   }), sessionRow('j1.zero', {
-    composite: { status: 'value', value: 0, scored_runs: 1, total_runs: 1 },
+    composite: { status: 'value', value: 0, scored_runs: 1, total_runs: 1, notices: ['text_only_image', 'task_request', 'unsupported_claims', 'unknown_code'] },
   })], next_cursor: null };
   resultsParamsHistory.length = 0;
   calls.length = 0;
@@ -4865,6 +4865,10 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.match(root.textContent, /0\.75（已评分 2\/3）/);
   assert.match(root.textContent, /0\.60（覆盖率未知）/);
   assert.match(root.textContent, /0\.00（已评分 1\/1）/);
+  assert.match(root.textContent, /相关性评分未使用图片/);
+  assert.match(root.textContent, /任务受理.*交付/);
+  assert.match(root.textContent, /部分回答缺少检索证据/);
+  assert.ok(!root.textContent.includes('unknown_code'));
   assert.match(root.textContent, /回答相关度 30%.*回答忠实度 35%.*任务成功 25%.*工具契约 10%/);
   const previousGetResult = api.getResult;
   let sessionFeedbackId;

@@ -112,6 +112,12 @@ def _serve(services: Any) -> None:
 
     import acp
     from app.interfaces.cli.commands.acp.agent import NAgentACPAgent
+    from app.main import evaluation_capture_runtime
 
     agent = NAgentACPAgent(services, services.settings)
-    asyncio.run(acp.run_agent(agent, use_unstable_protocol=True))
+
+    async def serve() -> None:
+        async with evaluation_capture_runtime(services):
+            await acp.run_agent(agent, use_unstable_protocol=True)
+
+    asyncio.run(serve())

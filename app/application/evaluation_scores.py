@@ -21,6 +21,33 @@ Row = Mapping[str, Any]
 LOCAL_SERVICE = "n-agent"
 
 
+def _score_notices(row: Row, evidence: Row) -> list[str]:
+    """只投影同源评分的证据范围，不向列表暴露原文、图片或工具参数。"""
+    ref = row.get("snapshot_ref")
+    notes = []
+    for metric in row.get("metrics", ()):
+        if (not ref or metric.get("snapshot_ref") != ref
+                or metric.get("metric_name") != metric.get("definition_id")
+                or metric.get("status") != "value"):
+            continue
+        name = metric.get("metric_name")
+        images = evidence.get("images")
+        if (name == "agent.answer_relevance"
+                and metric.get("definition_version") in ("v1", "v2", "v3")
+                and isinstance(images, (list, tuple)) and images):
+            notes.append("text_only_image")
+        if (name == "agent.answer_faithfulness"
+                and type(metric.get("typed_value")) in (int, float)
+                and 0 <= metric["typed_value"] < 1):
+            notes.append("unsupported_claims")
+    calls = evidence.get("tool_calls")
+    if isinstance(calls, (list, tuple)) and any(
+        isinstance(call, Mapping) and call.get("tool") == "create_task" for call in calls
+    ):
+        notes.append("task_request")
+    return notes
+
+
 class ScoreLedger(Protocol):
     async def query_composite_run_inputs(
         self, keys: Sequence[ScoreKey], *, by_session: bool = False,
@@ -99,6 +126,7 @@ class EvaluationScoreService:
         async def project(item: Row) -> dict[str, Any]:
             key = (item["target_service"], item["session_id"])
             scores = {}
+            notices: set[str] = set()
             async with semaphore:
                 registry = await self._get_session_runs(*key)
                 runs = {row["id"]: row for row in registry or ()}
@@ -110,8 +138,12 @@ class EvaluationScoreService:
                     result = await self._score(row, run)
                     if result["status"] == "value":
                         scores[run_id] = result["value"]
+                    notices.update(result.get("notices", ()))
                 eligible = coverage_run_ids(registry) if registry is not None else None
-            return {**item, "composite": score_session(scores, eligible)}
+            composite = score_session(scores, eligible)
+            if notices:
+                composite["notices"] = sorted(notices)
+            return {**item, "composite": composite}
 
         return {
             **page,
@@ -119,14 +151,78 @@ class EvaluationScoreService:
             "score_weights": dict(SCORE_WEIGHTS),
         }
 
+    async def _load_score_snapshot(self, ref: str) -> EvidenceSnapshot | None:
+        try:
+            return await self._load_snapshot(ref)
+        except (ValueError, RuntimeError, OSError) as exc:
+            logger.debug("Weighted score evidence unavailable (%s)", type(exc).__name__)
+            return None
+
+    @staticmethod
+    def _task_ownership_verified(row: Row, run: Row | None) -> bool:
+        """账本会话归属与本地 run 登记一致时才允许任务指标对话豁免等新判定。"""
+        if not isinstance(run, Mapping):
+            return False
+        ledger_session = row.get("session_id")
+        run_session = run.get("session_id")
+        return (
+            isinstance(ledger_session, str)
+            and bool(ledger_session)
+            and isinstance(run_session, str)
+            and ledger_session == run_session
+        )
+
     async def _score(self, row: Row, run: Row | None) -> dict[str, Any]:
+        metrics = row.get("metrics", ())
+        task_evidence_verified = (
+            run is None or self._task_ownership_verified(row, run)
+        )
+        run_ref = row.get("snapshot_ref")
         snapshot = None
-        if self._load_snapshot and row.get("snapshot_ref"):
-            try:
-                snapshot = await self._load_snapshot(row["snapshot_ref"])
-            except (ValueError, RuntimeError, OSError) as exc:
-                logger.debug("Weighted score evidence unavailable (%s)", type(exc).__name__)
-        return score_run(row.get("metrics", ()), snapshot.content if snapshot else None, run)
+        snapshot_loaded = False
+        if self._load_snapshot and run_ref:
+            snapshot = await self._load_score_snapshot(run_ref)
+            snapshot_loaded = True
+        task_evidence = None
+        task_metric = next(
+            (
+                metric for metric in metrics
+                if isinstance(metric, Mapping)
+                and metric.get("metric_name") == "agent.task_success"
+                and metric.get("definition_id") == "agent.task_success"
+            ),
+            None,
+        )
+        if task_metric is not None and self._load_snapshot:
+            task_ref = task_metric.get("snapshot_ref")
+            if task_ref:
+                if task_ref == run_ref and snapshot_loaded:
+                    task_snapshot = snapshot
+                else:
+                    task_snapshot = await self._load_score_snapshot(task_ref)
+                if task_snapshot is not None and isinstance(
+                    task_snapshot.content, Mapping
+                ):
+                    task_evidence = {
+                        key: task_snapshot.content[key]
+                        for key in (
+                            "applicability",
+                            "expected_side_effects",
+                            "side_effect_evidence",
+                        )
+                        if key in task_snapshot.content
+                    }
+        result = score_run(
+            metrics, snapshot.content if snapshot else None, run,
+            task_evidence=task_evidence,
+            task_evidence_verified=task_evidence_verified,
+        )
+
+        if snapshot is not None and isinstance(snapshot.content, Mapping):
+            notes = _score_notices(row, snapshot.content)
+            if notes:
+                result["notices"] = notes
+        return result
 
     async def _get_local_run(
         self, service: str, run_id: str, session_id: str | None = None,

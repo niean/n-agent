@@ -185,11 +185,31 @@ WINDOW_MEASURES: tuple[str, ...] = _WINDOW_COUNT_MEASURES + _WINDOW_VALUE_MEASUR
 # 与 evaluation_capture.CAPTURE_COUNTERS 对齐，无用户/运行 ID 标签）
 PRODUCER_MEASURES: tuple[str, ...] = (
     "eligible", "selected", "captured", "capture_error", "queue_full",
+    "image_release_failed",
+    # T3（spec-261216 准入与适用性）：适用性判定低基数计数
+    "applicability_unselected", "applicability_policy_unavailable",
     "run_context_complete", "run_context_empty", "run_context_partial",
     "run_context_unavailable",
     "run_context_omitted_budget", "run_context_omitted_policy",
     "run_context_omitted_unverified", "run_context_unverified_unknown",
     "run_context_degraded", "run_context_snapshot_omitted", "run_context_failed",
+    # T5（spec-261216 任务关联）：低基数计数（与 CAPTURE_COUNTERS lockstep）
+    "task_link_written", "task_link_failed", "task_link_refused",
+    "task_link_unsampled", "task_link_existed",
+    # T9（spec-261216 删除传播与 TTL）：图片捕获/超限拒绝、视觉跳过细分
+    # 码与任务终态计数（与 CAPTURE_COUNTERS lockstep，全部无标签低基数）
+    "images_captured", "images_rejected_oversized",
+    "vision_skipped_image_missing", "vision_skipped_image_invalid",
+    "vision_skipped_image_scope_mismatch", "vision_skipped_image_digest_mismatch",
+    "vision_skipped_image_limit_exceeded", "vision_skipped_capability_disabled",
+    "vision_skipped_policy_denied", "vision_skipped_vision_unavailable",
+    "vision_skipped_image_expired",
+    "vision_skipped_price_unknown", "vision_skipped_budget_insufficient",
+    "vision_skipped_other",
+    "task_terminal_notify_dropped", "task_terminal_scan_failed",
+    "task_terminal_disabled_scan", "task_terminal_failed",
+    "task_terminal_revoked_closed", "task_terminal_task_missing",
+    "task_terminal_closed", "task_terminal_submitted",
 )
 
 INSTRUMENT_WINDOW: dict[str, str] = {

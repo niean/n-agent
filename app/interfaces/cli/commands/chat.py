@@ -38,16 +38,27 @@ def run(args) -> int:
         client = CliChatAdapter(services.gateway_service)
 
         if args.message:
-            return asyncio.run(_send_once(client, args.message, conversation_id, args.no_stream, console))
+            return asyncio.run(_with_capture(
+                services, _send_once(client, args.message, conversation_id, args.no_stream, console),
+            ))
 
         if not sys.stdin.isatty():
             data = sys.stdin.read()
             if not data.strip():
                 render_status("no message provided on stdin", "error", console)
                 return 2
-            return asyncio.run(_send_once(client, data.strip(), conversation_id, args.no_stream, console))
+            return asyncio.run(_with_capture(
+                services, _send_once(client, data.strip(), conversation_id, args.no_stream, console),
+            ))
 
-        return asyncio.run(_run_repl(client, console, conversation_id))
+        return asyncio.run(_with_capture(services, _run_repl(client, console, conversation_id)))
+
+
+async def _with_capture(services, conversation):
+    from app.main import evaluation_capture_runtime
+
+    async with evaluation_capture_runtime(services):
+        return await conversation
 
 
 async def _send_once(client: CliChatAdapter, text: str, conversation_id: str, no_stream: bool, console: Any) -> int:

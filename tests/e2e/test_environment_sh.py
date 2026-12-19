@@ -104,7 +104,7 @@ def test_existing_compose_selection_survives(sandbox):
     assert [Path(p).name for p in records[1]["files"]] == ["custom.yml", "telemetry.yml"]
 
 
-@pytest.mark.parametrize("name", ["run.sh", "artifacts.sh", "conversations.sh", "otel_smoke.sh"])
+@pytest.mark.parametrize("name", ["run.sh", "artifacts.sh", "conversations.sh", "otel_smoke.sh", "evaluation_reconciliation.sh"])
 def test_every_entry_uses_default_isolation(name):
     source = (ROOT / "tests/e2e" / name).read_text()
     assert 'e2e_environment default "$0"' in source

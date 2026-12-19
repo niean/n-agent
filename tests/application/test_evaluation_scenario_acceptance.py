@@ -23,9 +23,9 @@ SCENARIO_METRICS = {"agent.scenario_assertions", "agent.scenario_quality"}
 # R1 四题 / R2 七题 / R3 十题 / R4 十二题。
 FROZEN_MANIFEST_SHA256 = {
     "1": "3c98d8eda972093e91f49508f3dddd897ee7841454f1e960b2643fa79224a88e",
-    "2": "c03607483eb1d4971eff69c346c78eb9be06bc0ce9d3726aac0a47705bb86538",
-    "3": "3975217c63ca0e6702fce56fa4601976cb5051bfaf4560316d8084682b7a176e",
-    "4": "190b6bdd5ce47138da827237c477695f3d6ab968f62b9f8f4a4b71c91cfdc3cb",
+    "2": "cf195f6e23d13371a004f32cb073661bc0a558521d8bd9d3c06d0c5d741e2d6f",
+    "3": "70eaa82e6989a26618d98616c135920e77d025ff29f35e4c6ea5a9dc44c04d50",
+    "4": "b0c160d4a4d8e04890ccdb0e7cd371ff9712c37a4077e0ae5625e7ab614ddd8a",
 }
 
 EXPECTED_CASE_COUNTS = {"1": 4, "2": 7, "3": 10, "4": 12}

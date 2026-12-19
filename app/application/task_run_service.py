@@ -47,7 +47,11 @@ from typing import Any
 from uuid import uuid4
 
 from app.application.task_session import task_execution_session_id
-from app.application.telemetry_semantics import business_operation, task_trace_context_status
+from app.application.telemetry_semantics import (
+    business_operation,
+    capture_trace_context,
+    task_trace_context_status,
+)
 from app.application.telemetry_details import project_details
 from app.domain.agent_run import RunCancelledError
 from app.domain.policy import PolicyOutcome
@@ -586,6 +590,13 @@ class TaskRunService:
         or missing task/run was logged and swallowed.
         """
         target_status = self._decide_target_status(task, outcome)
+        artifact_registration_pending = (
+            self.artifact_register_callback is not None
+            and target_status == TaskStatus.SUCCEEDED
+        )
+        finish_metadata = dict(metadata or {})
+        finish_metadata.pop("traceparent", None)
+        finish_metadata.update(capture_trace_context())
 
         try:
             result = await self.registry.finish_run(FinishRunCommand(
@@ -594,10 +605,11 @@ class TaskRunService:
                 claim_lock=claim_lock,
                 outcome=outcome,
                 summary=summary or "",
-                metadata=dict(metadata or {}),
+                metadata=finish_metadata,
                 artifacts=artifacts,
                 target_task_status=target_status,
                 error=error,
+                artifact_registration_pending=artifact_registration_pending,
             ))
         except TaskConflictError as exc:
             # Late worker or duplicate finish -- audit only, don't overwrite.
@@ -620,8 +632,6 @@ class TaskRunService:
         await self._write_result_if_terminal(
             result.task, target_status, summary=summary, error=error,
         )
-        await self._notify_if_terminal(result, target_status)
-
         # Invoke artifact register callbacks (ONLY after CAS success).
         # Best-effort: single failure does not affect other items or the
         # completed Task. Returns successfully registered (TaskArtifact, Artifact) pairs.
@@ -672,6 +682,11 @@ class TaskRunService:
                         task.id, type(exc).__name__,
                     )
 
+        if artifact_registration_pending:
+            await self.registry.append_event(
+                task.id, "artifact_registration_finished", {}, run_id=run_id,
+            )
+        await self._notify_if_terminal(result, target_status)
         return result
 
     # ------------------------------------------------------------------

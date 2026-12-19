@@ -240,9 +240,11 @@ def _metric_of(row, result_id):
 
 
 def _assert_metric_shape(metric):
+    # T8 投影：成员行带 skip_reason/detail_code（值行为 None）
     assert set(metric) == {
         "result_id", "metric_name", "typed_value", "passed",
         "status", "provenance", "created_at",
+        "skip_reason", "detail_code",
     }
 
 
@@ -1435,3 +1437,172 @@ async def test_session_scores_session_filter_cursor_matrix(tmp_path):
     with pytest.raises(EvaluationValidationError):
         await store.query_composite_session_page(
             session_id="", cursor=token_a, limit=1)
+
+
+@pytest.mark.asyncio
+async def test_composite_inputs_carry_winning_job_snapshot_and_definition(tmp_path):
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluation.db"))
+    task = "agent.task_success"
+    relevance = "agent.answer_relevance"
+    with _fixed_store_now(_ts(1)):
+        await store.save_definition(_definition_payload(
+            definition_id=task, metric_name=task, output_type="boolean",
+        ))
+        await store.save_definition(_definition_payload(
+            definition_id=relevance, metric_name=relevance,
+            version="v4",
+        ))
+        old_sample = await store.save_sample(_sample_payload(
+            producer_event_id="old-task", target=_run_target("run-1", "sess-1"),
+            snapshot_ref="task-ref",
+        ))
+        old_job = await store.save_job(_job_payload(
+            old_sample, definition_id=task, definition_version="v1",
+            idempotency_key="task-old",
+        ))
+        await store.save_result(_auto_result_payload(
+            old_job, metric_name=task, metric_version="v1",
+            status="skipped", typed_value=None, skip_reason="evidence_missing",
+        ))
+    with _fixed_store_now(_ts(2)):
+        latest_sample = await store.save_sample(_sample_payload(
+            producer_event_id="latest-pending", target=_run_target("run-1", "sess-1"),
+            snapshot_ref="latest-ref",
+        ))
+        # 最新样本上的任务作业尚未有结果，不得取代旧胜出结果及其快照引用
+        await store.save_job(_job_payload(
+            latest_sample, definition_id=task, definition_version="v1",
+            idempotency_key="task-latest-pending",
+        ))
+        relevance_job = await store.save_job(_job_payload(
+            latest_sample, definition_id=relevance, definition_version="v4",
+            idempotency_key="relevance-latest",
+        ))
+        await store.save_result(_auto_result_payload(
+            relevance_job, metric_name=relevance, metric_version="v4",
+            typed_value=0.9,
+        ))
+
+    rows = await store.query_composite_run_inputs(
+        [("n-agent", "run-1")], snapshot_at=_ts(3),
+    )
+    assert len(rows) == 1
+    assert rows[0]["snapshot_ref"] == "latest-ref"
+    metrics = {metric["metric_name"]: metric for metric in rows[0]["metrics"]}
+    assert metrics[task]["status"] == "skipped"
+    assert metrics[task]["skip_reason"] == "evidence_missing"
+    assert metrics[task]["snapshot_ref"] == "task-ref"
+    assert metrics[task]["definition_id"] == task
+    assert metrics[task]["definition_version"] == "v1"
+    assert metrics[relevance]["typed_value"] == 0.9
+    assert metrics[relevance]["snapshot_ref"] == "latest-ref"
+    assert metrics[relevance]["definition_id"] == relevance
+    assert metrics[relevance]["definition_version"] == "v4"
+
+
+@pytest.mark.asyncio
+async def test_composite_input_metric_refs_survive_same_ref_invalid_ref_cross_session_and_deleted(tmp_path):
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluation.db"))
+    task = "agent.task_success"
+
+    async def seed_task(ts, *, event, run_id, session_id, ref, value,
+                        experiment_id=None, status="value", definition_version="v1"):
+        with _fixed_store_now(ts):
+            await store.save_definition(_definition_payload(
+                definition_id=task, metric_name=task, output_type="boolean",
+            ))
+            sample_id = await store.save_sample(_sample_payload(
+                producer_event_id=event, target=_run_target(run_id, session_id),
+                snapshot_ref=ref,
+            ))
+            job_id = await store.save_job(_job_payload(
+                sample_id, definition_id=task, definition_version=definition_version,
+                idempotency_key=event, experiment_id=experiment_id,
+            ))
+            await store.save_result(_auto_result_payload(
+                job_id, metric_name=task, metric_version=definition_version,
+                status=status, typed_value=value,
+                skip_reason="evidence_missing" if status == "skipped" else None,
+            ))
+            return sample_id
+
+    # 同 ref 多样本：旧样本胜出结果为 value=False（后续同 ref 样本只放 pending）
+    await seed_task(_ts(1), event="same-old", run_id="run-ref", session_id="sess",
+                    ref="shared-ref", value=False)
+    with _fixed_store_now(_ts(2)):
+        sample = await store.save_sample(_sample_payload(
+            producer_event_id="same-new", target=_run_target("run-ref", "sess"),
+            snapshot_ref="shared-ref",
+        ))
+        await store.save_job(_job_payload(
+            sample, definition_id=task, definition_version="v1",
+            idempotency_key="same-new-pending",
+        ))
+    # 失效 ref：存储层原样透传
+    await seed_task(_ts(3), event="invalid-ref", run_id="run-ref", session_id="sess",
+                    ref="missing/ref.json", value=True)
+
+    # 跨会话：同 run 两个会话各自保留自己的胜出快照引用
+    await seed_task(_ts(1), event="sess-a", run_id="run-cross", session_id="A",
+                    ref="ref-a", value=True)
+    await seed_task(_ts(2), event="sess-b", run_id="run-cross", session_id="B",
+                    ref="ref-b", value=False)
+
+    # 实验样本不参与：最新实验样本不得覆盖线上样本引用
+    await seed_task(_ts(4), event="experiment", run_id="run-exp", session_id="sess",
+                    ref="exp-ref", value=True, experiment_id="exp-1")
+    await seed_task(_ts(1), event="online", run_id="run-exp", session_id="sess",
+                    ref="online-ref", value=False)
+
+    # 删除样本：tombstoned 样本不参与
+    deleted_sample = await seed_task(
+        _ts(5), event="deleted", run_id="run-deleted", session_id="sess",
+        ref="deleted-ref", value=True,
+    )
+    await store.record_deletion_tombstone({
+        "subject_kind": "sample", "subject_id": deleted_sample,
+    })
+
+    # 同 ref 多样本：结果更新者胜出，指标行仍透传同一样本 ref
+    await seed_task(_ts(1), event="shared-a", run_id="run-same-ref", session_id="sess",
+                    ref="shared-ref", value=True)
+    await seed_task(_ts(2), event="shared-b", run_id="run-same-ref", session_id="sess",
+                    ref="shared-ref", value=False)
+
+    snap = _ts(9)
+    shared = await store.query_composite_run_inputs(
+        [("n-agent", "run-same-ref")], snapshot_at=snap,
+    )
+    assert shared[0]["snapshot_ref"] == "shared-ref"
+    assert shared[0]["metrics"][0]["snapshot_ref"] == "shared-ref"
+    assert shared[0]["metrics"][0]["typed_value"] is False
+
+    same = await store.query_composite_run_inputs(
+        [("n-agent", "run-ref")], snapshot_at=snap,
+    )
+    by_name = {m["metric_name"]: m for m in same[0]["metrics"]}
+    # run-ref 有两条样本线：shared-ref 旧结果胜出；invalid ref 结果来自另一个样本
+    # 两条样本按 created_at 排名，最新样本（invalid-ref）结果为 value=True
+    assert same[0]["snapshot_ref"] == "missing/ref.json"
+    assert by_name[task]["snapshot_ref"] == "missing/ref.json"
+    assert by_name[task]["typed_value"] is True
+
+    cross_a = await store.query_composite_run_inputs(
+        [("n-agent", "run-cross")], session_id="A", snapshot_at=snap,
+    )
+    assert cross_a[0]["metrics"][0]["snapshot_ref"] == "ref-a"
+    cross_b = await store.query_composite_run_inputs(
+        [("n-agent", "run-cross")], session_id="B", snapshot_at=snap,
+    )
+    assert cross_b[0]["metrics"][0]["snapshot_ref"] == "ref-b"
+
+    exp = await store.query_composite_run_inputs(
+        [("n-agent", "run-exp")], snapshot_at=snap,
+    )
+    assert exp[0]["snapshot_ref"] == "online-ref"
+    assert exp[0]["metrics"][0]["snapshot_ref"] == "online-ref"
+
+    deleted = await store.query_composite_run_inputs(
+        [("n-agent", "run-deleted")], snapshot_at=snap,
+    )
+    assert deleted == []
