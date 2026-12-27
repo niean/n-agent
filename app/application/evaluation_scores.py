@@ -121,20 +121,36 @@ def _session_composite(
 ) -> dict[str, Any]:
     """会话综合分按修订分组（plan-261222 T5，spec 第 4 节）。
 
+    修订归属仅由有值运行构成（20261227 语义精化）：无值运行（受理/
+    缺证据跳过/失败）不归属任何修订——修订分组只描述"实际产出的分值
+    属于哪个修订"，避免无值运行把有值会话误判为混合修订。
+
     - 单一修订（含全部为 v1）：等权均值 + 覆盖率（分母 = coverage_run_ids
       全部合格运行，含合格受理轮；分子 = 其中有数值的不同运行数）；
-    - 混合修订：顶层不合并（value=null），仅返回分组详情，各组按各自
-      可计分运行等权平均，无值 null。
+    - 混合修订（至少两个修订均有值运行）：顶层不合并（value=null），仅
+      返回分组详情，各组按各自可计分运行等权平均，无值 null。
 
-    混合修订分组的分母口径差异（刻意保守，M-2 声明）：仅按样本输入行归
-    属修订——有本地登记（coverage_run_ids 命中）但本轮无样本输入行的合格
-    运行不落入任何修订分组，各组分母合计可小于单修订口径的 total_runs。
-    混合会话顶层本就无合并值（value=null），该差异不影响任何合并结论；
-    未知修订运行归组会引入无法验证的归属猜测，不做。
+    混合修订分组的分母口径差异（刻意保守，M-2 声明）：仅按有值运行的
+    样本输入行归属修订——有本地登记（coverage_run_ids 命中）但本轮无
+    样本输入行或无值的合格运行不落入任何修订分组，各组分母合计可小于
+    单修订口径的 total_runs。混合会话顶层本就无合并值（value=null），
+    该差异不影响任何合并结论；未知修订运行归组会引入无法验证的归属
+    猜测，不做。
     """
-    distinct = set(run_revision.values())
-    if len(distinct) <= 1:
-        revision = next(iter(distinct)) if distinct else SCORE_REVISION_V1
+    # 分组判定只看实际产出分值的修订（20261227 语义精化）：无值运行不
+    # 构成修订分组归属，避免幽灵分组把有值会话误判为混合修订（顶层
+    # unscored + 覆盖率未知）；无值会话的顶层修订回退仍尊重采集归属。
+    scored_revisions = {
+        revision for revision, values in revision_scores.items() if values
+    }
+    if len(scored_revisions) <= 1:
+        if scored_revisions:
+            revision = next(iter(scored_revisions))
+        else:
+            attributions = set(run_revision.values())
+            revision = (
+                next(iter(attributions)) if len(attributions) == 1
+                else SCORE_REVISION_V1)
         scores: dict[str, float] = {}
         for values in revision_scores.values():
             scores.update(values)
@@ -142,7 +158,7 @@ def _session_composite(
         composite["revision"] = revision
         return composite
     groups = []
-    for revision in sorted(distinct):
+    for revision in sorted(scored_revisions):
         group_eligible = (
             {run_id for run_id in eligible if run_revision.get(run_id) == revision}
             if eligible is not None else None
@@ -166,6 +182,7 @@ class ScoreLedger(Protocol):
         self, *, cursor: str | None = None, limit: int = 50,
         created_from: str | None = None, created_to: str | None = None,
         session_id: str | None = None,
+        traffic: str = "all", score_filter: str | None = None,
     ) -> Row: ...
 
 
@@ -314,12 +331,14 @@ class EvaluationScoreService:
         self, *, cursor: str | None = None, limit: int = 50,
         created_from: str | None = None, created_to: str | None = None,
         session_id: str | None = None, score_filter: str | None = None,
+        traffic: str = "all",
     ) -> dict[str, Any]:
         score_filter = normalize_score_filter(score_filter)
         if score_filter is None:
             page = await self._ledger.query_composite_session_page(
                 cursor=cursor, limit=limit, created_from=created_from,
                 created_to=created_to, session_id=session_id,
+                traffic=traffic, score_filter=score_filter,
             )
             return {
                 **page,
@@ -332,8 +351,9 @@ class EvaluationScoreService:
         items: list[dict[str, Any]] = []
         while True:
             page = await self._ledger.query_composite_session_page(
-                cursor=cursor, limit=limit, created_from=created_from,
+                cursor=cursor, limit=limit - len(items), created_from=created_from,
                 created_to=created_to, session_id=session_id,
+                traffic=traffic, score_filter=score_filter,
             )
             projected = await self._project_session_items(
                 page["items"], page["snapshot_at"])

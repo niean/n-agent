@@ -318,6 +318,7 @@ async def test_capabilities_and_submit_only_accept_latest_evaluator_version(conf
         if item["definition_id"] == "agent.answer_correctness"
     ]
     assert versions == [("agent.answer_correctness", "v2")]
+    assert all(item["judge_model"] == "judge" for item in entries if item["method"] == "llm_judge")
 
     with pytest.raises(EvaluationValidationError, match="评估器非最新版本"):
         await service.submit(payload())

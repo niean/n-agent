@@ -1544,7 +1544,7 @@ async def test_preset_definitions_shapes(store):
     for definition_id in judges:
         d = latest[definition_id]
         assert d.method == "llm_judge"
-        assert d.judge_model == "judge-model-a"
+        assert d.judge_model is None
     assert latest["agent.scenario_quality"].version == "v3"
     # T4：judge_model=None（Judge 未配置）也注册 llm_judge 预设——
     # 定义跟随组合根默认供给，Provider 就绪后即可执行（不再注册即死条目）
@@ -1717,35 +1717,27 @@ async def test_answer_relevance_existing_custom_v2_is_preserved(store):
         await store.get_definition(metric, "v7")
 
 
-async def test_preset_model_change_registers_new_versions_without_overwrite(store):
-    service = EvaluationService(store, enabled=True)
-    await service.register_preset_definitions("judge-original")
-    original = await store.get_definition("agent.answer_relevance", "v1")
-    await service.register_preset_definitions("judge-new")
-    unchanged = await store.get_definition("agent.answer_relevance", "v1")
-    assert unchanged["definition_hash"] == original["definition_hash"]
-    definitions = await store.list_definitions(target_kind="agent_run")
-    candidates = [row for row in definitions if row["definition_id"] == "agent.answer_relevance"]
-    # T8/T4/v5/v6：v1-v5 冲突豁免，更换 Judge 从 v6 派生 v7
-    assert len(candidates) == 7
-    new_version = next(
-        row["version"] for row in candidates if row["version"] not in ("v1", "v2", "v3", "v4", "v5", "v6")
+async def test_preset_model_change_keeps_legacy_version(store):
+    service = make_service(store)
+    legacy = next(d for d in service.preset_definitions(None)
+                  if d.definition_id == "agent.answer_relevance" and d.version == "v6")
+    await store.save_definition(definition_to_mapping(replace(legacy, judge_model="old-model")))
+    await service.register_preset_definitions("new-model")
+    original = await store.get_definition("agent.answer_relevance", "v6")
+    assert original["definition"]["judge_model"] == "old-model"
+    with pytest.raises(EvaluationNotFoundError):
+        await store.get_definition("agent.answer_relevance", "v7")
+
+
+async def test_internal_registration_does_not_bind_model(store):
+    service = make_service(store)
+    definition = next(
+        d for d in service.preset_definitions(None) if d.method == "llm_judge"
     )
-    # 顺序整数版本规则（v{n} = 既有最大整数后缀 + 1），不再用 hash 后缀
-    assert new_version == "v7"
-    new = await store.get_definition("agent.answer_relevance", new_version)
-    assert new["definition"]["judge_model"] == "judge-new"
-    # 二次内容变更：顺序推进到 v8；同内容重放不新增行
-    await service.register_preset_definitions("judge-newer")
-    candidates = [row for row in await store.list_definitions(target_kind="agent_run") if row["definition_id"] == "agent.answer_relevance"]
-    assert {row["version"] for row in candidates} == {"v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"}
-    v8 = await store.get_definition("agent.answer_relevance", "v8")
-    assert v8["definition"]["judge_model"] == "judge-newer"
-    assert v8["definition"]["judge_params"]["rubric"] == new["definition"]["judge_params"]["rubric"]
-    before = len(await store.list_definitions())
-    await service.register_preset_definitions("judge-new")
-    await service.register_preset_definitions("judge-newer")
-    assert len(await store.list_definitions()) == before
+    registered = await service.register_definition(
+        replace(definition, judge_model="ignored")
+    )
+    assert registered["definition"]["judge_model"] is None
 
 
 def test_next_preset_version_integer_sequential():
@@ -1761,33 +1753,11 @@ def test_next_preset_version_integer_sequential():
 
 
 async def test_register_preset_definitions_follow_default_then_provider(store):
-    """T4：env 全空（judge_model=None）注册的跟随默认预设，Provider 就绪
-    后（组合根传入显式模型）注册不覆盖旧版本——旧 material 保留，新内容
-    得到稳定版本（定义不可变约束）。"""
     service = make_service(store)
     await service.register_preset_definitions(None)
-    follow = await store.get_definition("agent.answer_relevance", "v1")
-    assert follow["definition"]["judge_model"] is None
-    # Provider 就绪：新模型注册为独立版本，旧定义原样保留
+    before = await store.list_definitions()
     await service.register_preset_definitions("provider-model-1")
-    unchanged = await store.get_definition("agent.answer_relevance", "v1")
-    assert unchanged["definition"]["judge_model"] is None
-    definitions = await store.list_definitions(target_kind="agent_run")
-    candidates = [
-        row for row in definitions
-        if row["definition_id"] == "agent.answer_relevance"
-    ]
-    # T8/T4/v5/v6：v1-v5 冲突豁免，Provider 就绪后从 v6 派生 v7
-    assert len(candidates) == 7
-    new_version = next(
-        row["version"] for row in candidates
-        if row["version"] not in ("v1", "v2", "v3", "v4", "v5", "v6")
-    )
-    assert new_version == "v7"
-    new = await store.get_definition(
-        "agent.answer_relevance", new_version,
-    )
-    assert new["definition"]["judge_model"] == "provider-model-1"
+    assert await store.list_definitions() == before
 
 
 async def test_register_preset_definitions_idempotent(store):
@@ -2061,15 +2031,13 @@ class TestPresetMultiTarget:
         service = make_service(store)
         await service.register_preset_definitions("judge-model-a")
         await service.register_preset_definitions("judge-model-b")
-        # 依次启用 v1、v2 与 Judge 变更产生的 v7（T8/T4/v5/v6：v1-v5 豁免，
-        # 从 v6 派生）；answer_relevance 为双目标正本（correctness/
-        # completeness 仅 experiment_item，不再出现在 agent_run 命中集）
+        # 模型切换不产生新版本，两个目标都继续使用最新规则 v6。
         candidates = [
             row
             for row in await store.list_definitions(target_kind="agent_run")
             if row["definition_id"] == "agent.answer_relevance"
         ]
-        assert len(candidates) == 7
+        assert len(candidates) == 6
         for row in candidates:
             await _enable_usage(store, row["definition_id"], row["version"])
         # human 定义即使启用也不展开；双目标定义缺 usage 行不展开
@@ -2084,8 +2052,8 @@ class TestPresetMultiTarget:
         })
         agent_keys = await service.definitions_for_target("agent_run")
         exp_keys = await service.definitions_for_target("experiment_item")
-        assert DefinitionKey("agent.answer_relevance", "v7") in agent_keys
-        assert DefinitionKey("agent.answer_relevance", "v7") in exp_keys
+        assert DefinitionKey("agent.answer_relevance", "v6") in agent_keys
+        assert DefinitionKey("agent.answer_relevance", "v6") in exp_keys
         assert all(k.definition_id != "feedback.helpful" for k in agent_keys)
         assert DefinitionKey("agent.multi_probe", "v1") not in agent_keys
 

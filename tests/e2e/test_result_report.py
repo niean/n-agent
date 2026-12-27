@@ -11,6 +11,32 @@ report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 
 
+def v3_blob(**overrides):
+    """v3 单层判定样例（结构以 e2e_verdicts.evaluate 输出为准），供报告渲染
+    与终端用例断言消费；overrides 直接覆盖顶层键。"""
+    blob = {
+        "schema_version": 3, "run_id": "blob-run", "suite": "blob-suite",
+        "verdict": "BLOCKED",
+        "required_total": 19, "passed": 18, "failed": 0, "blocked": 1,
+        "failures": [],
+        "blockers": [{"check_id": "dedicated-vision",
+                      "reason": "必需依赖缺失: dedicated-instance",
+                      "dependencies": ["dedicated-instance"]}],
+        "dependencies": ["dedicated-instance"],
+        "missing_required": 1, "optional_not_run": 2,
+        "counts": {"categories": {"功能": {"total": 10, "passed": 10},
+                                  "评估证据": {"total": 5, "passed": 5},
+                                  "质量断言": {"total": 4, "passed": 3}},
+                   "cases": 19, "runs": 3, "tasks": 4, "slots": 17, "retries": 0},
+        "coverage": {"metric_coverage": {"value": 1.0, "filled": 17, "declared": 17},
+                     "formal_eligibility_coverage": {"value": 1.0, "filled": 17, "declared": 17},
+                     "macro_value": None, "diagnostic_macro_value": 0.99},
+        "conflicts": [], "faults": [],
+    }
+    blob.update(overrides)
+    return blob
+
+
 def test_otel_case_links_comparison_instead_of_one_trace_and_aggregate_rebases(tmp_path):
     child = tmp_path / "otel"
     artifact = child / "comparison" / "comparison.md"
@@ -42,7 +68,7 @@ def test_aggregate_via_staging_with_link_base_then_mv_keeps_links_resolvable(tmp
     # （链接解析到运行目录之外即失效）。
     import subprocess
     run_dir = tmp_path / "20261223-000000-abc123"
-    child = run_dir / "otel_smoke-report"
+    child = run_dir / "otel_e2e-report"
     artifact = child / "comparison" / "comparison.md"
     artifact.parent.mkdir(parents=True)
     artifact.write_text("# 指标数值对比\n\nAgent 调用 Trace 列表\n")
@@ -67,37 +93,23 @@ def test_aggregate_via_staging_with_link_base_then_mv_keeps_links_resolvable(tmp
         "链接不得指向运行目录之外")
     assert (run_dir / row["comparison_path"]).resolve() == artifact.resolve()
     markdown = (run_dir / "result.md").read_text()
-    assert "[查看对比结果](otel_smoke-report/comparison/comparison.md)" in markdown
+    assert "[查看对比结果](otel_e2e-report/comparison/comparison.md)" in markdown
 
 
-def test_aggregate_cli_consumes_verdict_blob_and_renders_two_layer_first_screen(tmp_path):
-    # T17：run.sh 先把 verdict blob 写 staging/verdict.json 再调 aggregate；
-    # 聚合入口必须消费该 blob（apply_verdict 接入主路径），report.json 含
-    # verdict 键，result.md 首屏渲染双层判定节与两层结论行，终端打印判定行。
+def test_aggregate_cli_consumes_verdict_blob_and_flattens_single_verdict(tmp_path):
+    # T17/T3：run.sh 先把 v3 判定 blob 写 staging/verdict.json 再调 aggregate；
+    # 聚合入口必须消费该 blob（apply_verdict 白名单平铺），report.json 顶层
+    # 承载单一 verdict 与扁平计数且不覆盖 run_id/suite/cases 身份，result.md
+    # 结果汇总渲染单一判定结论行，终端打印单行判定。
     import subprocess
     child = tmp_path / "otel"
     state = report.new_report("run-1")
     state["cases"][0].update(result="PASS")
     report.finish(state, "", 0)
     report.write_report(child, state)
-    blob = {
-        "delivery_verdict": "FAIL", "e2e_verdict": "FAIL", "scope": "full",
-        "dependencies": ["kb-adapter"], "missing_required": [], "optional_not_run": [],
-        "layers": {
-            "delivery": {"verdict": "FAIL", "required_total": 3, "passed": 1,
-                         "failed": 1, "blocked": 1,
-                         "blockers": [{"check_id": "kb-isolated-recall",
-                                       "dependencies": ["kb-routed-index"]}],
-                         "failures": [{"check_id": "kb-core", "reason": "Recall@5 0.2 < 0.5"}]},
-            "e2e": {"verdict": "FAIL", "required_total": 3, "passed": 2,
-                    "failed": 1, "blocked": 0}},
-        "faults": [], "conflicts": [],
-        "counts": {"cases": 19, "runs": 1, "tasks": 3, "slots": 3,
-                   "categories": {"功能": {"passed": 12, "total": 12}}},
-        "coverage": {"metric_coverage": {"declared": 3, "filled": 0},
-                     "formal_eligibility_coverage": {"declared": 2, "filled": 1},
-                     "macro_value": None, "diagnostic_macro_value": None},
-    }
+    blob = v3_blob(
+        verdict="FAIL", failed=1, blocked=0, blockers=[],
+        failures=[{"check_id": "kb-core", "reason": "Recall@5 0.2 < 0.5"}])
     staging = tmp_path / ".finalizing"
     staging.mkdir()
     (staging / "verdict.json").write_text(json.dumps(blob, ensure_ascii=False))
@@ -106,16 +118,26 @@ def test_aggregate_cli_consumes_verdict_blob_and_renders_two_layer_first_screen(
          str(staging), "aggregate", "--link-base", str(tmp_path), "run-1", "2", str(child)],
         check=True, text=True, capture_output=True)
     merged = json.loads((staging / "report.json").read_text())
-    assert merged["verdict"] == blob, "aggregate 入口必须消费 verdict blob"
-    assert merged["delivery_verdict"] == "FAIL" and merged["e2e_verdict"] == "FAIL"
+    assert merged["verdict"] == "FAIL" and isinstance(merged["verdict"], str)
+    assert merged["schema_version"] == 3
+    for key in ("delivery_verdict", "e2e_verdict", "layers", "scope"):
+        assert key not in merged, key
+    assert merged["run_id"] == "run-1", "判定数据不得覆盖 run_id 身份"
+    assert merged["suite"] == "all", "判定数据不得覆盖套件身份"
+    assert len(merged["cases"]) == 3, "判定数据不得覆盖 cases 身份"
+    assert merged["required_total"] == 19 and merged["failed"] == 1
     markdown = (staging / "result.md").read_text()
-    assert "## 双层判定" in markdown
-    assert "| 结论 | FAIL | FAIL |" in markdown
-    assert markdown.index("## 双层判定") < markdown.index("## 结果汇总")
-    assert "- 阻断原因（本期交付）：kb-isolated-recall；依赖缺失：kb-routed-index" in markdown
-    assert "- 失败（本期交付）：kb-core：Recall@5 0.2 < 0.5" in markdown
-    assert "- 应评指标覆盖：0/3；正式资格覆盖：1/2" in markdown
-    assert "双层判定：本期交付 FAIL；完整 E2E FAIL" in completed.stdout
+    assert "## 双层判定" not in markdown
+    h2 = [line for line in markdown.splitlines() if line.startswith("## ")]
+    assert h2 == ["## 结果汇总", "## 结果详情", "## 重试记录"]
+    summary = markdown.split("## 结果详情")[0]
+    assert "判定：FAIL；必需 19；通过 18；失败 1；阻断 0" in summary
+    assert "依赖清单" not in summary and "应评指标覆盖" not in summary, (
+        "结果汇总只保留单一判定结论行，不渲染依赖清单/覆盖等扩展行")
+    detail = markdown.split("## 结果详情\n\n")[1].split("## 重试记录\n\n")[0]
+    assert "### 检查明细" not in detail, "检查明细不进 result.md"
+    assert "判定：FAIL" in completed.stdout
+    assert "双层判定" not in completed.stdout
 
 
 def test_aggregate_suite_name_passthrough_for_single_suite_entry(tmp_path):
@@ -167,9 +189,10 @@ def _aggregate_with_staging(tmp_path, staging_files):
     return staging, completed
 
 
-def test_aggregate_consumes_isolation_leftover_and_renders_recovery_section(tmp_path):
-    # T29：运行目录存在 isolation-leftover.json 时，聚合报告必须消费它并在
-    # result.md 渲染"环境恢复与遗留资源"节（结论、漂移摘要、明细文件链接）。
+def test_aggregate_consumes_isolation_leftover_appended_inside_result_details(tmp_path):
+    # T29：运行目录存在 isolation-leftover.json 时，聚合报告必须消费它，并把
+    # 环境恢复信息追加在结果详情末尾（不另起二级标题），含结论、漂移摘要与
+    # 明细文件链接。
     leftover = {
         "matched": False, "conclusion": "reverify_required",
         "drift": [{"field": "container_ids", "before": ["a" * 12], "after": ["b" * 12]},
@@ -182,41 +205,43 @@ def test_aggregate_consumes_isolation_leftover_and_renders_recovery_section(tmp_
     merged = json.loads((staging / "report.json").read_text())
     assert merged["isolation_leftover"] == leftover, "聚合层必须消费遗留资源登记"
     markdown = (staging / "result.md").read_text()
-    assert "## 环境恢复与遗留资源" in markdown
-    assert "reverify_required" in markdown
+    assert "## 环境恢复与遗留资源" not in markdown, "不得另起二级标题"
+    assert "复核结论：reverify_required" in markdown
     assert "恢复被跳过，遗留资源在册" in markdown
     assert "资源身份快照不一致，放行写入前须重新验证" in markdown
     assert "- 资源漂移：container_ids：" in markdown
     assert "- 资源漂移：volumes：" in markdown
     assert "[isolation-leftover.json](isolation-leftover.json)" in markdown
-    assert markdown.index("## 环境恢复与遗留资源") < markdown.index("## 结果汇总")
+    detail = markdown.split("## 结果详情\n\n")[1].split("## 重试记录\n\n")[0]
+    assert "复核结论" in detail
+    assert markdown.index("复核结论") < markdown.index("## 重试记录")
+    assert markdown.count("复核结论") == 1
 
 
-def test_aggregate_leftover_conclusion_isolated_renders_no_leftover(tmp_path):
-    # 恢复分支总会写登记文件：身份复核一致（matched=true）时节内注明无遗留。
+def test_aggregate_leftover_conclusion_isolated_notes_no_leftover(tmp_path):
+    # 恢复分支总会写登记文件：身份复核一致（matched=true）时明细内注明无遗留。
     leftover = {"matched": True, "conclusion": "isolated", "drift": [],
                 "rebuild_evidence": [], "errors": [], "reason": "资源身份一致"}
     staging, _ = _aggregate_with_staging(tmp_path, {
         "isolation-leftover.json": json.dumps(leftover, ensure_ascii=False)})
     markdown = (staging / "result.md").read_text()
-    assert "## 环境恢复与遗留资源" in markdown
     assert "isolated" in markdown
     assert "无遗留资源" in markdown
 
 
-def test_aggregate_without_leftover_renders_explicit_empty_state_no_empty_link(tmp_path):
-    # 无登记文件时节内注明"本轮无遗留资源记录"；禁空链接（无 blob 不得渲染
-    # 指向不存在文件的链接）。
+def test_aggregate_without_leftover_renders_no_leftover_content_or_link(tmp_path):
+    # 无登记时不输出遗留内容（v3 渲染收缩），禁空链接（不得渲染指向不存在
+    # 文件的链接）。
     staging, _ = _aggregate_with_staging(tmp_path, {})
     markdown = (staging / "result.md").read_text()
-    assert "## 环境恢复与遗留资源" in markdown
-    assert "本轮无遗留资源记录" in markdown
+    assert "复核结论" not in markdown
+    assert "本轮无遗留资源记录" not in markdown
     assert "](isolation-leftover.json)" not in markdown
 
 
 def test_aggregate_unparseable_leftover_fails_closed(tmp_path):
     # 登记不可解析时不得静默当无遗留：按 fail-closed 记为遗留资源在册并
-    # 保留解析异常。
+    # 保留解析异常提示。
     staging, _ = _aggregate_with_staging(tmp_path, {
         "isolation-leftover.json": "not-json{"})
     merged = json.loads((staging / "report.json").read_text())
@@ -225,6 +250,7 @@ def test_aggregate_unparseable_leftover_fails_closed(tmp_path):
     assert blob["errors"], "解析异常必须保留在报告中"
     markdown = (staging / "result.md").read_text()
     assert "遗留资源登记不可解析" in markdown
+    assert "解析异常" in markdown
 
 
 def test_child_suite_report_does_not_render_isolation_section(tmp_path):
@@ -232,7 +258,159 @@ def test_child_suite_report_does_not_render_isolation_section(tmp_path):
     state = report.new_report("run-1")
     report.finish(state, "", 0)
     report.write_report(tmp_path / "otel", state)
-    assert "环境恢复与遗留资源" not in (tmp_path / "otel" / "result.md").read_text()
+    markdown = (tmp_path / "otel" / "result.md").read_text()
+    assert "环境恢复与遗留资源" not in markdown
+    assert "复核结论" not in markdown and "isolation-leftover.json" not in markdown
+
+
+def test_apply_verdict_flattens_v3_verdict_and_protects_identity_fields():
+    # S1：SCHEMA_VERSION=3；apply_verdict 平铺单一 verdict，废除
+    # delivery_verdict/e2e_verdict/scope/layers；身份字段不被判定数据覆盖。
+    assert report.SCHEMA_VERSION == 3
+    state = report.new_evaluation_report("eval-1")
+    blob = v3_blob(verdict="FAIL", failed=1,
+                   failures=[{"check_id": "kb-core", "reason": "断言失败"}])
+    report.apply_verdict(state, blob)
+    assert isinstance(state["verdict"], str) and state["verdict"] == "FAIL"
+    for key in ("delivery_verdict", "e2e_verdict", "layers", "scope"):
+        assert key not in state, key
+    assert state["run_id"] == "eval-1"
+    assert state["suite"] == "evaluation-e2e"
+    assert len(state["cases"]) == 3
+    assert state["schema_version"] == 3
+    assert state["required_total"] == 19 and state["failed"] == 1
+    assert state["failures"][0]["check_id"] == "kb-core"
+    assert state["dependencies"] == ["dedicated-instance"]
+    assert state["counts"]["cases"] == 19
+
+
+def test_result_md_h2_sections_exact_order_and_leftover_inside_details(tmp_path):
+    # v3 渲染收缩：二级标题按序恰为 结果汇总/结果详情/重试记录；环境恢复信息
+    # 追加在结果详情末尾不另起二级标题；无重试时重试节保留空表+说明。
+    state = report.new_evaluation_report("eval-1")
+    report.finish(state, "", 0)
+    report.apply_verdict(state, v3_blob())
+    state["isolation_leftover"] = {
+        "matched": False, "conclusion": "reverify_required", "drift": [],
+        "errors": [], "reason": "资源身份快照不一致"}
+    report.write_report(tmp_path, state)
+    markdown = (tmp_path / "result.md").read_text()
+    h2 = [line for line in markdown.splitlines() if line.startswith("## ")]
+    assert h2 == ["## 结果汇总", "## 结果详情", "## 重试记录"]
+    # 结果汇总：单一结论与必需计数另列，不混入用例统计表；不渲染依赖清单/
+    # 覆盖/宏平均等扩展行（异常原因只进终端与 report.json）
+    summary = markdown.split("## 结果详情")[0]
+    assert "判定：BLOCKED；必需 19；通过 18；失败 0；阻断 1" in summary
+    assert "依赖清单" not in summary and "必需缺失" not in summary
+    assert "应评指标覆盖" not in summary and "宏平均" not in summary
+    assert "| - |" in summary, "用例统计表仍在结果汇总节"
+    # 结果详情末尾：遗留登记恰好一次
+    detail = markdown.split("## 结果详情\n\n")[1].split("## 重试记录\n\n")[0]
+    assert "复核结论：reverify_required" in detail
+    assert markdown.count("复核结论") == 1
+    assert markdown.index("复核结论") < markdown.index("## 重试记录")
+    # 无重试：空表 + 说明保留
+    retry = markdown.split("## 重试记录\n\n")[1]
+    assert "| 分类 |" in retry and "无重试记录。" in retry
+
+
+def test_no_verdict_input_keeps_case_sections_and_omits_verdict_claims(tmp_path):
+    # 无判定输入：保留用例三节，省略结论，不虚构判定。
+    state = report.new_report("run-1")
+    report.finish(state, "", 0)
+    report.write_report(tmp_path, state)
+    markdown = (tmp_path / "result.md").read_text()
+    h2 = [line for line in markdown.splitlines() if line.startswith("## ")]
+    assert h2 == ["## 结果汇总", "## 结果详情", "## 重试记录"]
+    assert "判定：" not in markdown
+    assert "复核结论" not in markdown
+
+
+def test_legacy_v2_nested_verdict_blob_does_not_produce_claims(tmp_path):
+    # 历史 v2 报告的 verdict 是嵌套 blob（dict），v3 渲染按无判定输入处理，
+    # 不虚构任何结论或覆盖声明。
+    old = {"run_id": "legacy", "suite": "all", "exit_code": 0,
+           "schema_version": 2,
+           "verdict": {"schema_version": 2, "delivery_verdict": "PASS",
+                       "e2e_verdict": "PASS", "layers": {"e2e": {"verdict": "PASS"}}},
+           "dependencies": ["kb-adapter"],
+           "cases": [{"category": "对话", "id": "c1", "name": "对话用例",
+                      "result": "PASS", "trace_id": None, "trace_url": None,
+                      "reason": ""}]}
+    report.write_report(tmp_path, old)
+    markdown = (tmp_path / "result.md").read_text()
+    assert "判定：" not in markdown and "双层判定" not in markdown
+    assert "| 对话 | 对话用例 | PASS | 无 | 无 |" in markdown
+
+
+def test_terminal_without_verdict_prints_no_verdict_line(tmp_path, monkeypatch, capsys):
+    # T3 审阅补充：无判定输入时 verdict_terminal_line 返回 None，终端只打印
+    # 用例汇总，不得出现"判定："行。
+    import sys
+    state = report.new_report("run-1")
+    report.finish(state, "", 0)
+    report.write_report(tmp_path, state)
+    monkeypatch.setattr(sys, "argv", ["result_report.py", str(tmp_path), "finish", "", "0"])
+    report.main()
+    out = capsys.readouterr().out
+    assert "判定：" not in out
+    assert "最终结果：" in out
+
+
+def test_terminal_prints_single_verdict_line_with_counts_and_reasons(tmp_path, monkeypatch, capsys):
+    # 终端汇总行：单一结论 + 失败/阻断数 + 异常原因摘要。
+    import sys
+    state = report.new_evaluation_report("eval-1")
+    report.finish(state, "", 0)
+    report.apply_verdict(state, v3_blob(
+        verdict="FAIL", failed=1, blocked=0, blockers=[],
+        failures=[{"check_id": "kb-core", "reason": "断言失败"}]))
+    report.write_report(tmp_path, state)
+    monkeypatch.setattr(sys, "argv", ["result_report.py", str(tmp_path), "finish", "", "0"])
+    report.main()
+    out = capsys.readouterr().out
+    assert "判定：FAIL；失败 1；阻断 0" in out
+    assert "kb-core：断言失败" in out
+    assert "双层判定" not in out and "本期交付" not in out
+
+
+@pytest.mark.parametrize("with_leftover", [True, False])
+@pytest.mark.parametrize("retried", [True, False])
+def test_final_attempts_leftover_once_and_case_counts_with_failure_and_blocked(
+        tmp_path, with_leftover, retried):
+    # 参数化（有无登记 × 空重试/多次尝试）：最终尝试与历史尝试分离；登记仅在
+    # 结果详情末尾出现一次；失败与阻断同现不改变用例总数。
+    def row(attempt, result):
+        return {"category": "对话", "id": "c1-%d" % attempt, "case_id": "c1",
+                "attempt": attempt, "attempt_result": result,
+                "name": "c1 / 尝试%d" % attempt, "result": result,
+                "trace_id": None, "trace_url": None, "reason": ""}
+    cases = [row(1, "FAIL"), row(2, "PASS")] if retried else [row(1, "PASS")]
+    state = {"run_id": "retry", "suite": "all", "cases": cases}
+    report.apply_verdict(state, v3_blob(
+        verdict="FAIL", failed=1,
+        failures=[{"check_id": "bad-check", "reason": "断言失败"}],
+        blockers=[{"check_id": "dep-check", "reason": "必需依赖缺失: d",
+                   "dependencies": ["d"]}]))
+    if with_leftover:
+        state["isolation_leftover"] = {"matched": True, "conclusion": "isolated",
+                                       "drift": [], "errors": [], "reason": ""}
+    report.write_report(tmp_path, state)
+    markdown = (tmp_path / "result.md").read_text()
+    final, retries = markdown.split("## 结果详情\n\n")[1].split("## 重试记录\n\n")
+    header = "| 分类 | 用例 | 结果 | OTel Trace | Langfuse Session |\n|---|---|---|---|---|"
+    assert header in final and header in retries
+    if retried:
+        assert "尝试2" in final and "尝试1" not in final
+        assert "尝试1" in retries and "尝试2" not in retries
+    else:
+        assert "尝试1" in final and "无重试记录。" in retries
+    assert markdown.count("复核结论") == (1 if with_leftover else 0)
+    if with_leftover:
+        assert markdown.index("复核结论") < markdown.index("## 重试记录")
+    summary = markdown.split("## 结果详情")[0]
+    assert "| 用例个数 | 1 | 1 |" in summary, "失败与阻断同现不改变用例总数"
+    assert "### 检查明细" not in markdown, "失败/阻断明细只进终端与 report.json"
 
 
 def test_trace_link_keeps_configured_origin_subpath_and_org():
@@ -371,8 +549,8 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
     import os
     import shutil
     import subprocess
-    # T4 调度契约：父进程按冻结子清单统一判定，退出码 0=两层 PASS、
-    # 3=BLOCKED、2=其他未通过；子套件把 report/checklist/results 写进调度
+    # T4 调度契约：父进程按冻结子清单统一判定，退出码 0=PASS、3=BLOCKED、
+    # 2=其他未通过；子套件把 report/checklist/results 写进调度
     # 预登记目录（日志回显 REPORT_DIR 不再被信任）。固定 run_id 供桩套件
     # 通过父子 run_id 绑定校验。
     run_id = "run-fixed"
@@ -447,7 +625,7 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
         script.chmod(0o755)
 
     for name, state in (("conversations", {"run_id": run_id, "cases": [{"id": "c1", "verdict": "PASS", "messages": [{"id": "m1", "verdict": "PASS"}]}]}),
-                        ("otel_smoke", report.new_report(run_id))):
+                        ("otel_e2e", report.new_report(run_id))):
         if failed_suite == "missing" and name == "conversations":
             script = scripts / f"{name}.sh"
             script.write_text("#!/bin/sh\nexit 0\n")
@@ -455,7 +633,7 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
             continue
         fake_suite(name, state, 7 if failed_suite == name else 0,
                    "FAIL" if failed_suite == name else "PASS")
-    # artifacts 子套件（T12）：与 conversations/otel_smoke 同一契约产出
+    # artifacts 子套件（T12）：与 conversations/otel_e2e 同一契约产出
     # report/checklist/results（管理检查不产生对话 Trace，单用例制品行）。
     fake_suite("artifacts", {"run_id": run_id, "suite": "artifacts", "cases": [
         {"category": "制品", "id": "artifacts", "name": "Artifact 管理检查",
@@ -465,7 +643,7 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
     completed = subprocess.run(
         ["bash", str(scripts / "run.sh")], text=True, capture_output=True,
         env=dict(os.environ, N_AGENT_E2E_RUN_ID=run_id))
-    # T4 双层退出码：真实失败（含子套件非契约码 7）统一按 FAIL 判定退出 2；
+    # T4 退出码：真实失败（含子套件非契约码 7）统一按 FAIL 判定退出 2；
     # 失败不再中断调度（continue-on-failure），全部子报告都进入聚合。
     assert completed.returncode == (2 if failed_suite else 0), (
         completed.stdout + completed.stderr)
@@ -481,8 +659,8 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
     if failed_suite == "conversations":
         # 用户裁定（2026-12-20）：套件级"套件执行或清理"行不是用例，不再
         # 生成。套件退出非零但用例全部通过时，失败仅由汇总头部退出码承载
-        # （结果内容是唯一事实源，不为退出码单独造行）；退出码按 T4 双层
-        # 判定契约归一为 2（FAIL），不再透传子套件原始退出码 7。
+        # （结果内容是唯一事实源，不为退出码单独造行）；退出码按判定契约
+        # 归一为 2（FAIL），不再透传子套件原始退出码 7。
         assert all(case["result"] != "FAIL" for case in merged["cases"])
         assert merged["exit_code"] == 2
 
@@ -602,7 +780,7 @@ def test_evaluation_suite_report_has_three_cases_and_persists(tmp_path):
 
 def test_disconnect_probe_identity_is_trace_bound_and_unambiguous():
     run = "1b4c2762-18b3-4688-acaa-b0f5f4bc266d"
-    session = "otel-smoke-cancel-batch"
+    session = "e2e-otel-cancel-batch"
     span = {"name": "invoke_agent n-agent", "traceId": "a"*32,
             "attrs": {"gen_ai.conversation.id": session, "nagent.agent.run_id": run}}
     trace = {"traceId": "a"*32, "spans": [span]}
@@ -621,7 +799,7 @@ def test_probe_report_keeps_scores_and_omits_trace_payload(tmp_path, monkeypatch
     trace = tmp_path / "trace.json"
     trace.write_text(json.dumps({"traceId": "a"*32, "spans": [{
         "name": "invoke_agent n-agent", "traceId": "a"*32,
-        "attrs": {"gen_ai.conversation.id": "otel-smoke-cancel-batch",
+        "attrs": {"gen_ai.conversation.id": "e2e-otel-cancel-batch",
                   "nagent.agent.run_id": run, "other": "secret-marker"},
     }]}))
     for args in (["init", "batch"], ["trace", "cancel", str(trace)]):
@@ -636,7 +814,7 @@ def test_probe_report_keeps_scores_and_omits_trace_payload(tmp_path, monkeypatch
 
 def test_probe_malformed_identity_remains_unattributed():
     span = {"name": "invoke_agent n-agent", "traceId": "a"*32,
-            "attrs": {"gen_ai.conversation.id": "otel-smoke-cancel-batch",
+            "attrs": {"gen_ai.conversation.id": "e2e-otel-cancel-batch",
                       "nagent.agent.run_id": 123}}
     trace = {"traceId": "a"*32, "spans": [span]}
     assert report.disconnect_probe_target(trace, "batch") is None

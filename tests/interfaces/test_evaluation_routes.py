@@ -4119,6 +4119,11 @@ class TestRunScoresRoute:
         with TestClient(app) as client:
             run_response = client.get("/chat/evaluations/run-scores?status=value")
             session_response = client.get("/chat/evaluations/session-scores")
+            sessions = "/chat/evaluations/session-scores"
+            assert client.get(sessions + "?traffic=bogus").status_code == 422
+            assert client.get(sessions + "?traffic=").status_code == 422
+            assert client.get(sessions + "?traffic=e2e").json()["total_count"] == 0
+            assert client.get(sessions + "?traffic=production").json()["items"][0]["is_e2e"] is False
             assert client.get("/chat/evaluations/session-scores?status=value").status_code == 422
             # 评分筛选（20261220）：综合分 .9 —— 满分为空集且不携带计数，
             # 非满分命中；非法值 422 protocol_invalid

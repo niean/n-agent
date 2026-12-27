@@ -3,10 +3,10 @@
 锁定评估 E2E 的编排合同，不执行任何业务逻辑：
 
 - 评估覆盖固定 3 样本三元对账、实验和接入边界，禁止主动启停 Langfuse；
-- tests/e2e/run.sh 接入评估用例（all 套件 + 独立入口），保持既有两节
+- tests/e2e/run.sh 接入评估用例（all 套件 + 独立入口），保持三节
   报告契约与串行编排约束（无套件并行）；
 - result_report.py 支持评估套件报告（评估分类、case 初始化、finish 落
-  result.md 两节表格）。
+  result.md 表格）。
 
 RED 纪律：本测试先于脚本与接入编写，先真实失败，实现后同命令 GREEN。
 """
@@ -318,9 +318,9 @@ class TestT8IsolatedKBAndChecklist:
                       "config_digest", "fixture_versions", "sampling_rate"):
             assert field in content, f"冻结清单缺字段: {field}"
         assert "results.json" in content
-        # 判定经 e2e_verdicts 按冻结清单重算（直跑 scope=partial）
+        # 判定经 e2e_verdicts 按冻结清单重算（v3 单层直跑，禁止 --scope）
         assert "e2e_verdicts.py" in content
-        assert "--scope partial" in content
+        assert "--scope" not in content, "evaluate 调用不得携带 --scope（v3 单层判定）"
 
     def test_dedicated_instance_items_registered_dependency_missing(self) -> None:
         content = self._content()
@@ -720,8 +720,8 @@ class _OrderRecordingWiring:
 
 
 class TestT16LocalRequiredChecks:
-    """T16（整改轮）：spec §8 闭清单 6 项必跑集成检查进冻结清单并参与两层
-    判定（P0-3 CONFIRMED：6 项从未进 E2E 清单，违反 spec §8 + T12 自定
+    """T16（整改轮）：spec §8 闭清单 6 项必跑集成检查进冻结清单并参与
+    判定（v3 单层，P0-3 CONFIRMED：6 项从未进 E2E 清单，违反 spec §8 + T12 自定
     标准"不能凭开发期 pytest 通过计入"）。接线模式对齐 kb-precheck 独立
     检查区：容器内调用既有 Python 模块把 JSON 结论转 record_check，节点
     选择走模块级 runner（不硬编码用例数，与并行演进的模块解耦）。"""
@@ -763,8 +763,8 @@ class TestT16LocalRequiredChecks:
             assert item is not None, f"冻结清单缺少必跑项: {check_id}"
             assert item.get("required") is True, f"{check_id} 必须必跑"
             assert item.get("category"), f"{check_id} 缺少 category 分类字段"
-            # 必跑项参与两层（缺省 layer=both），不设依赖前置与预期跳过
-            assert "layer" not in item, f"{check_id} 必跑项不得降为单层: {item}"
+            # 必跑项为普通参与项（v3 单层，缺省即参与），不设依赖前置与预期跳过
+            assert "layer" not in item, f"{check_id} 必跑项不得携带 layer 字段: {item}"
             assert "expected_skip" not in item, f"{check_id} 必跑项不得延期: {item}"
             assert not item.get("dependencies"), f"{check_id} 必跑项不得设依赖前置: {item}"
             # 摘要绑定守卫声明（Minor-3）：经 run_local_pytest_checks 的
@@ -981,7 +981,7 @@ class TestRunShIntegration:
             "",
         )
         assert re.findall(r"/(\w+\.sh)", all_line) == [
-            "conversations.sh", "artifacts.sh", "otel_smoke.sh", "evaluation_e2e.sh"]
+            "conversations.sh", "artifacts.sh", "otel_e2e.sh", "evaluation_e2e.sh"]
         assert "evaluation_e2e.sh" in all_line
         assert "evaluation_reconciliation.sh" not in all_line
 
@@ -1124,7 +1124,7 @@ class TestWriteBeforeBlockGateWiring:
                        "evaluation_config_restore"),
             "conversations.sh": ("compose_override", "evaluation_config_restore"),
             "artifacts.sh": ("compose_override",),
-            "otel_smoke.sh": ("compose_override", "provider_activation"),
+            "otel_e2e.sh": ("compose_override", "provider_activation"),
             "evaluation_reconciliation.sh": ("compose_override",
                                              "evaluation_config_restore"),
         }
@@ -1141,7 +1141,7 @@ class TestWriteBeforeBlockGateWiring:
     def test_environment_sh_wires_default_loopback_endpoints(self) -> None:
         content = _read("environment.sh")
         # provider 默认接线：套件 fake provider 激活后的实际回环 URL
-        # （otel_smoke/evaluation_e2e 同款 9999 端口）
+        # （otel_e2e/evaluation_e2e 同款 9999 端口）
         assert '--provider-endpoint "${N_AGENT_E2E_PROVIDER_ENDPOINT:-http://127.0.0.1:9999/v1}"' in content, (
             "environment.sh 缺少 provider 端点默认回环接线（旋钮显式声明优先）"
         )
@@ -1152,13 +1152,13 @@ class TestWriteBeforeBlockGateWiring:
 
     def test_run_sh_parent_checklist_suite_not_hardcoded(self) -> None:
         # Minor 3：父层合成 checklist suite 硬编码 "all" → 直跑单套件入口
-        # verdict.json suite 字段失真；run.sh 调用处传真实套件名
+        # verdict.json suite 字段失真；run.sh 经 freeze_checklist 传真实套件名
         content = _read("run.sh")
         assert '"suite": "all"' not in content, (
             "run.sh 父层判定输入 suite 不得硬编码 all，须传真实套件名"
         )
-        assert re.search(r'json\.dump\(\{"run_id": run_id, "suite": \w+', content), (
-            "run.sh 父层判定输入 suite 须来自套件名变量"
+        assert re.search(r"freeze_checklist\(run_id, parent_suite\b", content), (
+            "run.sh 父层判定输入 suite 须来自 parent_suite 变量（v3 冻结清单）"
         )
 
 
@@ -1218,11 +1218,11 @@ class TestReplayGateFrozenSampleAnchoring:
         assert isinstance(frozen, list) and len(frozen) == 1, (
             "夹具须声明且仅声明当前冻结样本")
         sample = frozen[0]
-        assert sample.get("sample_id") == "56510bde804e4ad989a54db3423a049d", (
+        assert sample.get("sample_id") == "f8b9dc7741f14d9eb4242321aed5f633", (
             f"冻结样本 sample_id 声明不符: {sample.get('sample_id')!r}")
         assert sample.get("metric_name") == "agent.tool_contract"
         assert sample.get("session_anchor") == (
-            "eval-e2e-recon-1-eval-e2e-1797822423-18552")
+            "eval-e2e-recon-1-eval-e2e-1798471607-37385")
         assert sample.get("snapshot_ref"), "声明缺少快照摘要"
 
     def test_declaration_digest_records_summary(self) -> None:
@@ -1308,3 +1308,92 @@ class TestMetricProducerValueGuards:
             "gate 生产方须把 boolean 指标值规范化为 1.0/0.0")
         assert "math.isfinite" in block, "gate 生产方须拒绝非有限数"
         assert "0.0 <= value <= 1.0" in block, "gate 生产方须校验归一化域"
+
+
+class TestDeferredItemsSingleLayer:
+    """v3 单层判定（T5）：五个延期必需项不再携带 layer 字段，依赖前置与
+    预期跳过声明保持，转正探针经 e2e_deferred_probe 接线（只升不降）。"""
+
+    _DEFERRED = (
+        ("vision-positive-dedicated", "N_AGENT_E2E_DEDICATED_VISION"),
+        ("task-terminal-dedicated", "N_AGENT_E2E_DEDICATED_TASK_TERMINAL"),
+        ("slot-rerun-delivery", "N_AGENT_E2E_D135_DELIVERY_WIRED"),
+        ("business-terminal-wiring", "N_AGENT_E2E_D136_TERMINAL_WIRED"),
+        ("real-side-effect-target", "N_AGENT_E2E_SIDE_EFFECT_ADAPTER"),
+    )
+
+    def _items(self) -> list:
+        import json as _json
+
+        content = _read("evaluation_e2e.sh")
+        items_match = re.search(
+            r"cat > \"\$items_file\" <<'JSON'\n(.*?)\nJSON\n", content, re.S)
+        assert items_match, "evaluation_e2e.sh 缺少冻结清单 items.json heredoc"
+        return _json.loads(items_match.group(1))
+
+    def test_deferred_items_drop_layer_keep_dependency_declarations(self):
+        items = {item.get("check_id"): item for item in self._items()}
+        for check_id, _knob in self._DEFERRED:
+            item = items.get(check_id)
+            assert item is not None, f"冻结清单缺少延期项: {check_id}"
+            assert "layer" not in item, \
+                f"{check_id} 延期项不得携带 layer 字段（v3 单层）: {item}"
+            assert item.get("required") is True, f"{check_id} 必须必跑"
+            assert item.get("dependencies"), f"{check_id} 必须保留依赖前置: {item}"
+            assert item.get("expected_skip") == {
+                "status": "SKIP", "reason": "dependency_missing"}, (
+                f"{check_id} 必须保留预期跳过声明: {item}")
+
+    def test_deferred_dependency_probes_wired(self):
+        content = _read("evaluation_e2e.sh")
+        for check_id, knob in self._DEFERRED:
+            assert knob in content, f"缺少依赖标识旋钮: {knob}"
+            assert f"e2e_deferred_probe record_check {check_id}" in content, \
+                f"延期项未接转正探针: {check_id}"
+
+
+# ---------------------------------------------------------------------------
+# T5 判定调用合同：evaluate 无 --scope；真实判定收口段以临时冻结清单+
+# 结果记录驱动真实 CLI，单一结论与 0/3/2 退出码映射。
+# ---------------------------------------------------------------------------
+
+class TestVerdictClosingContract:
+    _SUITE = "evaluation-e2e"
+
+    def test_evaluate_call_has_no_scope(self):
+        content = _read("evaluation_e2e.sh")
+        assert "--scope" not in content, \
+            "evaluate 调用不得携带 --scope（v3 单层判定）"
+
+    def test_verdict_segment_pass_maps_exit_zero(self, tmp_path):
+        import test_e2e_isolation as wiring
+
+        items, records = wiring.segment_case(self._SUITE, status="PASS")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "evaluation_e2e.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=0, expected_verdict="PASS")
+
+    def test_verdict_segment_blocked_maps_exit_three(self, tmp_path):
+        import test_e2e_isolation as wiring
+
+        items, records = wiring.segment_case(self._SUITE, status="BLOCKED")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "evaluation_e2e.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=3, expected_verdict="BLOCKED")
+
+    def test_verdict_segment_fail_maps_exit_two(self, tmp_path):
+        import test_e2e_isolation as wiring
+
+        items, records = wiring.segment_case(self._SUITE, status="FAIL")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "evaluation_e2e.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=2, expected_verdict="FAIL")

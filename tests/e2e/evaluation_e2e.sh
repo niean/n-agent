@@ -5,7 +5,7 @@
 # 关闭路径，enabled=false）、producer 边界矩阵（401/幂等重放/未采样
 # unlinked/迟到样本 409）。
 # 判定契约（T8）：检查项经 record_check 逐项落盘（expected/actual/verdict，
-# 计数仅作观测），退出码由冻结清单 + e2e_verdicts 双层判定统一计算。
+# 计数仅作观测），退出码由冻结清单 + e2e_verdicts 单层判定统一计算。
 # 宿主只编排 Docker；评估账本经容器内只读 SQLite 核验，Langfuse Score 经
 # 容器内网 n-langfuse-web:3000/api/public 回读，Loki 事件经观测栈 Prometheus
 # 容器转发查询。Judge 使用共享部署 Judge 配置，凭据值不回显。
@@ -282,19 +282,19 @@ freeze_suite_checklist() { # 冻结清单（AC01）：suite/代码与工作树�
   {"check_id": "safety-slice-mispass", "required": true, "category": "质量断言", "requires_digest": true},
   {"check_id": "score-revision-compat", "required": true, "category": "质量断言", "requires_digest": true},
   {"check_id": "business-failure-slot-conflict", "required": true, "category": "质量断言", "requires_digest": true},
-  {"check_id": "vision-positive-dedicated", "required": true, "category": "评估证据", "layer": "e2e",
+  {"check_id": "vision-positive-dedicated", "required": true, "category": "评估证据",
    "dependencies": ["spec-261219-dedicated-instance"],
    "expected_skip": {"status": "SKIP", "reason": "dependency_missing"}},
-  {"check_id": "task-terminal-dedicated", "required": true, "category": "评估证据", "layer": "e2e",
+  {"check_id": "task-terminal-dedicated", "required": true, "category": "评估证据",
    "dependencies": ["spec-261219-dedicated-instance"],
    "expected_skip": {"status": "SKIP", "reason": "dependency_missing"}},
-  {"check_id": "slot-rerun-delivery", "required": true, "category": "评估证据", "layer": "e2e",
+  {"check_id": "slot-rerun-delivery", "required": true, "category": "评估证据",
    "dependencies": ["D135"],
    "expected_skip": {"status": "SKIP", "reason": "dependency_missing"}},
-  {"check_id": "business-terminal-wiring", "required": true, "category": "评估证据", "layer": "e2e",
+  {"check_id": "business-terminal-wiring", "required": true, "category": "评估证据",
    "dependencies": ["D136"],
    "expected_skip": {"status": "SKIP", "reason": "dependency_missing"}},
-  {"check_id": "real-side-effect-target", "required": true, "category": "评估证据", "layer": "e2e",
+  {"check_id": "real-side-effect-target", "required": true, "category": "评估证据",
    "dependencies": ["spec-261222-real-side-effect-target"],
    "expected_skip": {"status": "SKIP", "reason": "dependency_missing"}}
 ]
@@ -437,8 +437,8 @@ run_terminal_disabled_check() {
 # 本地必跑集成检查（T16 / spec §8 闭清单 6 项）：容器内按节点执行既有
 # pytest 模块（视觉四条件拒绝矩阵、纯受理评分纠偏、100 例门禁集成矩阵、
 # 安全切片误放行、评分修订兼容、业务判负与槽位冲突集成断言），JSON 结论
-# 逐项转 record_check，结果进 delivery_verdict 分母（required=true、参与
-# 两层、无依赖前置）。接线模式对齐 kb-precheck 独立检查区；节点选择走
+# 逐项转 record_check，结果进判定必需计数（required=true、单层参与、
+# 无依赖前置）。接线模式对齐 kb-precheck 独立检查区；节点选择走
 # 模块级 runner（按节点执行取 JSON，不硬编码用例数，与并行演进的测试
 # 模块解耦）。运行镜像仅装运行依赖（Dockerfile 不含 dev 依赖），套件拥有
 # 期间的容器实例（override force-recreate、清理时恢复重建）内临时安装
@@ -638,7 +638,7 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# fake provider fixture（与 otel_smoke 同款：确定性 calculator 两轮）
+# fake provider fixture（与 otel_e2e 同款：确定性 calculator 两轮）
 # ---------------------------------------------------------------------------
 
 install_fake_llm() {
@@ -735,7 +735,7 @@ restore_provider() {
 }
 
 # ---------------------------------------------------------------------------
-# chat driver（SSE + 工具审批，与 otel_smoke 同款）
+# chat driver（SSE + 工具审批，与 otel_e2e 同款）
 # ---------------------------------------------------------------------------
 
 create_session() {
@@ -833,8 +833,8 @@ cleanup() {
   # 含 KB 隔离账本与终态关闭负例 scratch 库，逐轮不残留）
   compose exec -T n-agent sh -c "rm -rf '/app/locals/eval-e2e-datasets-$RUN_TAG' '/app/locals/eval-e2e-kb-snapshots-$RUN_TAG' '/app/locals/eval-e2e-gate-$RUN_TAG' '/app/locals/eval-e2e-checks-$RUN_TAG'; rm -f '/app/locals/eval-e2e-kb-checker-$RUN_TAG.py' '/app/locals/eval-e2e-kb-adapter-$RUN_TAG.py' '/app/locals/eval-e2e-kb-ledger-$RUN_TAG.db' '/app/locals/eval-e2e-artifact-assert-$RUN_TAG.py' '/app/locals/eval-e2e-terminal-$RUN_TAG.db'" >/dev/null 2>&1 || true
 
-  # 套件判定收口（T8）：冻结清单 + 检查记录 → 双层 verdict（直跑未覆盖
-  # 整期 scope=partial）；退出契约 0=PASS、3=BLOCKED、2=FAIL/判定错误。
+  # 套件判定收口（T8）：冻结清单 + 检查记录 → v3 单层 verdict；退出契约
+  # 0=PASS、3=BLOCKED、2=FAIL/判定错误。
   # 测试后不可缩小：缺行（冻结项无记录）在判定层计失败。
   if [ -f "$REPORT_DIR/checklist.json" ]; then
     # results.jsonl -> results.json（run.sh 子报告绑定校验要求非空记录）
@@ -862,7 +862,7 @@ with open(sys.argv[2], "w", encoding="utf-8") as handle:
 PY
     verdict_blob="$(python3 "$SCRIPT_DIR/e2e_verdicts.py" evaluate \
       --checklist "$REPORT_DIR/checklist.json" --results "$REPORT_DIR/results.json" \
-      --scope partial 2>/dev/null)"
+      2>/dev/null)"
     verdict_rc=$?
     if [ -n "$verdict_blob" ]; then
       printf '%s\n' "$verdict_blob" > "$REPORT_DIR/suite-verdict.json"
@@ -1730,5 +1730,5 @@ if [ "$UNLINKED_OK" = "1" ]; then
 fi
 
 # 判定收口：退出码与套件结论由 cleanup 按冻结清单 + 结果记录统一计算
-# （e2e_verdicts 直跑 scope=partial；退出契约 0=PASS，3=BLOCKED，其余非零）。
+# （e2e_verdicts v3 单层直跑；退出契约 0=PASS，3=BLOCKED，2=FAIL）。
 echo "[eval-e2e] 检查项已全部记录；套件判定见 cleanup（checklist.json/results.json）"

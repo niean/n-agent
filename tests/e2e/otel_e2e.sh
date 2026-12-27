@@ -24,13 +24,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 DOCKER_DIR="$REPO_ROOT/docker"
 
-BASE_URL="${N_AGENT_OTEL_SMOKE_BASE_URL:-http://127.0.0.1:8201}"
+BASE_URL="${N_AGENT_OTEL_E2E_BASE_URL:-http://127.0.0.1:8201}"
 TEMPO_URL="http://127.0.0.1:3200"
 TEMPO_POLL_ATTEMPTS=60        # bounded polling: 60 x 1s = 60s per spec
 PROM_POLL_ATTEMPTS=60
 HEALTH_ATTEMPTS=90
 
-RUN_TAG="otel-smoke-$(date +%s)-$$"
+RUN_TAG="otel-e2e-$(date +%s)-$$"
 # 报告目录统一新命名（UTC+8 时间戳 + 6 位随机后缀）；run.sh 编排时嵌套进
 # N_AGENT_E2E_REPORT_DIR 指向的单次运行目录，并使用调度器预登记的
 # N_AGENT_E2E_EXPECTED_REPORT_DIR（子报告绑定校验要求写入预登记目录）；
@@ -38,7 +38,7 @@ RUN_TAG="otel-smoke-$(date +%s)-$$"
 if [ -n "${N_AGENT_E2E_EXPECTED_REPORT_DIR:-}" ]; then
   REPORT_DIR="$N_AGENT_E2E_EXPECTED_REPORT_DIR"
 else
-  REPORT_DIR="${N_AGENT_E2E_REPORT_DIR:-$REPO_ROOT/locals/e2e-reports}/otel-smoke-$(bash "$SCRIPT_DIR/new_run_id.sh")"
+  REPORT_DIR="${N_AGENT_E2E_REPORT_DIR:-$REPO_ROOT/locals/e2e-reports}/otel-e2e-$(bash "$SCRIPT_DIR/new_run_id.sh")"
 fi
 # 报告/清单/结果记录 run_id：编排时必须等于父轮 run_id（run.sh 子报告绑定
 # 校验），直跑时回退本轮套件标识。
@@ -54,18 +54,18 @@ SENTINEL="E2EOTELSENTINEL-$(date +%s)-$$"
 # marker; credential masking is verified via the message body api_key= field.
 CUSTOM_HEADER_TAG="e2e-custom-header-$RUN_TAG"
 FAKE_PORT=9999
-FAKE_LLM_PATH="/tmp/fake_llm_otel_smoke.py"
-FAKE_PROVIDER_NAME="otel-smoke-$RUN_TAG"
-FAKE_MODEL="otel-smoke-model"
+FAKE_LLM_PATH="/tmp/fake_llm_otel_e2e.py"
+FAKE_PROVIDER_NAME="otel-e2e-$RUN_TAG"
+FAKE_MODEL="otel-e2e-model"
 
-SESSION_GOOD="otel-smoke-good-$RUN_TAG"
-SESSION_FAIL="otel-smoke-fail-$RUN_TAG"
-SESSION_CANCEL="otel-smoke-cancel-$RUN_TAG"
+SESSION_GOOD="e2e-otel-good-$RUN_TAG"
+SESSION_FAIL="e2e-otel-fail-$RUN_TAG"
+SESSION_CANCEL="e2e-otel-cancel-$RUN_TAG"
 OTEL_ENABLED=""
 PROFILING_ENABLED=""
 INSTANCE_ID=""
 
-TMP_DIR="$(mktemp -d /tmp/otel-smoke-XXXXXX)"
+TMP_DIR="$(mktemp -d /tmp/otel-e2e-XXXXXX)"
 FAKE_PROVIDER_ID=""
 ORIG_PROVIDER_ID=""
 FAKE_STARTED=0
@@ -175,7 +175,7 @@ wait_prom_delta() { # wait_prom_delta <promql> <baseline> <min_delta> [attempts]
 import sys
 sys.exit(0 if float('''$current''') >= float('''$baseline''') + float('''$min_delta''') else 1)
 "; then
-      echo "[otel-smoke] prom delta ok: $promql baseline=$baseline now=$current"
+      echo "[otel-e2e] prom delta ok: $promql baseline=$baseline now=$current"
       return 0
     fi
     sleep 1
@@ -347,7 +347,7 @@ tempo_find_trace() { # tempo_find_trace <session_id> <startTimeMin> [attempts]
 
 install_fake_llm() {
   compose exec -T n-agent sh -c "cat > $FAKE_LLM_PATH" <<'PYEOF'
-"""Deterministic OpenAI-compatible fake LLM for the observability smoke.
+"""Deterministic OpenAI-compatible fake LLM for the observability E2E suite.
 
 Round 1 (no tool message in history): tool_call for `calculator`
 {"expression": "1+1"}, usage prompt=10 completion=5 (cached=0).
@@ -411,7 +411,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _base(self, model, message, finish_reason, usage):
         return {
-            "id": "chatcmpl-otel-smoke",
+            "id": "chatcmpl-otel-e2e",
             "object": "chat.completion",
             "created": 0,
             "model": model,
@@ -430,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
                 "role": "assistant",
                 "content": None,
                 "tool_calls": [{
-                    "id": "call-otel-smoke",
+                    "id": "call-otel-e2e",
                     "type": "function",
                     "function": {"name": TOOL_NAME, "arguments": TOOL_ARGS},
                 }],
@@ -477,7 +477,7 @@ class Handler(BaseHTTPRequestHandler):
         stream = bool(payload.get("stream"))
         if _wants_error(messages):
             body = json.dumps({
-                "error": {"message": "otel-smoke forced failure", "type": "server_error"}
+                "error": {"message": "otel-e2e forced failure", "type": "server_error"}
             }).encode()
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
@@ -502,7 +502,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         choice = completion["choices"][0]
         usage_chunk = {
-            "id": "chatcmpl-otel-smoke",
+            "id": "chatcmpl-otel-e2e",
             "object": "chat.completion.chunk",
             "model": model,
             "choices": [],
@@ -511,7 +511,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def chunk(delta, finish=None):
             return {
-                "id": "chatcmpl-otel-smoke",
+                "id": "chatcmpl-otel-e2e",
                 "object": "chat.completion.chunk",
                 "model": model,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
@@ -522,7 +522,7 @@ class Handler(BaseHTTPRequestHandler):
                 chunk({"role": "assistant", "content": None}),
                 chunk({"tool_calls": [{
                     "index": 0,
-                    "id": "call-otel-smoke",
+                    "id": "call-otel-e2e",
                     "type": "function",
                     "function": {"name": TOOL_NAME, "arguments": TOOL_ARGS},
                 }]}),
@@ -574,18 +574,18 @@ stop_fake_llm() {
 record_original_provider() {
   http GET "$BASE_URL/chat/providers"
   assert_status 200 "list providers"
-  # The active provider may be a leftover smoke fixture from an earlier
+  # The active provider may be a leftover E2E fixture from an earlier
   # crashed run (its cleanup could not reach the API): never treat our own
-  # otel-smoke-* fixtures as the original to restore.
-  ORIG_PROVIDER_ID="$(json_field '[.[] | select(.is_active and (.name | startswith("otel-smoke-") | not))][0].id // ""')"
-  echo "[otel-smoke] original active provider: ${ORIG_PROVIDER_ID:-<none>}"
+  # otel-e2e-* fixtures as the original to restore.
+  ORIG_PROVIDER_ID="$(json_field '[.[] | select(.is_active and (.name | startswith("otel-e2e-") | not))][0].id // ""')"
+  echo "[otel-e2e] original active provider: ${ORIG_PROVIDER_ID:-<none>}"
 }
 
 install_fake_provider() {
   http POST "$BASE_URL/chat/providers" \
     -H "Content-Type: application/json" \
     -d "$(jq -n --arg name "$FAKE_PROVIDER_NAME" --arg model "$FAKE_MODEL" \
-      '{name:$name, base_url:"http://127.0.0.1:'"$FAKE_PORT"'/v1", model:$model, api_key:"otel-smoke", provider_type:"openai-compatible", supports_vision:false}')"
+      '{name:$name, base_url:"http://127.0.0.1:'"$FAKE_PORT"'/v1", model:$model, api_key:"otel-e2e", provider_type:"openai-compatible", supports_vision:false}')"
   assert_status 200 "create fake provider"
   FAKE_PROVIDER_ID="$(json_field '.id')"
   [ -n "$FAKE_PROVIDER_ID" ] && [ "$FAKE_PROVIDER_ID" != "null" ] \
@@ -605,7 +605,7 @@ restore_provider() {
       [ "$HTTP_STATUS" = "200" ] && break
       sleep 2
     done
-    echo "[otel-smoke] re-activated original provider $ORIG_PROVIDER_ID"
+    echo "[otel-e2e] re-activated original provider $ORIG_PROVIDER_ID"
   else
     echo "WARN: no original registry provider; fake provider stays active until next restart" >&2
   fi
@@ -650,7 +650,7 @@ chat_turn() {
   local confirmation
   confirmation="$(grep -o '"confirmation_id": *"[^"]*"' "$TMP_DIR/sse.txt" | head -1 | sed 's/.*: *"//; s/"$//')"
   if [ -n "$confirmation" ]; then
-    echo "[otel-smoke] approving tool confirmation $confirmation"
+    echo "[otel-e2e] approving tool confirmation $confirmation"
     http POST "$BASE_URL/chat/tool-approvals/$confirmation" \
       -H "Content-Type: application/json" \
       -H "X-Session-ID: $session" \
@@ -691,7 +691,7 @@ instance_label() { # PromQL label matcher for this app instance
 # ---------------------------------------------------------------------------
 
 run_disabled_checks() {
-  echo "[otel-smoke] observability disabled: asserting disabled behavior"
+  echo "[otel-e2e] observability disabled: asserting disabled behavior"
   http GET "$BASE_URL/chat/observations/otel"
   assert_status 200 "self-check API (disabled)"
   assert_cache_control_no_store "$BASE_URL/chat/observations/otel" "self-check API (disabled)"
@@ -714,7 +714,7 @@ run_disabled_checks() {
   [ "$span_count" = "0" ] || fail "disabled snapshot must carry no spans (got $span_count)"
   # the instrument list is still exposed (semconv version identifier)
   assert_contains "semconv version exposed" "semantic-conventions-genai"
-  echo "[otel-smoke] PASS (disabled)"
+  echo "[otel-e2e] PASS (disabled)"
   return 0
 }
 
@@ -738,7 +738,7 @@ run_otel_checks() {
 
   report_case begin good "$SESSION_GOOD"
   install_tempo_parser
-  echo "[otel-smoke] Section 0: self-check preflight"
+  echo "[otel-e2e] Section 0: self-check preflight"
   http GET "$BASE_URL/chat/observations/otel"
   assert_status 200 "self-check API"
   TRACE_PAGE_URL="$(json_field '.links.Trace // ""')"
@@ -747,9 +747,9 @@ run_otel_checks() {
   local status
   status="$(json_field '.status')"
   [ "$status" = "healthy" ] || [ "$status" = "degraded" ] || fail "self-check status=$status"
-  echo "[otel-smoke] instance_id=$INSTANCE_ID status=$status"
+  echo "[otel-e2e] instance_id=$INSTANCE_ID status=$status"
 
-  echo "[otel-smoke] Section 1: deterministic provider fixture"
+  echo "[otel-e2e] Section 1: deterministic provider fixture"
   start_fake_llm
   record_original_provider
   install_fake_provider
@@ -762,14 +762,14 @@ run_otel_checks() {
   base_out_tok="$(prom_sum "sum(gen_ai_client_inference_usage_output_tokens_total{$(instance_label)})")"
   base_tool_dur="$(prom_sum "sum(gen_ai_execute_tool_duration_seconds_count{$(instance_label)})")"
   base_agent_dur="$(prom_sum "sum(gen_ai_invoke_agent_duration_seconds_count{$(instance_label)})")"
-  echo "[otel-smoke] baseline: turns=$base_turns in=$base_in_tok out=$base_out_tok"
+  echo "[otel-e2e] baseline: turns=$base_turns in=$base_in_tok out=$base_out_tok"
 
-  echo "[otel-smoke] Section 2: good turn (LLM -> calculator tool -> LLM)"
+  echo "[otel-e2e] Section 2: good turn (LLM -> calculator tool -> LLM)"
   create_session "$SESSION_GOOD"
   t_turn="$(utc_now)"
   chat_turn "$SESSION_GOOD" "api_key=$SENTINEL use the calculator tool for 1+1 then answer" 90
 
-  echo "[otel-smoke] Section 3: Tempo trace hierarchy (60s bounded poll)"
+  echo "[otel-e2e] Section 3: Tempo trace hierarchy (60s bounded poll)"
   if ! TRACE_JSON="$(tempo_find_trace "$SESSION_GOOD" "$t_turn")"; then
     fail "invoke_agent trace for $SESSION_GOOD not found in Tempo within 60s"
   fi
@@ -791,15 +791,15 @@ print(trace['traceId'])
   [ -n "$TRACE_ID" ] || fail "invoke_agent traceId missing"
   FAKE_MODEL="$FAKE_MODEL" python3 "$TMP_DIR/tempo_parse.py" check-good "$TMP_DIR/trace-good.json" \
     || fail "Tempo good trace hierarchy invalid"
-  echo "[otel-smoke] Section 3 ok"
+  echo "[otel-e2e] Section 3 ok"
 
-  echo "[otel-smoke] Section 4: Prometheus GenAI metric increments"
+  echo "[otel-e2e] Section 4: Prometheus GenAI metric increments"
   wait_prom_delta "sum(nagent_agent_runs_total{$(instance_label)})" "$base_turns" 1
   wait_prom_delta "sum(gen_ai_client_inference_usage_input_tokens_total{$(instance_label)})" "$base_in_tok" 50
   wait_prom_delta "sum(gen_ai_client_inference_usage_output_tokens_total{$(instance_label)})" "$base_out_tok" 25
   wait_prom_delta "sum(gen_ai_execute_tool_duration_seconds_count{$(instance_label)})" "$base_tool_dur" 1
   wait_prom_delta "sum(gen_ai_invoke_agent_duration_seconds_count{$(instance_label)})" "$base_agent_dur" 1
-  echo "[otel-smoke] checking Prometheus exemplar -> Tempo Trace -> Loki"
+  echo "[otel-e2e] checking Prometheus exemplar -> Tempo Trace -> Loki"
   local exemplar_attempt exemplar_ok=0
   for exemplar_attempt in $(seq 1 "$PROM_POLL_ATTEMPTS"); do
     local exemplar_url exemplar_json
@@ -813,9 +813,9 @@ print(trace['traceId'])
     sleep 1
   done
   [ "$exemplar_ok" = "1" ] || fail "Prometheus exemplar missing for Tempo trace"
-  echo "[otel-smoke] Section 4 ok"
+  echo "[otel-e2e] Section 4 ok"
 
-  echo "[otel-smoke] Section 5: log delivery + trace correlation"
+  echo "[otel-e2e] Section 5: log delivery + trace correlation"
   assert_no_sentinel "$TMP_DIR/sse.txt" "chat SSE response"
   local i log_ok=1
   for i in $(seq 1 30); do
@@ -867,8 +867,8 @@ PY
   [ "$collector_ok" = "0" ] || fail "collector debug exporter did not deliver llm_api_call log with trace_id"
   assert_no_sentinel "$TMP_DIR/collector.log" "collector log delivery"
   check_execution_summaries "$TMP_DIR/trace-good.json" "$t_turn"
-  echo "[otel-smoke] Section 5 ok"
-  echo "[otel-smoke] Section 6: self-check healthy + ring buffer + no leak"
+  echo "[otel-e2e] Section 5 ok"
+  echo "[otel-e2e] Section 6: self-check healthy + ring buffer + no leak"
   local selfcheck_ok=1
   for i in $(seq 1 30); do
     http GET "$BASE_URL/chat/observations/otel"
@@ -892,10 +892,10 @@ PY
   http GET "$BASE_URL/chat/observations/otel"
   echo "$HTTP_BODY" > "$TMP_DIR/selfcheck.json"
   assert_no_sentinel "$TMP_DIR/selfcheck.json" "self-check API payload"
-  echo "[otel-smoke] Section 6 ok"
+  echo "[otel-e2e] Section 6 ok"
   report_case pass good
 
-  echo "[otel-smoke] Section 7: failure turn (forced provider 500)"
+  echo "[otel-e2e] Section 7: failure turn (forced provider 500)"
   report_case begin fail "$SESSION_FAIL"
   create_session "$SESSION_FAIL"
   local base_err_dur
@@ -912,10 +912,10 @@ PY
   python3 "$TMP_DIR/tempo_parse.py" check-failure "$TMP_DIR/trace-fail.json" \
     || fail "failure trace did not record a safe error.type"
   wait_prom_delta "sum(gen_ai_client_inference_duration_seconds_count{$(instance_label),error_type!=''})" "$base_err_dur" 1
-  echo "[otel-smoke] Section 7 ok"
+  echo "[otel-e2e] Section 7 ok"
   report_case pass fail
 
-  echo "[otel-smoke] Section 8: disconnect/cancel turn (span closes with the run)"
+  echo "[otel-e2e] Section 8: disconnect/cancel turn (span closes with the run)"
   report_case begin cancel "$SESSION_CANCEL"
   create_session "$SESSION_CANCEL"
   t_cancel="$(utc_now)"
@@ -928,7 +928,7 @@ PY
   echo "$TRACE_JSON" > "$TMP_DIR/trace-cancel.json"
   report_case trace cancel "$TMP_DIR/trace-cancel.json"
   assert_no_sentinel "$TMP_DIR/trace-cancel.json" "disconnect Tempo trace"
-  echo "[otel-smoke] Section 8 ok (invoke_agent span closed after disconnect)"
+  echo "[otel-e2e] Section 8 ok (invoke_agent span closed after disconnect)"
   report_case pass cancel
 
 }
@@ -940,10 +940,10 @@ PY
 cleanup() {
   local result=$?
   set +e
-  # 判定契约收口（T12）：results.json + 双层 verdict（scope=partial，直跑
-  # 未覆盖整期 delivery 判 NOT_EVALUATED）；退出码契约 0=PASS、3=BLOCKED、
-  # 2=FAIL/判定错误。finish（写入最终 exit_code 与 Trace 链接）在契约收口
-  # 之后调用，保证 report.json 的 exit_code 与子套件实际退出码一致。
+  # 判定契约收口（T12）：results.json + suite-verdict.json（v3 单层判定）；
+  # 退出码契约 0=PASS、3=BLOCKED、2=FAIL/判定错误。finish（写入最终
+  # exit_code 与 Trace 链接）在契约收口之后调用，保证 report.json 的
+  # exit_code 与子套件实际退出码一致。
   if [ -f "$REPORT_DIR/checklist.json" ] && [ -f "$REPORT_DIR/report.json" ]; then
     CHECKLIST_JSON="$REPORT_DIR/checklist.json" python3 - "$REPORT_DIR/report.json" \
       "$REPORT_DIR/results.json" <<'PY'
@@ -968,7 +968,7 @@ for case in report.get("cases") or []:
 if not records:
     checklist = json.load(open(os.environ["CHECKLIST_JSON"], encoding="utf-8"))
     first = next((item.get("check_id") for item in checklist.get("items") or []),
-                 "otel-smoke/execution")
+                 "otel-e2e/execution")
     records = [{"parent_run_id": os.environ.get("N_AGENT_E2E_RUN_ID"),
                 "run_id": report.get("run_id"), "check_id": first, "attempt": 1,
                 "status": "FAIL", "reason": "套件未产出任何检查记录", "target": {}}]
@@ -977,7 +977,7 @@ with open(sys.argv[2], "w", encoding="utf-8") as handle:
 PY
     verdict_blob="$(python3 "$SCRIPT_DIR/e2e_verdicts.py" evaluate \
       --checklist "$REPORT_DIR/checklist.json" --results "$REPORT_DIR/results.json" \
-      --scope partial 2>/dev/null)"
+      2>/dev/null)"
     verdict_rc=$?
     if [ -n "$verdict_blob" ]; then
       printf '%s\n' "$verdict_blob" > "$REPORT_DIR/suite-verdict.json"
@@ -996,7 +996,7 @@ PY
   fi
   restore_provider
   stop_fake_llm
-  # N_AGENT_E2E_KEEP=1: 保留本次探针测试会话（otel-smoke-good/fail/cancel-*）
+  # N_AGENT_E2E_KEEP=1: 保留本次探针测试会话（e2e-otel-good/fail/cancel-*）
   # 及其对应资源，跳过会话删除。
   if [ "${N_AGENT_E2E_KEEP:-0}" != "1" ]; then
     for session in "$SESSION_GOOD" "$SESSION_FAIL" "$SESSION_CANCEL"; do
@@ -1014,8 +1014,8 @@ trap 'exit 1' HUP INT TERM
 # main
 # ---------------------------------------------------------------------------
 
-command -v jq >/dev/null 2>&1 || fail "otel smoke requires host jq"
-command -v python3 >/dev/null 2>&1 || fail "otel smoke requires host python3"
+command -v jq >/dev/null 2>&1 || fail "otel e2e requires host jq"
+command -v python3 >/dev/null 2>&1 || fail "otel e2e requires host python3"
 
 report_case() {
   python3 "$SCRIPT_DIR/result_report.py" "$REPORT_DIR" "$@" || fail "E2E report write failed"
@@ -1035,15 +1035,15 @@ cat > "$REPORT_DIR/items.json" <<'JSON'
   "expected_skip": {"status": "SKIP", "reason": "OTel 未启用"}}
 ]
 JSON
-python3 "$SCRIPT_DIR/e2e_verdicts.py" freeze --suite otel-smoke --run-id "$REPORT_RUN_ID" \
+python3 "$SCRIPT_DIR/e2e_verdicts.py" freeze --suite otel-e2e --run-id "$REPORT_RUN_ID" \
   --items "$REPORT_DIR/items.json" > "$REPORT_DIR/checklist.json" \
-  || fail "otel smoke checklist freeze failed"
+  || fail "otel e2e checklist freeze failed"
 
 wait_health "$HEALTH_ATTEMPTS"
 OTEL_ENABLED="$(app_env N_AGENT_OTEL_ENABLED)"
 PROFILING_ENABLED="$(app_env N_AGENT_PROFILING_ENABLED)"
 
-echo "[otel-smoke] N_AGENT_OTEL_ENABLED=$OTEL_ENABLED N_AGENT_PROFILING_ENABLED=$PROFILING_ENABLED"
+echo "[otel-e2e] N_AGENT_OTEL_ENABLED=$OTEL_ENABLED N_AGENT_PROFILING_ENABLED=$PROFILING_ENABLED"
 
 if [ "$OTEL_ENABLED" != "true" ]; then
   report_case disabled
@@ -1056,4 +1056,4 @@ else
 
 fi
 
-echo "[otel-smoke] PASS"
+echo "[otel-e2e] PASS"

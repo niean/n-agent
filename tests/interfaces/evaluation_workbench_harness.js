@@ -580,10 +580,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.equal(find(freshForm, node => node.name === 'definition_id').value, '');
   find(body, node => node.textContent === '×' && node.handlers.click).handlers.click();
 
-  // 10) llm_judge 表单：切换 method 触发条件字段（judge_model/rubric/
-  //     temperature 出现）；temperature NaN 与越界（0-2 之外）走 errorLine
-  //     不发请求；空 judge_model 不再阻塞提交（T6 去掉旧前端门禁，省略
-  //     字段提交由后端归一为 None）；显式输入仍严格校验并提交
+  // Judge 表单只设置评分规则，不绑定模型。
   await moduleApi.refresh(state('evaluators'));
   calls.length = 0;
   createdPayloads = [];
@@ -594,12 +591,12 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.ok(judgeMethodSelect && judgeMethodSelect.handlers.change, '方法字段须有 change 处理');
   judgeMethodSelect.value = 'llm_judge';
   judgeMethodSelect.handlers.change();
-  for (const name of ['judge_model', 'rubric', 'temperature']) {
+  for (const name of ['rubric', 'temperature']) {
     assert.ok(find(judgeForm, node => node.name === name), 'llm_judge 缺少字段: ' + name);
   }
   find(judgeForm, node => node.name === 'definition_id').value = 'judge.metric';
   find(judgeForm, node => node.name === 'version').value = 'v1';
-  find(judgeForm, node => node.name === 'judge_model').value = 'gpt-x';
+  assert.ok(!find(judgeForm, node => node.name === 'judge_model'));
   find(judgeForm, node => node.name === 'rubric').value = '按事实核对';
   // plan-261125 T7：目标为多选控件（checkbox），成员由目录按方法/指标/输出
   // 推导；非复制新建不预选，提交前须显式勾选
@@ -620,14 +617,10 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.equal(createdPayloads.length, 0, 'temperature 越界（>2）不得提交');
   assert.match(body.textContent, /必须是有效数字（0-2）/);
   tempInput.value = '1';
-  // T6：空 judge_model 不再阻塞提交——未触碰且无有效供给时省略字段提交
-  //（后端归一为 None，跟随默认供给）
-  find(judgeForm, node => node.name === 'judge_model').value = '';
   await judgeForm.handlers.submit({ preventDefault() {} });
   assert.equal(createdPayloads.length, 1, '空 judge_model 不再阻塞提交');
   assert.ok(!('judge_model' in createdPayloads[0]), '空 judge_model 省略字段提交');
   assert.equal(body.children.length, 0, '注册成功后弹窗关闭');
-  // 显式输入仍提交（原始值不 trim；显式声明的模型被冻结）
   await moduleApi.refresh(state('evaluators'));
   await findButton('新建评估器').handlers.click();
   const judgeForm2 = find(body, node => node.tag === 'form');
@@ -636,7 +629,6 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   judgeMethod2.handlers.change();
   find(judgeForm2, node => node.name === 'definition_id').value = 'judge.metric';
   find(judgeForm2, node => node.name === 'version').value = 'v1';
-  find(judgeForm2, node => node.name === 'judge_model').value = 'gpt-x';
   find(judgeForm2, node => node.name === 'rubric').value = '按事实核对';
   find(judgeForm2, node => node.name === 'temperature').value = '1';
   const judgeKind2 = find(judgeForm2,
@@ -651,7 +643,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     definition_id: 'judge.metric', version: 'v1',
     metric_name: 'agent.answer_relevance', target_kind: ['agent_run'],
     method: 'llm_judge', output_type: 'number',
-    judge_model: 'gpt-x', judge_params: { rubric: '按事实核对', temperature: 1 },
+    judge_params: { rubric: '按事实核对', temperature: 1 },
   });
   assert.equal(body.children.length, 0, '注册成功后弹窗关闭');
 
@@ -3648,7 +3640,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     await flush();
     assert.deepEqual(filterOrderOf(),
       ['results_created_from', 'results_created_to', 'results_session_id',
-        'results_score_filter'],
+        'results_score_filter', 'results_traffic'],
       '会话评分：共有项靠左，评分筛选靠右');
 
     // review 视图保留 focusableChoiceGroup：role=group + aria-pressed 按钮组
@@ -4566,8 +4558,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       '切页后确认不执行删除');
     context.NAGENT.modal.confirm = realModalConfirm;
 
-    // I8) 创建表单 datalist：候选 = 默认 Provider model + env 基线模型 +
-    //     既有定义模型（去重）；预填优先 effective_model；特殊字符安全渲染
+    // 已配置 Provider 也不允许在定义内绑定模型。
     jmProjection = { judge_ready: true, supply_source: 'provider',
       effective_model: 'gpt-provider-model', env_baseline_model: 'env-model-x',
       provider_base_url_host: 'api.example.com', default_provider_id: 'prov-1',
@@ -4597,83 +4588,10 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     const dlMethod = find(dlForm, node => node.name === 'method');
     dlMethod.value = 'llm_judge';
     dlMethod.handlers.change();
-    const dlInput = judgeModelInputOf(dlForm);
-    assert.ok(dlInput, 'llm_judge 分支提供 judge_model 输入');
-    assert.equal(dlInput.value, 'gpt-provider-model', '预填优先 effective_model');
-    const datalist = datalistOf(dlForm);
-    assert.ok(datalist, 'judge_model 输入提供 datalist');
-    assert.equal(datalist.getAttribute('id'), dlInput.getAttribute('list'),
-      'datalist 经 input[list] 关联');
-    assert.deepEqual(
-      findAll(datalist, node => node.tag === 'option').map(o => o.value),
-      ['gpt-provider-model', 'env-model-x', 'gpt-a', '<script>unsafe</script>'],
-      '候选 = 默认 Provider model + env 基线模型 + 既有定义模型（去重）');
-    assert.match(body.textContent, /<script>unsafe<\/script>/,
-      '特殊字符候选以 textContent 安全渲染');
-    assert.ok(!createdTags.includes('script'), '不得创建 script 元素');
-    // 用户键入后清空：per-modal touched 标记生效，不得再次回填默认
-    dlInput.value = 'gpt-typed';
-    dlInput.handlers.input();
-    dlInput.value = '';
-    dlInput.handlers.input();
-    await flush();
-    assert.equal(judgeModelInputOf(dlForm).value, '', '清空输入后不得再触发默认回填');
-    // 方法切走再切回：保留编辑草稿
-    dlInput.value = 'gpt-typed';
-    dlInput.handlers.input();
-    dlMethod.value = 'deterministic';
-    dlMethod.handlers.change();
-    dlMethod.value = 'llm_judge';
-    dlMethod.handlers.change();
-    assert.equal(judgeModelInputOf(dlForm).value, 'gpt-typed', '方法切走再切回保留编辑草稿');
+    assert.ok(!judgeModelInputOf(dlForm));
     find(body, node => node.textContent === '×' && node.handlers.click).handlers.click();
 
-    // I8a) 冷缓存缺口：先清空共享投影缓存（模拟从未加载），再打开表单——
-    //      投影未返回时 datalist 无供给候选、输入留空；异步回填完成后
-    //      datalist 重建并含预填值（候选与输入同批可见）
-    let releaseColdProjection = null;
-    const realGetJmCold = api.getJudgeModel;
-    let coldCacheCleared = false;
-    api.getJudgeModel = () => {
-      if (!coldCacheCleared) {
-        coldCacheCleared = true;
-        return Promise.resolve(null); // 第一击：清空共享缓存
-      }
-      return new Promise(resolve => { releaseColdProjection = resolve; });
-    };
-    await findButton('新建评估器').handlers.click();
-    const warmupForm = find(body, node => node.tag === 'form');
-    find(body, node => node.textContent === '×' && node.handlers.click).handlers.click();
-    await flush(); // null 投影清空 judgeSupply.projection
-    await moduleApi.refresh(state('evaluators'));
-    await findButton('新建评估器').handlers.click();
-    const coldForm = find(body, node => node.tag === 'form');
-    const coldMethod = find(coldForm, node => node.name === 'method');
-    coldMethod.value = 'llm_judge';
-    coldMethod.handlers.change();
-    await flush();
-    const coldDatalist = datalistOf(coldForm);
-    assert.ok(coldDatalist, '冷缓存仍提供 datalist');
-    assert.ok(!findAll(coldDatalist, node => node.tag === 'option')
-      .some(o => o.value === 'gpt-cold-model'),
-      '投影未返回前 datalist 不含供给候选');
-    assert.equal(judgeModelInputOf(coldForm).value, '', '投影未返回前输入留空');
-    releaseColdProjection({ judge_ready: true, supply_source: 'provider',
-      effective_model: 'gpt-cold-model', env_baseline_model: 'env-model-x',
-      provider_base_url_host: 'api.example.com', default_provider_id: 'prov-1',
-      default_provider_name: 'Prov One', default_provider_model: 'gpt-cold-model',
-      default_provider_missing: false, config_version: 9 });
-    await flush();
-    assert.equal(judgeModelInputOf(coldForm).value, 'gpt-cold-model',
-      '冷缓存异步回填完成时输入预填 effective_model');
-    assert.deepEqual(
-      findAll(datalistOf(coldForm), node => node.tag === 'option').map(o => o.value),
-      ['gpt-cold-model', 'env-model-x', 'gpt-a', '<script>unsafe</script>'],
-      '冷缓存异步回填完成时 datalist 重建并含预填值');
-    api.getJudgeModel = realGetJmCold;
-    find(body, node => node.textContent === '×' && node.handlers.click).handlers.click();
-
-    // I8b) 复制场景：source 冻结值始终优先，异步默认不覆盖
+    // 复制旧定义不得继承历史模型。
     const realDetail = api.getEvaluator;
     api.getEvaluator = async () => ({ definition: {
       definition_id: 'agent.answer_relevance', version: 'v1',
@@ -4687,33 +4605,13 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     await findButton('基于此版本新建', body).handlers.click();
     await flush();
     const srcForm = find(body, node => node.tag === 'form');
-    const srcInput = judgeModelInputOf(srcForm);
-    assert.equal(srcInput.value, 'gpt-source-model',
-      '复制场景 source 冻结值优先且不被异步默认覆盖');
+    assert.ok(!judgeModelInputOf(srcForm));
     find(srcForm, node => node.name === 'version').value = 'v9';
 
-    // I9) 显式输入：原始值不 trim 直接发送；首尾空白/控制字符/>200 码点
-    //     客户端报错不发请求；码点计数用 Array.from（增补平面字符按 1 计）
     createdPayloads = [];
-    srcInput.value = '  gpt-edge  ';
     await srcForm.handlers.submit({ preventDefault() {} });
-    assert.equal(createdPayloads.length, 0, '首尾空白不得提交');
-    assert.match(body.textContent, /不得含首尾空白或控制字符/);
-    srcInput.value = 'gpt\u0007x';
-    await srcForm.handlers.submit({ preventDefault() {} });
-    assert.equal(createdPayloads.length, 0, '控制字符不得提交');
-    assert.match(body.textContent, /不得含首尾空白或控制字符/);
-    srcInput.value = 'x'.repeat(201);
-    await srcForm.handlers.submit({ preventDefault() {} });
-    assert.equal(createdPayloads.length, 0, '>200 码点不得提交');
-    assert.match(body.textContent, /不得含首尾空白或控制字符/);
-    const cpModel = '\u{1D400}'.repeat(150);
-    createdPayloads = [];
-    srcInput.value = cpModel;
-    await srcForm.handlers.submit({ preventDefault() {} });
-    assert.equal(createdPayloads.length, 1, '150 个增补平面码点（UTF-16 长度 300）应放行');
-    assert.equal(createdPayloads[0].judge_model, cpModel,
-      'judge_model 原始值不 trim 直接提交');
+    assert.equal(createdPayloads.length, 1);
+    assert.ok(!('judge_model' in createdPayloads[0]));
     assert.equal(body.children.length, 0, '注册成功后弹窗关闭');
 
     // I9b) 方法切离 llm_judge：judge_model 字段不得进入提交载荷
@@ -4753,7 +4651,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     const emptyMethod = find(emptyForm, node => node.name === 'method');
     emptyMethod.value = 'llm_judge';
     emptyMethod.handlers.change();
-    assert.equal(judgeModelInputOf(emptyForm).value, '', '无有效供给时预填留空');
+    assert.ok(!judgeModelInputOf(emptyForm));
     find(emptyForm, node => node.name === 'definition_id').value = 'judge.none';
     find(emptyForm, node => node.name === 'version').value = 'v1';
     // plan-261125 T7：目标为多选控件，提交前须显式勾选
@@ -6266,6 +6164,34 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   }
 
   // -------------------------------------------------------------------------
+  {
+    const view = makeFilterVm({
+      listSessionScores: () => ({ items: [
+        { session_id: 'cli-123', target_service: 'n-agent', is_e2e: true },
+        { session_id: 'cli-456', target_service: 'n-agent', is_e2e: false },
+      ], next_cursor: 'next' }),
+    });
+    await view.api.init(view.state('session-scores'));
+    await flush();
+    assert.equal(findAll(view.root, node => hasClassName(node, 'badge')
+      && node.textContent === 'E2E').length, 1);
+    await view.button('下一页').handlers.click();
+    await flush();
+    assert.equal(view.calls.listSessionScores.at(-1).cursor, 'next');
+    for (const traffic of ['e2e', 'production', '']) {
+      const select = find(view.root, node => node.name === 'results_traffic'
+        && node.handlers.change);
+      select.value = traffic;
+      await select.handlers.change();
+      await flush();
+      assert.deepEqual(view.calls.listSessionScores.at(-1),
+        traffic ? { limit: 20, traffic } : { limit: 20 });
+    }
+    await view.api.init(view.state('run-scores'));
+    await flush();
+    assert.equal(find(view.root, node => node.name === 'results_traffic'), undefined);
+  }
+
   // M5（会话类型准入）：下拉目录仅收录 evaluation_session_source_allowlist
   // 内来源的会话（线上评估准入同源配置），避免列出无法产生线上评估数据的
   // 会话类型。白名单读取走 getConfig（C 类配置），缺字段/形状非法/请求失败

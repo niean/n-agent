@@ -3,10 +3,10 @@
 P0-2 CONFIRMED：覆盖率死字段——清单声明 metrics 但无生产方写值、分子结构性
 恒 0，判定层对"声明指标却无数值的 PASS"无 fail-closed。审阅场景（实跑轮
 20261223-095050-6d6242 的 parent-checklist/records）：kb-isolated-recall
-记录翻转为 PASS 后重调 evaluate 得 delivery PASS，而应评指标覆盖 0/3（死
+记录翻转为 PASS 后重调 evaluate 得单层 PASS，而应评指标覆盖 0/3（死
 字段）。保险丝条款：声明必需指标的必需检查，其通过记录必须携带有效评分数
 值证据（metric、value、eligibility），缺有效数值的 PASS 记录判该检查失败；
-死字段使本层不得 PASS。
+死字段使本轮不得 PASS。
 
 真实审阅输入快照固化为夹具（tests/e2e/fixtures/verdict-fuse-6d6242/），
 测试不依赖 locals/ 运行产物。
@@ -45,7 +45,11 @@ def _flip_kb_to_pass(records, **overrides):
 
 
 def _evaluate(checklist, records):
-    return verdicts.evaluate(checklist, records, scope="full", faults=None)
+    out = verdicts.evaluate(checklist, records, faults=None)
+    # 必需计数恒等式：required_total == passed + failed + blocked
+    assert out["required_total"] == (
+        out["passed"] + out["failed"] + out["blocked"]), out
+    return out
 
 
 def _fill_declared_metrics(records):
@@ -65,15 +69,15 @@ def _fill_declared_metrics(records):
     return filled
 
 
-def test_review_scenario_flip_kb_pass_must_fail_delivery():
+def test_review_scenario_flip_kb_pass_must_fail():
     """审阅场景复现：仅翻转 kb-isolated-recall 为 PASS（记录无数值证据）
-    重调 evaluate——保险丝生效后 delivery 不得 PASS（修复前实为 PASS）。"""
+    重调 evaluate——保险丝生效后本轮不得 PASS（修复前实为 PASS）。"""
     checklist, records = _load_inputs()
     records = _flip_kb_to_pass(records)
     out = _evaluate(checklist, records)
-    assert out["delivery_verdict"] == "FAIL", out["delivery_verdict"]
+    assert out["verdict"] == "FAIL", out["verdict"]
     # 失败清单点名声明指标却缺数值证据的检查
-    failed_ids = {failure["check_id"] for failure in out["layers"]["delivery"]["failures"]}
+    failed_ids = {failure["check_id"] for failure in out["failures"]}
     assert KB_CHECK_ID in failed_ids
     assert RECON_CHECK_ID in failed_ids
     assert GATE_CHECK_ID in failed_ids
@@ -82,14 +86,17 @@ def test_review_scenario_flip_kb_pass_must_fail_delivery():
     assert out["coverage"]["metric_coverage"]["filled"] == 0
 
 
-def test_flip_with_valid_metric_values_passes_delivery():
+def test_flip_with_valid_metric_values_blocked():
     """正例：声明指标的全部 PASS 记录携带有效数值（metric/value/eligible）
-    后保险丝放行，delivery PASS。"""
+    后保险丝放行，本轮无失败（夹具含预期跳过延期项，单层判定为 BLOCKED
+    ——延期项向上阻断，不再分层掩盖；FAIL 才是保险丝触发的信号）。"""
     checklist, records = _load_inputs()
     records = _flip_kb_to_pass(records)
     records = _fill_declared_metrics(records)
     out = _evaluate(checklist, records)
-    assert out["delivery_verdict"] == "PASS", out["delivery_verdict"]
+    assert out["failed"] == 0, out["failures"]
+    assert out["failures"] == []
+    assert out["verdict"] == "BLOCKED", out["verdict"]
     assert out["coverage"]["metric_coverage"]["filled"] == 3
 
 
@@ -103,7 +110,8 @@ def test_zero_is_valid_score_evidence():
             record["metrics"] = [{"metric": "kb.recall_at_5", "value": 0,
                                   "eligible": True}]
     out = _evaluate(checklist, records)
-    assert out["delivery_verdict"] == "PASS", out["delivery_verdict"]
+    assert out["failed"] == 0, out["failures"]
+    assert out["verdict"] == "BLOCKED", out["verdict"]
 
 
 def test_declared_metric_with_null_value_fails_check():
@@ -113,8 +121,8 @@ def test_declared_metric_with_null_value_fails_check():
         records,
         metrics=[{"metric": "kb.recall_at_5", "value": None, "eligible": True}])
     out = _evaluate(checklist, records)
-    assert out["delivery_verdict"] == "FAIL"
-    failed_ids = {failure["check_id"] for failure in out["layers"]["delivery"]["failures"]}
+    assert out["verdict"] == "FAIL"
+    failed_ids = {failure["check_id"] for failure in out["failures"]}
     assert KB_CHECK_ID in failed_ids
 
 
@@ -125,8 +133,8 @@ def test_declared_metric_with_non_numeric_value_fails_check():
         records,
         metrics=[{"metric": "kb.recall_at_5", "value": "0.8", "eligible": True}])
     out = _evaluate(checklist, records)
-    assert out["delivery_verdict"] == "FAIL"
-    failed_ids = {failure["check_id"] for failure in out["layers"]["delivery"]["failures"]}
+    assert out["verdict"] == "FAIL"
+    failed_ids = {failure["check_id"] for failure in out["failures"]}
     assert KB_CHECK_ID in failed_ids
 
 
@@ -138,9 +146,8 @@ def test_value_outside_normalized_domain_fails_check():
         records, metrics=[{"metric": "kb.recall_at_5", "value": 1.5,
                            "eligible": True}])
     out = _evaluate(checklist, records)
-    assert out["delivery_verdict"] == "FAIL"
-    failed_ids = {failure["check_id"]
-                  for failure in out["layers"]["delivery"]["failures"]}
+    assert out["verdict"] == "FAIL"
+    failed_ids = {failure["check_id"] for failure in out["failures"]}
     assert KB_CHECK_ID in failed_ids
 
 
@@ -153,9 +160,8 @@ def test_nan_and_infinity_values_fail_check():
             records, metrics=[{"metric": "kb.recall_at_5", "value": bad,
                                "eligible": True}])
         out = _evaluate(checklist, records)
-        assert out["delivery_verdict"] == "FAIL", bad
-        failed_ids = {failure["check_id"]
-                      for failure in out["layers"]["delivery"]["failures"]}
+        assert out["verdict"] == "FAIL", bad
+        failed_ids = {failure["check_id"] for failure in out["failures"]}
         assert KB_CHECK_ID in failed_ids, bad
 
 
@@ -168,9 +174,8 @@ def test_bool_value_is_not_legal_score_evidence():
             records, metrics=[{"metric": "kb.recall_at_5", "value": bad,
                                "eligible": True}])
         out = _evaluate(checklist, records)
-        assert out["delivery_verdict"] == "FAIL", bad
-        failed_ids = {failure["check_id"]
-                      for failure in out["layers"]["delivery"]["failures"]}
+        assert out["verdict"] == "FAIL", bad
+        failed_ids = {failure["check_id"] for failure in out["failures"]}
         assert KB_CHECK_ID in failed_ids, bad
 
 
@@ -181,9 +186,8 @@ def test_missing_eligibility_fails_check():
     records = _flip_kb_to_pass(
         records, metrics=[{"metric": "kb.recall_at_5", "value": 0.8}])
     out = _evaluate(checklist, records)
-    assert out["delivery_verdict"] == "FAIL"
-    failed_ids = {failure["check_id"]
-                  for failure in out["layers"]["delivery"]["failures"]}
+    assert out["verdict"] == "FAIL"
+    failed_ids = {failure["check_id"] for failure in out["failures"]}
     assert KB_CHECK_ID in failed_ids
 
 
@@ -194,9 +198,8 @@ def test_non_bool_eligibility_fails_check():
         records, metrics=[{"metric": "kb.recall_at_5", "value": 0.8,
                            "eligible": "yes"}])
     out = _evaluate(checklist, records)
-    assert out["delivery_verdict"] == "FAIL"
-    failed_ids = {failure["check_id"]
-                  for failure in out["layers"]["delivery"]["failures"]}
+    assert out["verdict"] == "FAIL"
+    failed_ids = {failure["check_id"] for failure in out["failures"]}
     assert KB_CHECK_ID in failed_ids
 
 
@@ -215,8 +218,10 @@ def test_ineligible_false_evidence_is_honest_value():
             record["metrics"] = [{"metric": "kb.recall_at_5", "value": 0.8,
                                   "eligible": False}]
     out = _evaluate(checklist, records)
-    assert out["delivery_verdict"] == "PASS", out["delivery_verdict"]
-    # 值在（有效数值槽位计满），但 formal 覆盖分子排除非门禁合格来源
+    # 值在（有效数值槽位计满），formal 覆盖分子排除非门禁合格来源；
+    # 保险丝放行本轮无失败（延期项按 BLOCKED 阻断，不再分层）
+    assert out["failed"] == 0, out["failures"]
+    assert out["verdict"] == "BLOCKED", out["verdict"]
     assert out["coverage"]["metric_coverage"]["filled"] == 3
     assert out["coverage"]["formal_eligibility_coverage"]["filled"] == 2
 
@@ -229,15 +234,14 @@ def test_ineligible_false_with_invalid_value_still_fails():
         records, metrics=[{"metric": "kb.recall_at_5", "value": 1.5,
                            "eligible": False}])
     out = _evaluate(checklist, records)
-    assert out["delivery_verdict"] == "FAIL"
-    failed_ids = {failure["check_id"]
-                  for failure in out["layers"]["delivery"]["failures"]}
+    assert out["verdict"] == "FAIL"
+    failed_ids = {failure["check_id"] for failure in out["failures"]}
     assert KB_CHECK_ID in failed_ids
 
 
 def test_boundary_values_within_domain_pass():
     """T26 不回归锁：合法 0/1/0.5 + eligible=true（三个声明指标域边界内）
-    保险丝放行，delivery PASS。"""
+    保险丝放行，本轮无失败（延期项按 BLOCKED 阻断，不再分层）。"""
     checklist, records = _load_inputs()
     records = _flip_kb_to_pass(records)
     evidence = {
@@ -254,7 +258,8 @@ def test_boundary_values_within_domain_pass():
             record["metrics"] = [dict(evidence[record["check_id"]])]
         filled.append(record)
     out = _evaluate(checklist, filled)
-    assert out["delivery_verdict"] == "PASS", out["delivery_verdict"]
+    assert out["failed"] == 0, out["failures"]
+    assert out["verdict"] == "BLOCKED", out["verdict"]
     assert out["coverage"]["metric_coverage"]["filled"] == 3
 
 
@@ -265,9 +270,9 @@ def test_unrelated_pass_records_without_metrics_stay_pass():
     records = _fill_declared_metrics(records)
     # 预期跳过的延期项按 blocked 计，不因声明指标被计失败
     out = _evaluate(checklist, records)
-    blocked_ids = {blocker["check_id"] for blocker in out["layers"]["e2e"]["blockers"]}
+    blocked_ids = {blocker["check_id"] for blocker in out["blockers"]}
     assert "evaluation_e2e/vision-positive-dedicated" in blocked_ids
-    failed_ids = {failure["check_id"] for failure in out["layers"]["e2e"]["failures"]}
+    failed_ids = {failure["check_id"] for failure in out["failures"]}
     assert "evaluation_e2e/vision-positive-dedicated" not in failed_ids
     # 未声明 metrics 的功能 PASS 检查（conversations 子轮）无需数值证据
     assert "conversations/acp-weather-chat" not in failed_ids

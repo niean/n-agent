@@ -688,13 +688,8 @@ class LLMJudgeEvaluator:
             if self._default_supply_resolver is not None
             else None
         )
-        # Judge 模型解析：冻结定义优先（spec 6.2），其次供给快照模型
-        # （C 类默认，Provider 已命中时不再回落 env model），最后回退适配
-        # 器构造值（env 基线）——评审请求遵循定义 material，不随部署环境漂移。
-        if supply_snapshot is not None:
-            resolved_model = definition.judge_model or supply_snapshot.model
-        else:
-            resolved_model = definition.judge_model or self._model
+        # 同一次调用的模型、地址、凭据来自同一份供给，历史定义只作审计。
+        resolved_model = supply_snapshot.model if supply_snapshot is not None else self._model
         self_judge = bool(definition.judge_params.get("self_judge")) or (
             content.get("target_model") == resolved_model
         )
@@ -908,10 +903,7 @@ class LLMJudgeEvaluator:
                         "vision 供给未就绪或不支持视觉（固定码: vision_unavailable）",
                         "vision_unavailable",
                     )
-                # 供给冻结：模型/连接取独立绑定的 vision Provider 快照，
-                # 不随默认 Judge 供给或 env 基线漂移。注意 definition.
-                # judge_model 在视觉路径被有意忽略（vision 供给模型优先
-                # 取胜）——不要"修复"为回退 definition.judge_model
+                # 视觉调用单独使用本次解析的 vision Provider 模型、地址和凭据。
                 self_judge = (
                     bool(definition.judge_params.get("self_judge"))
                     or content.get("target_model") == vision_supply.model
@@ -1729,8 +1721,7 @@ class LLMJudgeEvaluator:
         usage / 实际模型缺失时为 None（费用保守语义由 worker 结算处理）。
         base_url / api_key 由 evaluate 传入本次供给快照值（逐次客户端）；
         客户端以 ``async with`` 逐次构建、即用即关，不在实例上缓存。
-        model/temperature 缺省回退适配器构造值（冻结定义优先由 evaluate
-        传入）。user_content 缺省为文本；视觉路径传入多模态 parts 列表
+        模型由 evaluate 按当前供给传入，temperature 取评分规则。user_content 缺省为文本；视觉路径传入多模态 parts 列表
         （text / image_url 数据 URL）。sent_image_ids（plan-261222 T6）：
         视觉路径的派发凭据出站图片标识——发送前以最后一次实际组装出站
         请求为准核对：实际载荷的图片部件数与凭据不一致（组装漂移，多图

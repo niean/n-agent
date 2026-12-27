@@ -13,10 +13,12 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 LANGFUSE_TRACES_URL = "http://langfuse.localhost/project/n-agent-local-project/traces"
 LANGFUSE_SESSIONS_URL = "http://langfuse.localhost/project/n-agent-local-project/sessions"
 
-# 报告 schema 版本：v2 起支持双层判定（delivery/e2e verdict）、scope、依赖清单
-# 与覆盖字段；老报告无新字段时按既有行为渲染（缺字段显示未知，不虚构判定）。
+# 报告 schema 版本：v3 起对齐 e2e_verdicts 单层判定（报告顶层单一 verdict
+# 字符串、扁平计数与 failures/blockers/conflicts/faults/counts/coverage 平铺
+# 字段，不再保留 delivery/e2e 双层与分层判定键）；老报告缺字段时按既有
+# 行为渲染（缺字段显示未知，不虚构判定）。
 # 与 e2e_verdicts.SCHEMA_VERSION 双处维护，变更时须同步。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +93,7 @@ def trace_url(base_url, trace_id):
 
 def disconnect_probe_target(trace, batch):
     """Bind the smoke probe to one exact run, never to a session prefix."""
-    session = f"otel-smoke-cancel-{batch}"
+    session = f"e2e-otel-cancel-{batch}"
     trace_id = trace.get("traceId")
     if not isinstance(trace_id, str) or not re.fullmatch(r"[0-9a-f]{32}", trace_id) or trace_id == "0" * 32:
         return None
@@ -115,7 +117,7 @@ def new_report(run_id, *, comparison_only=False):
         ("cancel", "客户端断连后 Span 收尾"),
     )
     return {"run_id": run_id, "schema_version": SCHEMA_VERSION,
-            "suite": "otel-langfuse-comparison" if comparison_only else "otel-smoke", "cases": [
+            "suite": "otel-langfuse-comparison" if comparison_only else "otel-e2e", "cases": [
         {"category": "OTel", "id": key, "name": name, "result": "SKIP", "trace_id": None,
          "trace_url": None, "reason": "未执行"}
         for key, name in cases
@@ -241,12 +243,26 @@ def render_overview(cases):
     return "\n".join(lines) + "\n"
 
 
-def render_sections(cases):
+def render_sections(cases, report=None):
+    """三大二级标题节：结果汇总（用例统计表 + 另列的单一判定结论行）、
+    结果详情（最终尝试用例表 + 遗留资源明细）、重试记录（历史尝试表）。
+
+    report（已挂判定的报告 dict）可选：无判定输入（键缺失或历史 v2 嵌套
+    blob）时只渲染用例统计，不虚构结论；report=None 保持既有
+    调用行为（trace_report 等外部消费方）。
+    """
     final, retries = split_attempts(cases)
-    return ("## 结果汇总\n\n" + render_overview(cases) +
-            "\n## 结果详情\n\n" + render_table(final) +
-            "\n## 重试记录\n\n" + render_table(retries) +
-            ("\n无重试记录。\n" if not retries else ""))
+    summary = "## 结果汇总\n\n" + render_overview(cases)
+    verdict_lines = _verdict_summary_lines(report)
+    if verdict_lines:
+        summary += "\n".join(verdict_lines) + "\n"
+    detail = "\n## 结果详情\n\n" + render_table(final)
+    leftover = render_isolation_section(report)
+    if leftover:
+        detail += "\n" + leftover
+    retry = ("\n## 重试记录\n\n" + render_table(retries) +
+             ("\n无重试记录。\n" if not retries else ""))
+    return summary + detail + retry
 
 
 def render_summary(cases):
@@ -287,9 +303,11 @@ def aggregate_report(run_id, directories, exit_code, suite="all", leftover=None)
         cases.extend(rows)
     # suite 由调用方透传真实入口名（D156）；缺省 all 保持既有行为。
     # leftover（T29）：运行目录 isolation-leftover.json 的登记内容（调用方与
-    # verdict.json 同级暂存后经 CLI 读入）；None = 本轮无登记文件，聚合报告
-    # 恒带 isolation_leftover 键（渲染显式空态），子套件报告无该键不渲染本节。
+    # verdict.json 同级暂存后经 CLI 读入）；None = 本轮无登记文件（渲染不
+    # 输出遗留明细），子套件报告无该键不渲染本节。聚合报告显式带 v3
+    # schema；判定数据由 apply_verdict 白名单平铺（verdict.json 存在时）。
     return {"run_id": run_id, "suite": suite, "exit_code": exit_code,
+            "schema_version": SCHEMA_VERSION,
             "sources": sources, "isolation_leftover": leftover,
             "cases": order_by_category(cases)}
 
@@ -420,18 +438,25 @@ def validate_child_binding(expected_dir, suite, *, run_id, expected_exit,
     return None
 
 
-def apply_verdict(report, blob):
-    """挂接双层判定引擎输出到报告顶层。
+# v3 判定 blob 白名单（e2e_verdicts.evaluate 输出键）：平铺到报告顶层；
+# suite/run_id/cases 等报告身份字段不在白名单内，不被判定数据覆盖。
+_VERDICT_KEYS = ("verdict", "required_total", "passed", "failed", "blocked",
+                 "failures", "blockers", "conflicts", "faults",
+                 "dependencies", "missing_required", "optional_not_run",
+                 "counts", "coverage")
 
-    写入 schema_version、delivery_verdict、e2e_verdict、scope、依赖清单与
-    完整判定 blob（verdict 键），供 write_report 渲染双层判定首屏。
+
+def apply_verdict(report, blob):
+    """挂接单层判定引擎输出（e2e_verdicts.evaluate 的 v3 blob）到报告顶层。
+
+    按白名单平铺 verdict 字符串、必需计数、failures/blockers/conflicts/
+    faults、dependencies、missing_required/optional_not_run、counts 与
+    coverage；旧双层判定键一概不读取。
     """
     report["schema_version"] = SCHEMA_VERSION
-    report["delivery_verdict"] = blob.get("delivery_verdict")
-    report["e2e_verdict"] = blob.get("e2e_verdict")
-    report["scope"] = blob.get("scope")
-    report["dependencies"] = list(blob.get("dependencies") or [])
-    report["verdict"] = blob
+    for key in _VERDICT_KEYS:
+        if key in blob:
+            report[key] = blob[key]
     return report
 
 
@@ -439,105 +464,65 @@ def _verdict_cell(value):
     return "未知" if value is None else str(value)
 
 
-def _verdict_ratio(entry):
-    """覆盖比例：零分母显示未知（不虚构通过）。"""
-    entry = entry or {}
-    if not entry.get("declared"):
-        return "未知"
-    return "%s/%s" % (_verdict_cell(entry.get("filled")), entry.get("declared"))
+def _verdict_summary_lines(report):
+    """结果汇总节的判定结论行（另列于用例统计表之后）。
+
+    仅渲染 PROJECT.md 约定的单一结论行：判定 + 必需/通过/失败/阻断计数。
+    异常原因明细只进终端行与 report.json（failures/blockers 等平铺字段），
+    不进 result.md。无判定输入（键缺失或历史 v2 报告的嵌套 blob）返回空，
+    不虚构判定。
+    """
+    verdict = report.get("verdict") if isinstance(report, dict) else None
+    if not isinstance(verdict, str) or not verdict:
+        return []
+    return ["判定：%s；必需 %s；通过 %s；失败 %s；阻断 %s" % (
+        verdict, _verdict_cell(report.get("required_total")),
+        _verdict_cell(report.get("passed")), _verdict_cell(report.get("failed")),
+        _verdict_cell(report.get("blocked")))]
 
 
-def _verdict_reasons(blob):
+def _verdict_reasons(report):
+    """判定异常原因摘要（终端行）：failures/blockers/conflicts/faults 平铺字段。"""
     lines = []
-    layers = blob.get("layers") or {}
-    for name, layer in (("本期交付", layers.get("delivery") or {}),
-                        ("完整 E2E", layers.get("e2e") or {})):
-        for blocker in layer.get("blockers") or []:
-            dependencies = "；依赖缺失：" + "、".join(blocker.get("dependencies") or []) \
-                if blocker.get("dependencies") else ""
-            lines.append("- 阻断原因（%s）：%s%s" % (name, blocker.get("check_id"), dependencies))
-        for failure in layer.get("failures") or []:
-            lines.append("- 失败（%s）：%s：%s" % (name, failure.get("check_id"), failure.get("reason")))
-    for fault in blob.get("faults") or []:
-        lines.append("- 执行故障（%s）：%s" % (fault.get("class"), fault.get("detail") or ""))
-    for conflict in blob.get("conflicts") or []:
+    for blocker in report.get("blockers") or []:
+        deps = ("；依赖缺失：" + "、".join(str(d) for d in blocker["dependencies"])
+                if blocker.get("dependencies") else "")
+        lines.append("- 阻断原因：%s%s" % (blocker.get("check_id"), deps))
+    for failure in report.get("failures") or []:
+        lines.append("- 失败：%s：%s" % (failure.get("check_id"), failure.get("reason")))
+    for fault in report.get("faults") or []:
+        if isinstance(fault, dict):
+            lines.append("- 执行故障（%s）：%s" % (fault.get("class"), fault.get("detail") or ""))
+        else:
+            lines.append("- 执行故障：%s" % fault)
+    for conflict in report.get("conflicts") or []:
         identity = conflict.get("identity") or []
         lines.append("- 记录冲突：%s" % "、".join(str(part) for part in identity))
     return lines
 
 
-def render_verdict_section(report):
-    """双层判定首屏：两层结论/计数、阻断原因与覆盖字段。
-
-    禁止单独展示一个绿色 PASS：本期交付与完整 E2E 两列始终同时输出；
-    引擎输出或历史报告缺字段时显示未知，不虚构判定。
-    """
-    blob = report.get("verdict")
-    if not blob:
-        return ""
-    layers = blob.get("layers") or {}
-    delivery = layers.get("delivery") or {}
-    e2e = layers.get("e2e") or {}
-
-    def row(label, key):
-        return "| %s | %s | %s |" % (label, _verdict_cell(delivery.get(key)),
-                                     _verdict_cell(e2e.get(key)))
-
-    lines = ["## 双层判定", "",
-             "| 双层判定 | 本期交付 | 完整 E2E |", "|---|---|---|",
-             # 结论以顶层 delivery_verdict/e2e_verdict 为权威，缺省回退分层值
-             "| 结论 | %s | %s |" % (_verdict_cell(blob.get("delivery_verdict", delivery.get("verdict"))),
-                                    _verdict_cell(blob.get("e2e_verdict", e2e.get("verdict")))),
-             row("必需总数", "required_total"),
-             row("通过", "passed"),
-             row("失败", "failed"),
-             row("阻断", "blocked"), ""]
-    lines.extend(_verdict_reasons(blob))
-    if blob.get("dependencies"):
-        lines.append("- 依赖清单：" + "、".join(blob["dependencies"]))
-    lines.append("- 判定范围：%s" % _verdict_cell(blob.get("scope")))
-    lines.append("- 必需缺失：%s；可选未执行：%s" % (
-        _verdict_cell(blob.get("missing_required")), _verdict_cell(blob.get("optional_not_run"))))
-    counts = blob.get("counts") or {}
-    categories = counts.get("categories") or {}
-
-    def category_passed(name):
-        entry = categories.get(name) or {}
-        return "%s/%s" % (_verdict_cell(entry.get("passed")), _verdict_cell(entry.get("total")))
-
-    lines.append("- 功能通过：%s；评估证据通过：%s；质量断言通过：%s" % (
-        category_passed("功能"), category_passed("评估证据"), category_passed("质量断言")))
-    lines.append("- 用例 %s；运行 %s；任务 %s；槽位 %s" % (
-        _verdict_cell(counts.get("cases")), _verdict_cell(counts.get("runs")),
-        _verdict_cell(counts.get("tasks")), _verdict_cell(counts.get("slots"))))
-    coverage = blob.get("coverage") or {}
-    lines.append("- 应评指标覆盖：%s；正式资格覆盖：%s" % (
-        _verdict_ratio(coverage.get("metric_coverage")),
-        _verdict_ratio(coverage.get("formal_eligibility_coverage"))))
-    lines.append("- 正式宏平均：%s；诊断宏平均：%s" % (
-        _verdict_cell(coverage.get("macro_value")), _verdict_cell(coverage.get("diagnostic_macro_value"))))
-    return "\n".join(lines) + "\n"
+def _escape_cell(value):
+    return str(value if value is not None else "").replace("|", "\\|").replace("\n", " ")
 
 
 def render_isolation_section(report):
-    """环境恢复与遗留资源节（T29）：消费运行目录 isolation-leftover.json。
+    """环境恢复与遗留资源明细（T29）：消费运行目录 isolation-leftover.json。
 
     aggregate 把运行目录的遗留登记（与 verdict.json 同级暂存读取）经
-    isolation_leftover 键挂到报告顶层；键缺失（子套件报告）不渲染本节，
-    键存在且为 None（本轮无登记文件）渲染显式空态，不渲染空链接。
-    恢复失败无运行目录内结构化标记（restore 只落 stderr 与 harness_tmp
-    状态文件），"恢复被跳过"的语义由本节文案覆盖：结论非 isolated 即
-    恢复被跳过、遗留资源在册，明细看登记文件与套件日志。文件链接为
-    运行目录内同级相对链接（发布报告与登记文件同目录，--link-base 即
-    运行目录，无需重定位）。
+    isolation_leftover 键挂到报告顶层；v3 渲染收缩后不再另起二级标题，
+    作为结果详情末尾的追加内容，仅在登记存在（dict）时输出，无登记不
+    输出。恢复失败无运行目录内结构化标记（restore 只落 stderr 与
+    harness_tmp 状态文件），"恢复被跳过"的语义由结论行文案覆盖：结论非
+    isolated 即恢复被跳过、遗留资源在册，明细看登记文件与套件日志。文件
+    链接为运行目录内同级相对链接（发布报告与登记文件同目录，--link-base
+    即运行目录，无需重定位）。
     """
-    if "isolation_leftover" not in report:
+    if not isinstance(report, dict):
         return ""
-    lines = ["## 环境恢复与遗留资源", ""]
     blob = report.get("isolation_leftover")
     if not isinstance(blob, dict):
-        lines.append("本轮无遗留资源记录。")
-        return "\n".join(lines) + "\n"
+        return ""
+    lines = []
     conclusion = _verdict_cell(blob.get("conclusion"))
     if blob.get("matched"):
         lines.append("- 复核结论：%s（资源身份一致，无遗留资源）" % conclusion)
@@ -558,13 +543,14 @@ def render_isolation_section(report):
 
 
 def verdict_terminal_line(report):
-    """终端汇总行：双层判定结论与阻断原因；无判定数据时返回 None。"""
-    blob = report.get("verdict")
-    if not blob:
+    """终端汇总行：单一判定结论与失败/阻断计数（附异常原因摘要）；
+    无判定输入时返回 None（只打印用例汇总）。"""
+    verdict = report.get("verdict") if isinstance(report, dict) else None
+    if not isinstance(verdict, str) or not verdict:
         return None
-    reasons = _verdict_reasons(blob)
-    line = "双层判定：本期交付 %s；完整 E2E %s" % (
-        _verdict_cell(blob.get("delivery_verdict")), _verdict_cell(blob.get("e2e_verdict")))
+    line = "判定：%s；失败 %s；阻断 %s" % (
+        verdict, _verdict_cell(report.get("failed")), _verdict_cell(report.get("blocked")))
+    reasons = _verdict_reasons(report)
     if reasons:
         line += "；" + "；".join(reason.lstrip("- ") for reason in reasons)
     return line
@@ -585,14 +571,11 @@ def write_report(directory, report, link_base=None):
             case["comparison_path"] = os.path.relpath(case["comparison_path"], base)
     (directory / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     markdown = f'E2E：{report["suite"]}；运行：{report["run_id"]}；退出码：{report.get("exit_code", "执行中")}\n\n'
-    verdict_markdown = render_verdict_section(report)
-    if verdict_markdown:
-        markdown += verdict_markdown + "\n"
-    isolation_markdown = render_isolation_section(report)
-    if isolation_markdown:
-        markdown += isolation_markdown + "\n"
-    markdown += render_sections(report["cases"])
-    if report["suite"] == "otel-smoke":
+    # v3 渲染收缩：不再前置独立判定/环境节；判定结论行在结果汇总、遗留资
+    # 源明细追加在结果详情末尾，二级标题恒为结果汇总/结果详情/重试记录
+    # （render_sections 内部按 report 有无判定输入取舍）。
+    markdown += render_sections(report["cases"], report)
+    if report["suite"] == "otel-e2e":
         markdown += "\n说明：Provider 500 用例的 PASS 表示预期错误已正确记录。\n"
     for case in report["cases"]:
         if "disconnect_probe" in case:
@@ -608,9 +591,10 @@ def main():
     directory, action, *args = sys.argv[1:]
     # aggregate 支持可选链接基准与套件名透传：经 staging 暂存发布时相对链接
     # 按终位目录重定位（mv 后可解析）；suite 透传真实入口名（D156）。
-    # verdict 输入：run.sh 先把判定 blob 写 staging/verdict.json 再调
+    # verdict 输入：run.sh 先把 v3 判定 blob 写 staging/verdict.json 再调
     # aggregate（两者随后一并原子 mv 发布），聚合入口消费该 blob 并经
-    # apply_verdict 挂到报告顶层（T17）；verdict.json 缺失时保持既有行为。
+    # apply_verdict 白名单平铺到报告顶层（T17）；verdict.json 缺失时保持
+    # 既有行为（只渲染用例统计，不虚构判定）。
     link_base = None
     suite = None
     if action == "aggregate":
@@ -650,7 +634,11 @@ def main():
     elif action == "init-evaluation":
         report = new_evaluation_report(args[0])
     elif action in ("missing", "suite-failure"):
-        report = {"run_id": args[0], "suite": "missing-report", "exit_code": int(args[3]),
+        # 兜底报告显式带 v3 schema（verdict 由父层判定统一承载，不在子报告
+        # 内自造结论）。
+        report = {"run_id": args[0], "suite": "missing-report",
+                  "schema_version": SCHEMA_VERSION,
+                  "exit_code": int(args[3]),
                   "cases": [{"category": args[1], "id": args[2], "name": args[2],
                              "result": "FAIL", "trace_id": None, "trace_url": None,
                              "reason": ("子测试未生成结果报告，详见运行日志" if action == "missing" else
@@ -722,7 +710,7 @@ def main():
                 case["trace_id"] = trace["traceId"]
                 if trace.get("session_id") and not case.get("session_id"):
                     case["session_id"] = [trace["session_id"]]
-                if report["suite"] == "otel-smoke" and case["id"] == "cancel":
+                if report["suite"] == "otel-e2e" and case["id"] == "cancel":
                     case["disconnect_probe"] = disconnect_probe_target(trace, report["run_id"])
             elif action == "pass":
                 case.update(result="PASS", reason="")

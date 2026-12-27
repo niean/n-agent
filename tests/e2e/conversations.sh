@@ -282,7 +282,7 @@ if [ "$MODE" = "replay" ]; then
   fi
 fi
 
-# ---- T12 编排模式契约收口：冻结清单 -> 执行 -> 结果记录与双层 verdict ----
+# ---- T12 编排模式契约收口：冻结清单 -> 执行 -> 结果记录与单层 verdict ----
 EXPECTED_REPORT_DIR=""
 if [ "$MODE" = "replay" ] && [ -n "${N_AGENT_E2E_EXPECTED_REPORT_DIR:-}" ]; then
   EXPECTED_REPORT_DIR="$N_AGENT_E2E_EXPECTED_REPORT_DIR"
@@ -320,7 +320,7 @@ PY
     || fail "conversations checklist freeze failed"
 fi
 
-finalize_child_contract() { # $1=runner_rc -> 双层判定收口后的最终退出码
+finalize_child_contract() { # $1=runner_rc -> 单层判定收口后的最终退出码
   # 收口函数自管错误处理（set +e）：判定未产出结果按 2 收口，不让 set -e
   # 把失败掩盖成 runner 退出码透传。
   set +e
@@ -397,7 +397,7 @@ PY
   verdict_blob="$(python3 "$SCRIPT_DIR/e2e_verdicts.py" evaluate \
     --checklist "$EXPECTED_REPORT_DIR/checklist.json" \
     --results "$EXPECTED_REPORT_DIR/results.json" \
-    --scope partial 2>/dev/null)"
+    2>/dev/null)"
   verdict_rc=$?
   if [ -n "$verdict_blob" ]; then
     printf '%s\n' "$verdict_blob" > "$EXPECTED_REPORT_DIR/suite-verdict.json"

@@ -681,10 +681,11 @@ class TestJudgeModelProviderPage:
                       "provider_base_url_host", "default_provider_missing"):
             assert label in content, f"供给精简区缺少字段/文案: {label}"
 
-    def test_create_form_prefers_effective_model(self) -> None:
-        """创建表单预填优先有效供给模型 effective_model；无供给留空。"""
+    def test_create_form_never_binds_model(self) -> None:
+        """模型页展示生效模型，评估器表单不允许绑定模型。"""
         js = _code_lines("evaluation.js")
         assert "effective_model" in js
+        assert "payload.judge_model" not in js
         assert "default_model" not in js, "旧投影字段 default_model 不得再消费"
 
 

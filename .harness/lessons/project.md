@@ -1,4 +1,4 @@
-<!-- SUMMARY: N-Agent 开发中的经验教训，AI自主维护。近期主题：评估器升版同步扩展历史消费版本集合、读时校验按版本判等会追溯作废历史数据（P110）、评估视图上线前必须验证目标类型生产环存在（P099）、会话来源推断覆盖预创建入口（P098）、评分生产路径的会话身份传递与冻结证据恢复（P097）、空态/加载/错误辅助文字字号须在共享状态类显式声明 token，禁止依赖 body 继承（P094）、bind-mount 配置的容器不随文件更新重载（collector 配置漂移致评估投影缺失，P093）、E2E会话清理与真实Run身份/进程中断（P091）、OpenAI缓存写已知零与命中率Counter准入漂移（P090）、观测脱敏正则回溯阻塞事件循环与 multipart 文件隔离（P086）、Collector Link属性白名单与分支副本隔离（P087）、实例指标增量验收（P088）、工具循环内回合记忆快照保留、记忆工具可见性与执行权限共享会话选择、文件项目名与 adapter 名区分、mem0 正常云端延迟超过短等待预算、过程消息按 tool_calls 结构过滤且保留模型上下文、共享观测迁移与Pyroscope有效保留策略、unknown 日志治理（固定模板审计、空上下文占位降噪）、加载态重建 select options 被浏览器 value 回落语义吞掉选中值（Node 桩须模拟浏览器 value 语义）、E2E 清理 RUNNING 任务的三层叠加失效（CLI cancel 进程边界、.task.status 响应包装、容器重启孤儿 900s 租约）、派生资源的级联删除与中断恢复对称覆盖（task-{uuid5} 会话泄漏、cli intent 窗口）、级联删除领域异常路由映射、acp SDK spawn env 白名单 scrub 与子进程配置透传、会话开关 create/send 两段式生效时机、SSE 断连的 GeneratorExit/CancelledError 双路径与 detach 语义、跨层契约漂移与前端实测、夹具与真实产物的形态差、退出码契约与提交后失败的阶段划界、宿主 TUN 断流与 Docker 构建排障、OTel span 生命周期与 SDK 真实 API 参数陷阱（start_span+use_span/bucket kwargs/remote_write_queue）、敏感属性前缀过滤被命名空间搭车（枚举键白名单+全出口哨兵）、全局 Provider 重复 configure 泄漏（发布缓存+幂等 shutdown）、单一动作跨多份存储的语义对齐与 usage 对账自愈 fail-fast（P085） -->
+<!-- SUMMARY: N-Agent 开发中的经验教训，AI自主维护。近期主题：评估链大面积失败先排查环境级联（P114）、报告渲染扩展必须严格以 PROJECT.md 展示约定为边界（P113）、评估器升版同步扩展历史消费版本集合、读时校验按版本判等会追溯作废历史数据（P110）、评估视图上线前必须验证目标类型生产环存在（P099）、会话来源推断覆盖预创建入口（P098）、评分生产路径的会话身份传递与冻结证据恢复（P097）、空态/加载/错误辅助文字字号须在共享状态类显式声明 token，禁止依赖 body 继承（P094）、bind-mount 配置的容器不随文件更新重载（collector 配置漂移致评估投影缺失，P093）、E2E会话清理与真实Run身份/进程中断（P091）、OpenAI缓存写已知零与命中率Counter准入漂移（P090）、观测脱敏正则回溯阻塞事件循环与 multipart 文件隔离（P086）、Collector Link属性白名单与分支副本隔离（P087）、实例指标增量验收（P088）、工具循环内回合记忆快照保留、记忆工具可见性与执行权限共享会话选择、文件项目名与 adapter 名区分、mem0 正常云端延迟超过短等待预算、过程消息按 tool_calls 结构过滤且保留模型上下文、共享观测迁移与Pyroscope有效保留策略、unknown 日志治理（固定模板审计、空上下文占位降噪）、加载态重建 select options 被浏览器 value 回落语义吞掉选中值（Node 桩须模拟浏览器 value 语义）、E2E 清理 RUNNING 任务的三层叠加失效（CLI cancel 进程边界、.task.status 响应包装、容器重启孤儿 900s 租约）、派生资源的级联删除与中断恢复对称覆盖（task-{uuid5} 会话泄漏、cli intent 窗口）、级联删除领域异常路由映射、acp SDK spawn env 白名单 scrub 与子进程配置透传、会话开关 create/send 两段式生效时机、SSE 断连的 GeneratorExit/CancelledError 双路径与 detach 语义、跨层契约漂移与前端实测、夹具与真实产物的形态差、退出码契约与提交后失败的阶段划界、宿主 TUN 断流与 Docker 构建排障、OTel span 生命周期与 SDK 真实 API 参数陷阱（start_span+use_span/bucket kwargs/remote_write_queue）、敏感属性前缀过滤被命名空间搭车（枚举键白名单+全出口哨兵）、全局 Provider 重复 configure 泄漏（发布缓存+幂等 shutdown）、单一动作跨多份存储的语义对齐与 usage 对账自愈 fail-fast（P085） -->
 # 项目教训
 
 ### P094: 辅助文字字号必须在共享类显式声明，禁止依赖继承
@@ -78,7 +78,7 @@
 ### P073: E2E 功能通过不能代替逐消息 Trace 现场验收
 
 - 现象：12 个真实会话用例功能通过，最终报告却都没有 Trace；Tempo 实际存在相关记录。
-- 根因：会话 runner 未接入仅供 OTel smoke 使用的 Trace 报告链路，退出码只验证业务结果；Task 的执行会话还可能复用 origin 或由 uuid5 派生，不能只查持久化 execution_session_id。
+- 根因：会话 runner 未接入仅供 OTel E2E 使用的 Trace 报告链路，退出码只验证业务结果；Task 的执行会话还可能复用 origin 或由 uuid5 派生，不能只查持久化 execution_session_id。
 - 教训：Trace 报告必须逐消息/尝试，在清理前按真实会话、来源、时间窗口回读后端详情并保存；同会话 Task 须核对 Task ID 与全部 Run ID 的结束根 Span，不能互借 Trace 或看到第一轮就成功。开启 OTel 时缺失现场必须影响验收，纯管理检查则明确不产生对话 Trace 的原因。
 - 来源：2026-10-31 修复 E2E Trace 报告，conversations_runner.py / trace_report.py / result_report.py。
 
@@ -981,3 +981,24 @@ AI 自主维护，人工可通过提示或建议触发新增/修正。
 - 根因：绕开了 manifest 唯一删除权威约定，改用标题模式匹配兜底删除；"标准:"前缀是用户标准验收会话的命名，不是 E2E 数据集会话的命名，前缀+标题的组合条件与"历史 E2E 残留"的真实边界不重合。
 - 教训：会话删除只走 conversations.sh --cleanup-only / manifest 权威入口（e2e- 前缀逻辑隔离 + sha256 误删守卫）；任何清理脚本删除非 e2e- 前缀的真实产品会话前，必须逐个人工确认清单；harness_tmp 一次性脚本的删除动作要在运行日志中留下完整 id 清单供回溯。
 - 来源：2026-12-20 标准会话误删事件（用户于 22:40 发现）。
+
+### P112: 修订分组的混合判定以有值运行为界，静态合同要锁函数体级语义
+
+- 现象：会话评分列表中带任务终态评估的会话综合分显示"未评分（覆盖率未知）"加修订分组备注行，而该会话实际有 v1 评分 1.0。
+- 根因：两处叠加——后端 _session_composite 按全部样本输入行归属修订，无值运行（evidence_missing 跳过）也进 distinct，幽灵修订分组把有值会话误判为混合修订，顶层 unscored 且不带 total_runs；前端 compositeScoreCell 的 isSession 分支在列表渲染修订分组备注，与同一提交合同测试"列表保持精简"的文档意图相悖，而测试只锁调用点形态（showNotices），未锁函数体渲染路径。
+- 教训：修订分组只描述实际产出分值的归属，无值运行不构成分组证据，混合判定以有值修订为界；静态合同测试声明渲染边界时必须断言函数体级语义（如 helper 在函数体内的调用次数），不能只锁调用点参数形态。
+- 来源：2026-12-27 会话"用task 调研博客网站"综合分备注排查修复。
+
+### P113: 报告渲染新增展示内容必须严格以 PROJECT.md 展示约定为边界
+
+- 现象：result.md 结果汇总出现多行判定结论块（依赖清单、必需缺失、槽位计数、覆盖、宏平均）与"### 检查明细"节，用户驳回并要求回退。
+- 根因：判定单层化改造时超出 PROJECT.md "E2E 结果展示约定"自行扩展渲染内容——约定只定义单一判定结论块（判定 + 必需/通过/失败/阻断计数一行），检查/失败原因明细的权威载体是终端输出与 report.json，result.md 从未被授权承载。
+- 教训：给约定产物（result.md 等）新增任何展示元素前，先核对 PROJECT.md 对应展示约定的逐字边界；约定未定义的展示内容默认不进产物，扩展必须先修订约定再实现；渲染边界用测试负向断言锁死（扩展行与明细节 not in markdown）。
+- 来源：2026-12-28 会话"E2E 结果展示约定回退"（result_report.py 检查明细/扩展判定行移除）。
+
+### P114: E2E 评估链大面积失败先排查环境级联，再怀疑代码回归
+
+- 现象：评估 E2E recon 链同时出现 Langfuse Score 500/422、Loki 事件缺失、窗口 Gauge 缺失、kb-isolated-recall TimeoutError 等多域失败；部分失败随运行轮次漂移。
+- 根因：环境级联故障单点扩散——Docker VM 磁盘 100% 满（MinIO blob 写失败→Langfuse Score 500）→ 清理镜像后重建撞上宿主 TUN 代理 fake-IP 劫持 aliyun apt（404）→ 观测栈三组件各自带病（collector bind-mount 配置漂移管线拥塞、Prometheus TSDB compaction 磁盘满后僵死 19 小时、ClickHouse 内存超限致 scores 查询 422）。另外 kb-isolated-recall 的 routing 阻断与超时是 N-KB 侧既有契约缺口（响应未回带 routed_index_id，D173），自 2026-12-23 起从未通过，与磁盘/内存故障无关。
+- 教训：评估链多域同时失败时按"磁盘空间 → 镜像源可达性 → collector/prometheus/clickhouse 健康度"顺序排查环境，逐组件容器内探针实证后再看代码；每个组件的病是独立的（bind-mount 漂移要重启容器、TSDB 僵死要重启、内存超限要重启），修好一个不等于全链恢复；历史报告的检查结论要按时间线对比归因（检查从未通过 = 既有缺口，检查曾通过后失败 = 回归或环境劣化）。
+- 来源：2026-12-29 会话"E2E 评估 2 用例持续失败修复"（recon 链环境级联排查）。

@@ -171,7 +171,7 @@ async def test_register_preset_conflict_appends_after_max_suffix(store):
         replace(v6, judge_params={"temperature": 0}, material_hash={})
     )
     await service.register_definition(
-        replace(v6, version="v8", judge_model="judge-other")
+        replace(v6, version="v8", timeout_seconds=v6.timeout_seconds + 1)
     )
     await service.register_preset_definitions("judge-model")
     candidates = [
@@ -185,8 +185,8 @@ async def test_register_preset_conflict_appends_after_max_suffix(store):
     assert v9["definition"]["material_hash"] == dict(v6.material_hash)
 
 
-async def test_register_preset_judge_change_derives_from_v6(store):
-    # 更换 Judge：v1-v5 豁免不派生，新版从 v6 派生
+async def test_register_preset_judge_change_keeps_v6(store):
+    # 更换 Judge 保留 v6 评分规则
     service = make_service(store)
     await service.register_preset_definitions("judge-original")
     await service.register_preset_definitions("judge-new")
@@ -195,13 +195,13 @@ async def test_register_preset_judge_change_derives_from_v6(store):
         for row in await store.list_definitions(target_kind="agent_run")
         if row["definition_id"] == "agent.answer_relevance"
     ]
-    assert {row["version"] for row in candidates} == {"v1", "v2", "v3", "v4", "v5", "v6", "v7"}
-    v7 = await store.get_definition("agent.answer_relevance", "v7")
-    assert v7["definition"]["judge_model"] == "judge-new"
-    assert v7["definition"]["judge_params"]["rubric"] == ANSWER_RELEVANCE_V6_RUBRIC
-    assert v7["definition"]["judge_params"]["vision_policy"] == VISION_POLICY_SAME_TURN_IMAGES_V1
+    assert {row["version"] for row in candidates} == {"v1", "v2", "v3", "v4", "v5", "v6"}
+    v6 = await store.get_definition("agent.answer_relevance", "v6")
+    assert v6["definition"]["judge_model"] is None
+    assert v6["definition"]["judge_params"]["rubric"] == ANSWER_RELEVANCE_V6_RUBRIC
+    assert v6["definition"]["judge_params"]["vision_policy"] == VISION_POLICY_SAME_TURN_IMAGES_V1
     presets = _answer_relevance_presets()
-    assert v7["definition"]["material_hash"] == dict(presets["v6"].material_hash)
+    assert v6["definition"]["material_hash"] == dict(presets["v6"].material_hash)
 
 
 async def test_register_preset_v2_conflict_is_exempt(store):

@@ -78,14 +78,6 @@
     results: 0, 'session-scores': 0, 'run-scores': 0,
     review: 0, annotations: 0, judgeModel: 0,
   };
-  // Judge 供给共享缓存（plan-261116 T6）：providers 为 Provider 注册表
-  // 列表快照（模型页 GET /chat/providers 刷新），projection 为 GET
-  // /judge-model 投影快照，configVersion 为下一次 CAS 的 expected_version
-  //（GET config_version 起步，PATCH 响应 version 跟进）；usedModels 由
-  // 评估器列表合并（method=llm_judge 且 judge_model 非空，全串去重），
-  // 供建表单 datalist。声明见下方"模型页"章节（TDZ 安全：仅运行时访问）。
-  // datalist id 跨弹窗唯一序号
-  let judgeModelListSeq = 0;
   // 当前待复核筛选状态（reason + threshold；跨渲染保留用户选择）
   let reviewReason = 'low_score';
   let reviewThreshold = '0.5';
@@ -1974,7 +1966,7 @@
     results: defaultResultsFilters(),
     'experiment-results': { ...defaultResultsFilters(), experiment_id: '' },
     'session-scores': {
-      created_from: '', created_to: '', session_id: '', score_filter: '',
+      created_from: '', created_to: '', session_id: '', score_filter: '', traffic: '',
     },
     'run-scores': { ...defaultResultsFilters(), score_filter: '' },
   };
@@ -2492,6 +2484,15 @@
     return link;
   }
 
+  function scoredSessionCell(item, sessionTitles) {
+    const session = resultSessionCell(item, sessionTitles);
+    if (!item.is_e2e) return session;
+    const cell = el('span');
+    cell.append(el('span', 'badge', 'E2E'),
+      typeof session === 'string' ? el('span', '', session) : session);
+    return cell;
+  }
+
   function resultExperimentCell(experimentId) {
     if (!experimentId) return '—';
     const link = experimentResultsLink(experimentId);
@@ -2504,9 +2505,10 @@
   // 展开会话键集再保留运行专用键。同一键集同时驱动请求构造与空态判定，
   // 日期专用逻辑仍只处理日期
   const SCORE_DATE_FILTERS = ['created_from', 'created_to'];
-  const SESSION_SCORES_FILTER_KEYS = [...SCORE_DATE_FILTERS, 'session_id', 'score_filter'];
+  const COMMON_SCORE_FILTER_KEYS = [...SCORE_DATE_FILTERS, 'session_id', 'score_filter'];
+  const SESSION_SCORES_FILTER_KEYS = [...COMMON_SCORE_FILTER_KEYS, 'traffic'];
   const RUN_SCORES_FILTER_KEYS = [
-    ...SESSION_SCORES_FILTER_KEYS, 'definition_id', 'definition_version', 'provenance', 'status',
+    ...COMMON_SCORE_FILTER_KEYS, 'definition_id', 'definition_version', 'provenance', 'status',
   ];
 
   const SCORE_METRIC_LABELS = {
@@ -2598,10 +2600,8 @@
         ? '已评分 ' + score.scored_runs + '/' + score.total_runs
         : '覆盖率未知';
       cell.appendChild(document.createTextNode('（' + coverage + '）'));
-      // 混合修订会话顶层不合并：分组详情是唯一内容，随单元格展示
-      if (Array.isArray(score.revision_groups)) {
-        cell.appendChild(compositeRevisionDetail(score));
-      }
+      // 混合修订会话的修订分组详情只在详情路径展示（plan-261222 T5 合同：
+      // 列表保持精简，列表行不渲染原因与分组）
     }
     if (showNotices && score) {
       cell.appendChild(compositeRevisionDetail(score));
@@ -2680,7 +2680,18 @@
       reload();
     });
     filterRow.appendChild(filterControl('评分筛选', scoreFilterSelect));
-    if (!isSession) {
+    if (isSession) {
+      const trafficSelect = searchSelectControl('results_traffic', [
+        ['', '全部流量'],
+        ['production', '生产'],
+        ['e2e', 'E2E'],
+      ], filters.traffic, (value) => {
+        filters.traffic = value;
+        resetResultsPaging();
+        reload();
+      });
+      filterRow.appendChild(filterControl('流量', trafficSelect));
+    } else {
       const defIdInput = document.createElement('input');
       defIdInput.name = 'results_definition_id';
       defIdInput.value = filters.definition_id;
@@ -2806,7 +2817,7 @@
     const scoreHeader = { label: '综合分', tip: (isSession ? sessionTip : runTip) + weights };
     if (isSession) {
       const rows = items.map((item) => [
-        resultSessionCell(item, sessionTitles),
+        scoredSessionCell(item, sessionTitles),
         compositeScoreCell(item.composite, { isSession: true }),
         sessionFeedbackCell(item.human_feedback),
         formatTime(item.last_created_at),
@@ -3466,9 +3477,6 @@
     dataBody.textContent = '';
 
     const items = Array.isArray(data.items) ? data.items : [];
-    // 评估器列表兼作 Judge 模型候选来源：llm_judge 定义的非空 judge_model
-    // 全串去重合并进共享缓存，供建表单 datalist（过滤/分页只增不减）
-    mergeJudgeSupplyModels(items);
     const evaluatorNextCursor = data.next_cursor ? String(data.next_cursor) : '';
     // pager 先于空态构建：第 2+ 页空响应仍保留上一页出口
     const evaluatorPager = pagerBar({
@@ -3633,7 +3641,7 @@
     kv.appendChild(kvRow('方向', definition.direction));
     kv.appendChild(kvRow('必填字段', (definition.required_fields || []).join(', ')));
     if (definition.method === 'llm_judge') {
-      kv.appendChild(kvRow('Judge 模型', definition.judge_model));
+      kv.appendChild(kvRow('Judge 模型', '执行时跟随评估模型配置'));
       kv.appendChild(kvRow('Judge 参数',
         definition.judge_params ? JSON.stringify(definition.judge_params) : ''));
     }
@@ -3693,48 +3701,6 @@
       return;
     }
 
-    // Judge 模型候选/有效供给模型（plan-261116 T6）：每次打开弹窗都刷新
-    // GET 投影（不要求先访问模型页）；失败仅提示并保留手输，不阻塞表单。
-    // per-modal 状态：touched（用户触碰过输入）/defaultApplied（异步默认
-    // 只回填一次）/draft（方法切换重建时保留已编辑草稿）。
-    let judgeModelTouched = false;
-    let judgeModelDefaultApplied = false;
-    let judgeModelDraft = source && source.method === 'llm_judge'
-      ? String(source.judge_model || '') : '';
-    const judgeModelListId = 'judge-model-options-' + (++judgeModelListSeq);
-    const applyJudgeModelDefault = () => {
-      // source（复制）冻结值永远优先，异步默认不覆盖；触碰过/已回填/弹窗已关/
-      // 已离开评估页/方法不是 llm_judge/无有效供给均不回填（无供给留空，
-      // 提交省略 judge_model 由后端归一为 None）
-      if (source || judgeModelTouched || judgeModelDefaultApplied) return;
-      if (openBackdrop !== frame.backdrop) return;
-      if (requestToken !== renderToken) return;
-      if (methodSelect.value !== 'llm_judge' || !judgeModelInput) return;
-      const projection = judgeSupply.projection;
-      const model = String((projection && projection.effective_model) || '');
-      if (!model) return;
-      judgeModelInput.value = model;
-      judgeModelDraft = model;
-      judgeModelDefaultApplied = true;
-    };
-    api.evaluations.getJudgeModel().then((projection) => {
-      if (requestToken !== renderToken) return;
-      judgeSupply.projection = projection || null;
-      if (projection && typeof projection.config_version === 'number') {
-        judgeSupply.configVersion = projection.config_version;
-      }
-      // 冷缓存缺口：表单已打开且 judge 字段在位时同步重建 datalist，
-      // 使异步回填的供给候选与预填值同批可见（方法切走时不重建，
-      // 切回时 rebuildDynamic 已按新缓存构建）
-      if (openBackdrop === frame.backdrop && judgeModelInput && judgeModelDatalist) {
-        fillJudgeModelDatalist(judgeModelDatalist);
-      }
-      applyJudgeModelDefault();
-    }).catch(() => {
-      if (requestToken !== renderToken) return;
-      alertMessage('默认评估模型候选加载失败，可手动输入 Judge 模型');
-    });
-
     const definitionIdInput = document.createElement('input');
     definitionIdInput.name = 'definition_id';
     definitionIdInput.value = source ? String(source.definition_id || '') : '';
@@ -3755,8 +3721,6 @@
     let metricControl = null;
     let outputTypeSelect = null;
     let targetGroup = null;
-    let judgeModelInput = null;
-    let judgeModelDatalist = null;
     let rubricInput = null;
     let temperatureInput = null;
     // 已选目标成员：复制场景回填来源定义的合法成员（标量兼容归一为数组），
@@ -3867,22 +3831,7 @@
       });
       fieldRow(dynamic, '目标类型', targetGroup);
       if (method === 'llm_judge') {
-        judgeModelInput = document.createElement('input');
-        judgeModelInput.name = 'judge_model';
-        // 方法切走再切回保留已编辑草稿；datalist 候选 = 默认 Provider model
-        // + env 基线模型 + 已加载 llm_judge 定义 judge_model（全串去重），
-        // 经 input[list] 关联
-        judgeModelInput.value = judgeModelDraft;
-        judgeModelInput.setAttribute('list', judgeModelListId);
-        judgeModelInput.addEventListener('input', () => {
-          judgeModelTouched = true;
-          judgeModelDraft = judgeModelInput.value;
-        });
-        fieldRow(dynamic, 'Judge 模型', judgeModelInput);
-        judgeModelDatalist = document.createElement('datalist');
-        judgeModelDatalist.setAttribute('id', judgeModelListId);
-        fillJudgeModelDatalist(judgeModelDatalist);
-        dynamic.appendChild(judgeModelDatalist);
+        dynamic.appendChild(el('div', 'help-text', 'Judge 模型跟随「评估器 → 模型」配置，切换后下次评估生效。'));
         rubricInput = document.createElement('textarea');
         rubricInput.name = 'rubric';
         rubricInput.value = source && source.method === 'llm_judge' && source.judge_params
@@ -3895,8 +3844,6 @@
           ? String(source.judge_params.temperature) : '';
         fieldRow(dynamic, '采样温度 temperature（可选，0-2）', temperatureInput);
       } else {
-        judgeModelInput = null;
-        judgeModelDatalist = null;
         rubricInput = null;
         temperatureInput = null;
       }
@@ -3908,8 +3855,6 @@
     form.appendChild(dynamic);
     methodSelect.addEventListener('change', () => {
       rebuildDynamic();
-      // 切回 llm_judge 时热缓存即时预填（backdrop 已挂载，守卫放行）
-      applyJudgeModelDefault();
     });
     rebuildDynamic();
     form.appendChild(errorLine);
@@ -3917,9 +3862,6 @@
     const submit = actions.querySelector('button[type="submit"]');
     showBackdrop(frame.backdrop);
     frame.closeBtn.addEventListener('click', () => closeBackdrop(frame.backdrop));
-    // 热缓存即时预填：rebuildDynamic 内不调 applyJudgeModelDefault（彼时
-    // backdrop 未挂载会被守卫拒绝），弹窗打开后补一次
-    applyJudgeModelDefault();
 
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -3954,26 +3896,6 @@
         output_type: String(outputTypeSelect.value || ''),
       };
       if (payload.method === 'llm_judge') {
-        // T6：空输入不再强制拦截——未触碰且无有效供给（或显式清空）时
-        // 省略 judge_model 字段提交，后端归一为 None（跟随默认供给）；
-        // 显式输入仍严格校验：原始值不 trim 直接提交（服务端权威校验），
-        // 客户端只拦截首尾空白/控制字符/>200 码点（按 Array.from 码点计数）
-        const rawJudgeModel = judgeModelInput ? String(judgeModelInput.value) : '';
-        if (rawJudgeModel !== '') {
-          const judgeModelCodepoints = Array.from(rawJudgeModel);
-          const hasJudgeModelControlChar = judgeModelCodepoints.some((ch) => {
-            const cp = ch.codePointAt(0);
-            return cp <= 0x001f || (cp >= 0x007f && cp <= 0x009f);
-          });
-          if (rawJudgeModel !== rawJudgeModel.trim() || hasJudgeModelControlChar
-              || judgeModelCodepoints.length > 200) {
-            errorLine.textContent = 'Judge 模型不得含首尾空白或控制字符，'
-              + '且不超过 200 字符';
-            errorLine.hidden = false;
-            return;
-          }
-          payload.judge_model = rawJudgeModel;
-        }
         const judgeParams = {};
         const rubric = rubricInput ? rubricInput.value.trim() : '';
         if (rubric) judgeParams.rubric = rubric;
@@ -4028,53 +3950,11 @@
   // Judge 供给共享缓存（plan-261116 T6）：providers 为 Provider 注册表
   // 列表快照，projection 为 GET /judge-model 投影快照，configVersion 为
   // 下一次 CAS 的 expected_version（GET config_version 起步，PATCH 响应
-  // version 跟进）；usedModels 由评估器列表合并（method=llm_judge 且
-  // judge_model 非空，全串去重），供建表单 datalist。
-  const judgeSupply = { providers: [], projection: null, configVersion: null, usedModels: [] };
+  // version 跟进）。
+  const judgeSupply = { providers: [], projection: null, configVersion: null };
   // Provider 列表 slice 分页页码（组件 2）：快照即 judgeSupply.providers，
   // 进入/刷新/CRUD 成功由 renderJudgeModel 统一回第 1 页，翻页只改本状态。
   let judgeSupplyProviderPageIndex = 0;
-
-  function mergeJudgeSupplyModels(items) {
-    const models = judgeSupply.usedModels.slice();
-    (Array.isArray(items) ? items : []).forEach((item) => {
-      if (!item || item.method !== 'llm_judge') return;
-      const model = String(item.judge_model || '');
-      if (model && !models.includes(model)) models.push(model);
-    });
-    judgeSupply.usedModels = models;
-  }
-
-  // 填充 datalist 选项（textContent 渲染）；调用方负责节点创建/挂载，
-  // 可重复调用以同步重建（异步投影回填后的冷缓存缺口修复）
-  function fillJudgeModelDatalist(datalist) {
-    datalist.textContent = '';
-    judgeModelCandidateValues().forEach((model) => {
-      const option = document.createElement('option');
-      option.value = model;
-      option.textContent = model;
-      datalist.appendChild(option);
-    });
-    return datalist;
-  }
-
-  // datalist 候选（plan-261116 T6）：默认 Provider model + env 基线模型 +
-  // 已加载 llm_judge 定义 judge_model（全串去重；textContent 渲染，
-  // 特殊字符天然安全）
-  function judgeModelCandidateValues() {
-    const projection = judgeSupply.projection || {};
-    const values = [];
-    [projection.default_provider_model, projection.env_baseline_model]
-      .forEach((model) => {
-        const value = String(model || '');
-        if (value && !values.includes(value)) values.push(value);
-      });
-    judgeSupply.usedModels.forEach((model) => {
-      const value = String(model || '');
-      if (value && !values.includes(value)) values.push(value);
-    });
-    return values;
-  }
 
   // Provider 行操作列：编辑 + 删除（"设为评估默认"入口移至编辑 modal 勾选项）。
   // is_active 行删除禁用（Agent 启用中的 Provider 不可删，后端 ProviderInUse

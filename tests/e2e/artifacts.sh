@@ -969,20 +969,20 @@ PYEOF
 ) || suite_rc=$?
 
 # 子套件契约收口（T12）：report.json（exit_code 与实际退出码一致，绑定校验）
-# + results.json + 双层 verdict（scope=partial，直跑未覆盖整期 delivery 判
-# NOT_EVALUATED）；退出码契约 0=PASS、3=BLOCKED、2=FAIL/判定错误。
+# + results.json + suite-verdict.json（v3 单层判定，schema 与报告契约同版）；
+# 退出码契约 0=PASS、3=BLOCKED、2=FAIL/判定错误。
 verdict=PASS
 [ "$suite_rc" -eq 0 ] || verdict=FAIL
 # report.json 直接落盘：套件名必须为 artifacts（run.sh 子报告绑定校验按
 # 登记套件名核对；管理检查不产生对话 Trace，单用例制品行）
-printf '{"run_id":"%s","suite":"artifacts","schema_version":2,"exit_code":%s,"cases":[{"category":"制品","id":"artifacts-workbench","name":"Artifact 制品工作台","result":"%s","trace_id":null,"trace_url":null,"reason":"管理接口与文件/配置检查不产生对话 Trace"}]}\n' \
+printf '{"run_id":"%s","suite":"artifacts","schema_version":3,"exit_code":%s,"cases":[{"category":"制品","id":"artifacts-workbench","name":"Artifact 制品工作台","result":"%s","trace_id":null,"trace_url":null,"reason":"管理接口与文件/配置检查不产生对话 Trace"}]}\n' \
   "$REPORT_RUN_ID" "$suite_rc" "$verdict" > "$REPORT_DIR/report.json" \
   || { echo "FAIL: artifacts report write failed" >&2; exit 2; }
 printf '[{"parent_run_id":"%s","run_id":"%s","check_id":"artifacts-workbench","case_id":"artifacts-workbench","attempt":1,"status":"%s","reason":"","exit_code":%s,"target":{}}]\n' \
   "$REPORT_RUN_ID" "$REPORT_RUN_ID" "$verdict" "$suite_rc" > "$REPORT_DIR/results.json"
 verdict_blob="$(python3 "$SCRIPT_DIR/e2e_verdicts.py" evaluate \
   --checklist "$REPORT_DIR/checklist.json" --results "$REPORT_DIR/results.json" \
-  --scope partial 2>/dev/null)"
+  2>/dev/null)"
 verdict_rc=$?
 if [ -n "$verdict_blob" ]; then
   printf '%s\n' "$verdict_blob" > "$REPORT_DIR/suite-verdict.json"

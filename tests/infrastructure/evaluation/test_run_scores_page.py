@@ -1241,7 +1241,7 @@ def _frozen_session_scores_token(fp: str, cur, snap: str = _SNAP) -> str:
 
 
 _SESSION_PAGE_ITEM_KEYS = {
-    "target_service", "session_id", "last_created_at", "human_feedback",
+    "target_service", "session_id", "last_created_at", "human_feedback", "is_e2e",
 }
 
 

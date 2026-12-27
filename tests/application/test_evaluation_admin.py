@@ -69,7 +69,7 @@ def judge_payload(**overrides):
         "target_kind": "agent_run",
         "method": "llm_judge",
         "output_type": "number",
-        "judge_model": "judge-model-a",
+        "judge_model": None,
         "judge_params": {"temperature": 0},
         "required_fields": ["request", "answer"],
     }
@@ -374,7 +374,7 @@ class TestCreateDefinition:
         assert getattr(exc.value, "code", None) == "unsupported_capability"
         # 合法创建
         outcome = await admin.create_definition(judge_payload())
-        assert outcome["definition"]["judge_model"] == "judge-model-a"
+        assert outcome["definition"]["judge_model"] is None
 
     async def test_judge_params_boundaries(self, admin):
         # temperature=2 为合法上界
@@ -974,7 +974,7 @@ class TestGetDefinitionDetail:
             "agent.answer_relevance", "v1"
         )
         definition = detail["definition"]
-        assert definition["judge_model"] == "judge-model-a"
+        assert definition["judge_model"] is None
         assert definition["judge_params"] == {"temperature": 0}
         assert definition["required_fields"] == ["request", "answer"]
         assert detail["usage"]["online_enabled"] is True
@@ -1151,14 +1151,11 @@ class TestSetDefinitionUsage:
 
 
 # ---------------------------------------------------------------------------
-# T5: llm_judge judge_model 新写入口校验（validate_model_name_string 单一来源）
+# 新定义禁止绑定模型，旧定义保留原始记录。
 # ---------------------------------------------------------------------------
 
 
 class TestLlmJudgeModelNameValidation:
-    """judge_model 只在新写入口（create_definition）校验：非空字符串、
-    <=200 codepoints、无控制字符、无首尾空白；历史/冻结定义加载不重新
-    校验（load 路径不因规则收紧而破裂）。"""
 
     @pytest.mark.parametrize(
         "bad",
@@ -1193,16 +1190,12 @@ class TestLlmJudgeModelNameValidation:
         omitted = await admin.create_definition(payload)
         assert omitted["definition"]["judge_model"] is None
 
-    async def test_valid_judge_model_unchanged_behavior(self, admin) -> None:
-        outcome = await admin.create_definition(
-            judge_payload(judge_model="judge-model.v2-x")
-        )
-        # 原值保留：不静默 trim、不改写
-        assert outcome["definition"]["judge_model"] == "judge-model.v2-x"
+    async def test_explicit_judge_model_rejected(self, admin) -> None:
+        with pytest.raises(EvaluationValidationError, match="judge_model"):
+            await admin.create_definition(judge_payload(judge_model="judge-model.v2-x"))
 
     async def test_material_independent_of_default_config(self, admin) -> None:
-        """默认模型配置变化不影响定义材料：judge_model 由载荷锁定，
-        material_hash 只含 rubric，两版本同材料 -> 同 hash。"""
+        """模型不参与新定义的材料摘要。"""
         first = await admin.create_definition(
             judge_payload(
                 judge_params={"temperature": 0, "rubric": "same rubric"}
@@ -1246,7 +1239,10 @@ class TestLlmJudgeModelNameValidation:
             budget=None,
             ci_admissible=False,
         )
-        await admin._evaluation_service.register_definition(legacy)
+        from app.application.evaluation_service import definition_to_mapping
+
+        await admin._store.save_definition(definition_to_mapping(legacy))
+        await _enable_usage(admin._store, legacy.definition_id, legacy.version)
         listed = await admin.list_definitions(method="llm_judge")
         assert any(
             item["definition_id"] == "legacy.judge"

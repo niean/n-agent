@@ -49,7 +49,7 @@ def policy_payload(**overrides):
         "target_kind": "agent_run",
         "method": "llm_judge",
         "output_type": "number",
-        "judge_model": "judge-model-a",
+        "judge_model": None,
         "judge_params": {
             "temperature": 0,
             "rubric": ANSWER_RELEVANCE_V3_RUBRIC,

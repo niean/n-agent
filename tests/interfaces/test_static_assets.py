@@ -2317,6 +2317,16 @@ def test_evaluation_score_revision_detail_contract():
     assert "compositeScoreCell(item.composite)," in body, (
         '列表综合分单元格必须保持精简（无 showNotices 详情载荷）'
     )
+    # 会话评分列表修复（20261227）：isSession 分支不得渲染修订分组备注行
+    # （"修订 v1.1：未评分…"等），compositeRevisionDetail 在 compositeScoreCell
+    # 函数体内仅允许经 showNotices 详情路径调用一次
+    fn_start = body.index('function compositeScoreCell(')
+    fn_end = body.index('async function renderOnlineScores', fn_start)
+    cell_body = body[fn_start:fn_end]
+    assert cell_body.count('compositeRevisionDetail') == 1, (
+        '综合分列表单元格不得渲染修订分组备注（compositeRevisionDetail '
+        '仅允许经 showNotices 详情路径调用一次）'
+    )
     # HTTP/UI 不重新计分：前端不判定修订默认值或改写 revision
     assert "SCORE_REVISION_DEFAULT" not in body, (
         '前端禁止携带修订默认值（计分仅发生在 domain/application）'

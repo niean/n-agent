@@ -1,14 +1,14 @@
 {
-  "declaration_digest": "406fe5189cddea2a668809817db12f7287acaf0984a2a2f57a063a0fdc86c4c1",
+  "declaration_digest": "094a25165663610f52d423b7ffd53cba76d8329ec6d4d18dc10885258582c34a",
   "description": "replay 正式门禁冻结样本身份声明（T23，spec 第 6 节修订）。本文件为冻结工件：更新须随代码评审。选样查询按声明 sample_id 精确选取并确定性排序，声明样本缺失或漂移时检查 FAIL，禁止全库扫描回退。",
   "frozen_samples": [
     {
-      "declared_at": "2026-12-25",
+      "declared_at": "2026-12-28",
       "metric_name": "agent.tool_contract",
-      "sample_id": "56510bde804e4ad989a54db3423a049d",
-      "session_anchor": "eval-e2e-recon-1-eval-e2e-1797822423-18552",
-      "snapshot_ref": "snapshots/6e7fb4eb77cb32c3004fc7fde64e974ecd9d66ecb95379ed757e2f6f5f5e6281.json",
-      "source": "2026-12-21 三元对账 recon-1 会话捕获样本（账本安装卷 locals/evaluations.db）",
+      "sample_id": "f8b9dc7741f14d9eb4242321aed5f633",
+      "session_anchor": "eval-e2e-recon-1-eval-e2e-1798471607-37385",
+      "snapshot_ref": "snapshots/3365e7b309150a4bb5cdb8cf41cdbca2c5a75b2c3d7d54de6219bdf12c5dc881.json",
+      "source": "2026-12-28 三元对账 recon-1 会话捕获样本（账本安装卷 locals/evaluations.db；运行 20261228-231812-5ab63a 按 N_AGENT_E2E_KEEP=1 保留会话与快照，锚点会话已完成且不在后续运行清理范围）",
       "subject_id_format": "<session_anchor>:<run_suffix>"
     }
   ],

@@ -1923,6 +1923,7 @@ def build_application_services(
                 return None
 
         evaluation_capture = EvaluationCaptureService(
+            e2e_session_source=evaluation_store.e2e_session_source,
             policy_provider=lambda: _evaluation_capture_policy(
                 evaluation_config_service
             ),
@@ -2832,6 +2833,7 @@ def build_application_services(
         evaluation_admin_service = EvaluationAdminService(
             evaluation_store,
             judge_ready=_evaluation_admin_judge_ready,
+            judge_state=_evaluation_judge_state,
             evaluation_service=evaluation_ledger_service,
         )
         evaluation_analytics_service = EvaluationAnalyticsService(evaluation_store)
@@ -4927,7 +4929,7 @@ async def evaluation_capture_runtime(services: ApplicationServices):
         yield
     finally:
         try:
-            await capture.queue.drain()
+            await capture.drain()
         finally:
             await capture.stop()
 
@@ -5061,18 +5063,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await (
                         ledger_service.register_session_feedback_helpful_definition()
                     )
-                    # T4：judge_model 传 env 基线模型（env 就绪时冻结进
-                    # 新预设 material）或 None（跟随组合根默认供给）——
-                    # None 也注册 llm_judge 预设（跟随默认供给，Provider
-                    # 就绪后即可执行），不再"env 未配置就没有 Judge 预设"
-                    preset_model = (
-                        services.settings.evaluation_judge_provider_model
-                        if _evaluation_judge_ready(services.settings)
-                        else None
-                    )
-                    await ledger_service.register_preset_definitions(
-                        preset_model
-                    )
+                    # 模型由每次评估解析，启动时只注册评分规则。
+                    await ledger_service.register_preset_definitions(None)
                 except Exception:
                     logger.exception(
                         "evaluation preset definitions register failed"

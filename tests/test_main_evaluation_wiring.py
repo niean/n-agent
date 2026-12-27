@@ -2451,12 +2451,30 @@ async def test_worker_provider_supply_roundtrip_with_budget(tmp_path: Path):
     assert len(transport.calls) == 1
 
     # 3) 重新设置 Provider：恢复成功
-    await set_reference(created.id, 2)
+    replacement = await services.provider_service.create_provider(
+        ProviderCreateInput(
+            name="replacement-judge",
+            base_url="https://replacement.example.com/v1",
+            model="replacement-model",
+            api_key="replacement-secret",
+        )
+    )
+    await set_reference(replacement.id, 2)
     job_4 = await submit_job()
     await services.evaluation_worker.run_once()
     row_4 = await run_until_terminal(job_4)
     assert row_4["status"] == "succeeded"
     assert len(transport.calls) == 2
+    first, second = transport.calls
+    assert json.loads(first.content)["model"] == "provider-judge-model"
+    assert json.loads(second.content)["model"] == "replacement-model"
+    assert second.url.host == "replacement.example.com"
+    assert second.headers["Authorization"] == "Bearer replacement-secret"
+    attempts = await store.list_attempts(job_4)
+    actual = next(a for a in attempts if a.get("ended_at"))
+    assert actual["judge_request"]["judge_model"] == "replacement-model"
+    # 响应模型与请求别名分开记录。
+    assert actual["judge_model"] == "provider-judge-model"
 
 
 def test_v9_reset_wiring_preserves_config_clears_history_and_replays_backfill(

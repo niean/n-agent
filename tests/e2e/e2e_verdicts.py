@@ -1,15 +1,14 @@
-"""双层判定与清单计数纯函数核心。
+"""单层判定与清单计数纯函数核心。
 
-输入冻结检查清单与逐检查结果记录，输出 delivery（本期交付）与 e2e（所选范围
-端到端）两层 verdict、两层计数、依赖清单与覆盖字段。判定规则（spec-261222
-第 8 节 / Data Model）：
+输入冻结检查清单与逐检查结果记录，输出单一 verdict、扁平计数、依赖清单与
+覆盖字段。判定规则（spec-261222 第 8 节 / Data Model）：
 
-- 任一实际失败（含检查失败、预期外跳过、同键异载荷冲突、安全/清理/报告故障）
-  优先 FAIL；无失败但必需项 SKIP(dependency_missing) 向上汇总为 BLOCKED；
-  直跑未覆盖整期 delivery_verdict=NOT_EVALUATED；PASS 要求清单非空、必需项
-  全部通过且无故障。每层必需总数 = 通过 + 失败 + 阻断 恒等。
-- 层参与：本期必跑项参与两层（layer=both）；已冻结延期项仅 e2e 层
-  （layer=e2e）；可选 profile 未选时不参与任一层；out_of_scope 完全排除。
+- 任一实际失败（含检查失败、预期外跳过、可选检查未通过、同键异载荷冲突、
+  安全/清理/报告故障、聚合覆盖保险丝）优先 FAIL；无失败但必需项
+  SKIP(dependency_missing) 向上汇总为 BLOCKED；PASS 要求必需项非空、
+  全部通过且无故障。必需总数 = 通过 + 失败 + 阻断 恒等。
+- 参与：out_of_scope 完全排除；可选 profile 未选时不参与；其余必需项与
+  延期必需项一律参与（v3 单层判定，不再区分交付/完整两层）。
 - 覆盖口径：应评指标覆盖 = 有效数值槽位 / 预声明必需数值槽位，0 为有效
   值，布尔/NaN/Infinity/数值域外无效，缺值/字符串无效，零分母返回 null；
   正式资格覆盖分子只含门禁合格来源（eligible）的有效值；负例与预期跳过
@@ -21,7 +20,7 @@
   （缺失/非布尔为资格声明缺失；false 为诚实证据——值在场但非门禁合格
   来源，正式资格覆盖分子排除它，T26 生产方收口裁定），任一声明指标缺
   有效数值证据的 PASS 记录判该检查失败；声明指标在本轮无任何有效数值
-  记录（覆盖死字段）时本层不得 PASS。
+  记录（覆盖死字段）时本轮不得 PASS。
 - 按冻结逻辑项左连接计数：缺行计失败；尝试不扩充分母，最终缺失计失败，
   最新尝试为最终状态；同键（父轮次、子轮次、检查、用例、尝试、目标）同载荷
   幂等只计一次，异载荷报冲突并判失败。
@@ -30,11 +29,10 @@
 CLI（薄封装，宿主执行）::
 
   python3 tests/e2e/e2e_verdicts.py evaluate --checklist ck.json --results res.json \
-      [--scope full|partial] [--faults faults.json]
+      [--faults faults.json]
   python3 tests/e2e/e2e_verdicts.py freeze --suite S --run-id R --items items.json
 
-退出码契约：0=两层 PASS（或直跑 e2e PASS 且 delivery=NOT_EVALUATED），
-3=存在 BLOCKED 且无 FAIL，2=其他未通过或用法/清单错误。
+退出码契约：0=PASS，3=存在 BLOCKED 且无 FAIL，2=其他未通过或用法/清单错误。
 """
 import argparse
 import hashlib
@@ -44,18 +42,11 @@ import os
 import sys
 
 # 与 result_report.SCHEMA_VERSION 双处维护（报告契约同版），变更时须同步。
-SCHEMA_VERSION = 2
-
-LAYER_DELIVERY = "delivery"
-LAYER_E2E = "e2e"
-LAYER_BOTH = "both"
-LAYER_NONE = "none"
-_LAYERS = (LAYER_DELIVERY, LAYER_E2E)
+SCHEMA_VERSION = 3
 
 VERDICT_PASS = "PASS"
 VERDICT_FAIL = "FAIL"
 VERDICT_BLOCKED = "BLOCKED"
-VERDICT_NOT_EVALUATED = "NOT_EVALUATED"
 
 STATUS_PASS = "PASS"
 STATUS_FAIL = "FAIL"
@@ -110,20 +101,19 @@ def dedupe_records(records):
     return deduped, conflicts
 
 
-def participating_layers(item, selected_profiles=None):
-    """清单项参与的层集合；可选 profile 未选或 out_of_scope 返回空集。"""
+def participates(item, selected_profiles=None):
+    """清单项是否参与本轮判定；out_of_scope 或可选 profile 未选返回 False。
+
+    selected_profiles=None 表示本轮未做 profile 选择，声明 profile 的检查
+    全部参与；传入集合（含空集）时仅命中集合的 profile 检查参与，无
+    profile 声明的检查始终参与。
+    """
     if item.get("out_of_scope"):
-        return set()
+        return False
     profile = item.get("profile")
     if profile and selected_profiles is not None and profile not in selected_profiles:
-        return set()
-    # 层级由冻结清单逐项标明；缺层按 fail-closed 处理为两层参与
-    layer = item.get("layer") or LAYER_BOTH
-    if layer == LAYER_NONE:
-        return set()
-    if layer in _LAYERS:
-        return {layer}
-    return set(_LAYERS)
+        return False
+    return True
 
 
 def _is_legal_score(value):
@@ -258,25 +248,25 @@ def _check_state(item, records):
     return "failed", "无有效结果记录", False
 
 
-def _layer_verdict(total, failed, blocked, has_faults, has_conflicts):
-    if failed or has_faults or has_conflicts or total == 0:
+def _verdict(required_total, failures, blocked, has_faults, has_conflicts):
+    """单层判定规则：失败清单非空（含可选未通过与聚合保险丝）、运行故障、
+    冲突或必需总数为 0 → FAIL；无失败但有阻断 → BLOCKED；否则 PASS。"""
+    if failures or has_faults or has_conflicts or required_total == 0:
         return VERDICT_FAIL
     if blocked:
         return VERDICT_BLOCKED
     return VERDICT_PASS
 
 
-def evaluate(checklist, records, *, scope="full", faults=None, selected_profiles=None):
-    """双层判定的核心入口。
+def evaluate(checklist, records, *, faults=None, selected_profiles=None):
+    """单层判定的核心入口。
 
     checklist: {"run_id", "suite", "items": [清单项]}；records: 结果记录列表；
-    faults: 运行级故障（安全/清理/报告/执行），任一存在即两层 FAIL；输入
-    fail-closed——非列表 JSON、列表中的非对象项均按存在故障处理；
-    scope: full=覆盖全部本期必需项的整轮；partial=直跑未覆盖整期
-    （delivery_verdict=NOT_EVALUATED）。
+    faults: 运行级故障（安全/清理/报告/执行），任一存在即 FAIL；输入
+    fail-closed——非列表 JSON、列表中的非对象项均按存在故障处理。
 
-    运行级统计（counts 与 coverage.macro_value）按 delivery 层参与项口径
-    采集，已冻结延期项（仅 e2e 层）不计入。
+    运行级统计（counts 与 coverage.macro_value）对全部参与必需项采集，含
+    原延期项（v3 单层判定不再区分交付/完整统计口径）。
     """
     checklist = checklist or {}
     items = [item for item in (checklist.get("items") or []) if isinstance(item, dict)]
@@ -304,8 +294,8 @@ def evaluate(checklist, records, *, scope="full", faults=None, selected_profiles
         fault_list = [{"class": "unknown", "detail": str(faults)}]
     has_faults = bool(fault_list)
     has_conflicts = bool(conflicts)
-    acc = {layer: {"required_total": 0, "passed": 0, "failed": 0, "blocked": 0,
-                   "failures": [], "blockers": []} for layer in _LAYERS}
+    acc = {"required_total": 0, "passed": 0, "failed": 0, "blocked": 0,
+           "failures": [], "blockers": []}
     cat_totals = {category: [0, 0] for category in CATEGORY_ORDER}
     case_ids, run_ids, task_ids = set(), set(), set()
     declared_slots = filled_slots = formal_filled_slots = 0
@@ -315,16 +305,15 @@ def evaluate(checklist, records, *, scope="full", faults=None, selected_profiles
     missing_required = 0
     dependencies = []
 
-    def note_failure(layer, check_id, reason):
-        acc[layer]["failures"].append({"check_id": check_id, "reason": reason})
+    def note_failure(check_id, reason):
+        acc["failures"].append({"check_id": check_id, "reason": reason})
 
-    def note_blocker(layer, item, reason):
-        acc[layer]["blockers"].append({"check_id": item.get("check_id"), "reason": reason,
-                                       "dependencies": list(item.get("dependencies") or [])})
+    def note_blocker(item, reason):
+        acc["blockers"].append({"check_id": item.get("check_id"), "reason": reason,
+                                "dependencies": list(item.get("dependencies") or [])})
 
     for item in items:
-        layers = participating_layers(item, selected_profiles)
-        if not layers:
+        if not participates(item, selected_profiles):
             continue
         for dep in item.get("dependencies") or []:
             if dep not in dependencies:
@@ -338,81 +327,69 @@ def evaluate(checklist, records, *, scope="full", faults=None, selected_profiles
             if state != "passed":
                 optional_not_run += 1
                 detail = "可选检查已选择但未执行" if not records_for else "可选检查未通过: %s" % reason
-                for layer in layers:
-                    note_failure(layer, check_id, detail)
+                note_failure(check_id, detail)
             continue
 
-        for layer in layers:
-            acc[layer]["required_total"] += 1
-            if state == "passed":
-                acc[layer]["passed"] += 1
-            elif state == "blocked":
-                acc[layer]["blocked"] += 1
-                note_blocker(layer, item, reason)
-            else:
-                acc[layer]["failed"] += 1
-                note_failure(layer, check_id, reason)
+        acc["required_total"] += 1
+        if state == "passed":
+            acc["passed"] += 1
+        elif state == "blocked":
+            acc["blocked"] += 1
+            note_blocker(item, reason)
+        else:
+            acc["failed"] += 1
+            note_failure(check_id, reason)
 
         # 运行级统计口径：分类计数、用例/运行/任务/槽位/重试数与 macro_value
-        # 只对 delivery 层参与的必需项采集；已冻结延期项（仅 e2e 层）不计入，
-        # 其证据由所属子轮次报告承载。
-        if LAYER_DELIVERY in layers:
-            category = item.get("category") or "其他"
-            cat_totals.setdefault(category, [0, 0])
-            cat_totals[category][0] += 1
-            if state == "passed":
-                cat_totals[category][1] += 1
-            if state == "blocked" or (state == "failed" and is_missing):
-                missing_required += 1
-            if records_for:
-                retries += max(int(record.get("attempt") or 1) for record in records_for) - 1
-            for record in records_for:
-                if record.get("case_id"):
-                    case_ids.add(record["case_id"])
-                if record.get("run_id"):
-                    run_ids.add(record["run_id"])
-                if record.get("task_id"):
-                    task_ids.add(record["task_id"])
-                macro = record.get("macro_value")
-                if _is_legal_score(macro):
-                    macro_values.append((macro, record.get("macro_complete") is True))
+        # 对全部参与必需项采集（含原延期项，v3 单层判定）。
+        category = item.get("category") or "其他"
+        cat_totals.setdefault(category, [0, 0])
+        cat_totals[category][0] += 1
+        if state == "passed":
+            cat_totals[category][1] += 1
+        if state == "blocked" or (state == "failed" and is_missing):
+            missing_required += 1
+        if records_for:
+            retries += max(int(record.get("attempt") or 1) for record in records_for) - 1
+        for record in records_for:
+            if record.get("case_id"):
+                case_ids.add(record["case_id"])
+            if record.get("run_id"):
+                run_ids.add(record["run_id"])
+            if record.get("task_id"):
+                task_ids.add(record["task_id"])
+            macro = record.get("macro_value")
+            if _is_legal_score(macro):
+                macro_values.append((macro, record.get("macro_complete") is True))
 
-            # 覆盖口径：负例与预期跳过不计入正例覆盖分母
-            if not item.get("negative") and state != "blocked":
-                for metric in item.get("metrics") or []:
-                    declared_slots += 1
-                    entries = [entry for record in records_for
-                               for entry in (record.get("metrics") or [])
-                               if isinstance(entry, dict) and entry.get("metric") == metric]
-                    valid = [entry for entry in entries
-                             if _valid_metric_value(entry.get("value"), metric)]
-                    if valid:
-                        filled_slots += 1
-                        if any(entry.get("eligible") is True for entry in valid):
-                            formal_filled_slots += 1
+        # 覆盖口径：负例与预期跳过不计入正例覆盖分母
+        if not item.get("negative") and state != "blocked":
+            for metric in item.get("metrics") or []:
+                declared_slots += 1
+                entries = [entry for record in records_for
+                           for entry in (record.get("metrics") or [])
+                           if isinstance(entry, dict) and entry.get("metric") == metric]
+                valid = [entry for entry in entries
+                         if _valid_metric_value(entry.get("value"), metric)]
+                if valid:
+                    filled_slots += 1
+                    if any(entry.get("eligible") is True for entry in valid):
+                        formal_filled_slots += 1
 
     # 覆盖死字段防护（spec §8 保险丝条款）：声明了必需指标但本轮无任何记录
-    # 携带有效数值时，本层不得 PASS。逐检查缺证已由 _check_state 保险丝判
+    # 携带有效数值时，本轮不得 PASS。逐检查缺证已由 _check_state 保险丝判
     # 失败，此处为聚合级不变式兜底（防未来接线绕过逐检查规则）。
     if declared_slots > 0 and filled_slots == 0:
-        for layer in _LAYERS:
-            acc[layer]["failures"].append({
-                "check_id": "<coverage>",
-                "reason": "声明的必需指标在本轮无任何有效数值记录（覆盖死字段）",
-            })
+        acc["failures"].append({
+            "check_id": "<coverage>",
+            "reason": "声明的必需指标在本轮无任何有效数值记录（覆盖死字段）",
+        })
 
-    layers_out = {}
-    for layer in _LAYERS:
-        # total == 0（清单为空或全部被排除）判 FAIL 属 fail-closed 设计：
-        # 例如全 e2e 层套件按整期口径（scope=full）计算 delivery 层时无参与项，
-        # 不得判通过；直跑应用 scope=partial 显式声明，delivery 判 NOT_EVALUATED。
-        # 判定看失败清单（含可选检查未通过），计数恒等式仍只统计必需项
-        verdict = _layer_verdict(acc[layer]["required_total"], len(acc[layer]["failures"]),
-                                 acc[layer]["blocked"], has_faults, has_conflicts)
-        if layer == LAYER_DELIVERY and scope != "full":
-            # 直跑未覆盖整期：交付层不判定（计数保留）
-            verdict = VERDICT_NOT_EVALUATED
-        layers_out[layer] = {"verdict": verdict, **acc[layer]}
+    # required_total == 0（清单为空或全部被排除）判 FAIL 属 fail-closed 设计，
+    # 清单缺失时检查不能通过；判定看失败清单（含可选检查未通过），计数恒等式
+    # 仍只统计必需项
+    verdict = _verdict(acc["required_total"], acc["failures"], acc["blocked"],
+                       has_faults, has_conflicts)
 
     if macro_values:
         mean_all = sum(value for value, _ in macro_values) / len(macro_values)
@@ -428,10 +405,13 @@ def evaluate(checklist, records, *, scope="full", faults=None, selected_profiles
         "schema_version": SCHEMA_VERSION,
         "run_id": checklist.get("run_id"),
         "suite": checklist.get("suite"),
-        "scope": scope,
-        "delivery_verdict": layers_out[LAYER_DELIVERY]["verdict"],
-        "e2e_verdict": layers_out[LAYER_E2E]["verdict"],
-        "layers": layers_out,
+        "verdict": verdict,
+        "required_total": acc["required_total"],
+        "passed": acc["passed"],
+        "failed": acc["failed"],
+        "blocked": acc["blocked"],
+        "failures": acc["failures"],
+        "blockers": acc["blockers"],
         "dependencies": dependencies,
         "missing_required": missing_required,
         "optional_not_run": optional_not_run,
@@ -464,7 +444,7 @@ def freeze_checklist(run_id, suite, items, extra=None):
     摘要覆盖 run_id、suite、全部清单项（含资源、版本等字段）与 extra
     （如延期声明、父子绑定信息），内容任何变化都会改变摘要。校验拒绝：
     空清单、缺 check_id、重复 check_id、缺 required 布尔字段或 category
-    分类字段、层级非法。
+    分类字段、携带已废除 layer 字段（v3 fail-closed）。
     """
     items = [item for item in (items or []) if isinstance(item, dict)]
     if not items:
@@ -480,8 +460,8 @@ def freeze_checklist(run_id, suite, items, extra=None):
             raise ValueError("清单项 %s 缺少合法 required 布尔字段" % item["check_id"])
         if not item.get("category"):
             raise ValueError("清单项 %s 缺少 category 分类字段" % item["check_id"])
-        if (item.get("layer") or LAYER_BOTH) not in (LAYER_DELIVERY, LAYER_E2E, LAYER_BOTH, LAYER_NONE):
-            raise ValueError("清单项 %s 缺少合法层级: %s" % (item["check_id"], item.get("layer")))
+        if "layer" in item:
+            raise ValueError("清单项 %s 携带已废除的 layer 字段（v3 单层判定）" % item["check_id"])
     doc = {"schema_version": SCHEMA_VERSION, "run_id": run_id, "suite": suite, "items": items}
     if extra:
         doc.update(extra)
@@ -493,13 +473,12 @@ def freeze_checklist(run_id, suite, items, extra=None):
 
 def recompute_parent(parent_run_id, children, faults=None, selected_profiles=None,
                      parent_suite=None):
-    """父入口按冻结子清单重算两层判定。
+    """父入口按冻结子清单重算单层判定。
 
     children: [{"suite", "checklist": freeze_checklist 产出, "results": [记录]}]；
-    子清单项与记录按 suite 前缀重命名后合并，整体以 scope=full 重算，避免
-    跨套件 check_id 冲突。子清单缺失、损坏或 items 为空时注入合成失败项
-    （原因"子清单缺失"），父层判定为 FAIL，不静默丢弃；子清单全部缺失时
-    同样失败，禁止空父判定通过。
+    子清单项与记录按 suite 前缀重命名后合并整体重算，避免跨套件 check_id
+    冲突。子清单缺失、损坏或 items 为空时注入合成失败项（原因"子清单缺失"），
+    父判定为 FAIL，不静默丢弃；子清单全部缺失时同样失败，禁止空父判定通过。
 
     合成父清单 suite：parent_suite 显式入参优先，其次 PARENT_SUITE 环境变量
     （run.sh 调用处传真实套件名，直跑单套件入口 verdict.json suite 字段
@@ -516,7 +495,7 @@ def recompute_parent(parent_run_id, children, faults=None, selected_profiles=Non
             # 子清单缺失/损坏/为空：注入合成失败项，父层不得因静默丢弃而判
             # 通过（spec 第 8 节：报告缺失、损坏或未完成不能判本期通过）。
             missing_id = "%s/missing-checklist" % suite
-            items.append({"check_id": missing_id, "layer": LAYER_BOTH, "required": True})
+            items.append({"check_id": missing_id, "required": True})
             records.append({"parent_run_id": parent_run_id, "run_id": parent_run_id,
                             "check_id": missing_id, "attempt": 1, "status": STATUS_FAIL,
                             "reason": "子清单缺失: %s" % suite, "target": {}})
@@ -532,7 +511,7 @@ def recompute_parent(parent_run_id, children, faults=None, selected_profiles=Non
             records.append(renamed)
     suite_name = (parent_suite or os.environ.get("PARENT_SUITE") or "all").strip() or "all"
     return evaluate({"run_id": parent_run_id, "suite": suite_name, "items": items}, records,
-                    scope="full", faults=faults, selected_profiles=selected_profiles)
+                    faults=faults, selected_profiles=selected_profiles)
 
 
 def _load_json(path):
@@ -546,19 +525,16 @@ def _load_json(path):
 def main(argv=None):
     """CLI 入口（宿主执行）。
 
-    - evaluate: 清单 + 结果 → 两层判定 JSON（stdout）。
+    - evaluate: 清单 + 结果 → 单层判定 JSON（stdout）。
     - freeze:   清单项 → 冻结清单（含摘要）JSON。
 
-    退出码：0=两层 PASS（或直跑 e2e PASS），3=存在 BLOCKED 且无 FAIL，
-    2=其他未通过或清单/用法错误。
+    退出码：0=PASS，3=存在 BLOCKED 且无 FAIL，2=其他未通过或清单/用法错误。
     """
-    parser = argparse.ArgumentParser(prog="e2e_verdicts", description="E2E 双层判定（宿主纯函数）")
+    parser = argparse.ArgumentParser(prog="e2e_verdicts", description="E2E 单层判定（宿主纯函数）")
     sub = parser.add_subparsers(dest="command", required=True)
-    p_eval = sub.add_parser("evaluate", help="清单+结果 → 两层判定 JSON")
+    p_eval = sub.add_parser("evaluate", help="清单+结果 → 单层判定 JSON")
     p_eval.add_argument("--checklist", required=True, help="冻结检查清单 JSON 路径")
     p_eval.add_argument("--results", required=True, help="结果记录 JSON 路径（列表或 {records: [...]}）")
-    p_eval.add_argument("--scope", default="full", choices=("full", "partial"),
-                        help="full=覆盖整期；partial=直跑未覆盖整期")
     p_eval.add_argument("--faults", default=None, help="运行级故障 JSON 路径（安全/清理/报告）")
     p_freeze = sub.add_parser("freeze", help="冻结检查清单（计算摘要）")
     p_freeze.add_argument("--suite", required=True)
@@ -575,16 +551,16 @@ def main(argv=None):
         data = _load_json(args.results)
         records = data.get("records") if isinstance(data, dict) else data
         faults = _load_json(args.faults) if args.faults else []
-        blob = evaluate(checklist, records, scope=args.scope, faults=faults)
+        blob = evaluate(checklist, records, faults=faults)
     except ValueError as exc:
         sys.stderr.write("e2e_verdicts: %s\n" % exc)
         return 2
     print(json.dumps(blob, ensure_ascii=False, indent=2, sort_keys=True))
-    if VERDICT_FAIL in (blob["delivery_verdict"], blob["e2e_verdict"]):
+    if blob["verdict"] == VERDICT_FAIL:
         return 2
-    if blob["e2e_verdict"] == VERDICT_PASS and blob["delivery_verdict"] in (VERDICT_PASS, VERDICT_NOT_EVALUATED):
-        return 0
-    return 3
+    if blob["verdict"] == VERDICT_BLOCKED:
+        return 3
+    return 0
 
 
 if __name__ == "__main__":

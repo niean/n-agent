@@ -973,6 +973,9 @@ class EvaluationService:
         供冻结实验/历史重放，不参与线上评估。幂等命中已有最新版本时仍
         收敛其 usage 为启用（老库升级不再依赖人工启用或一次性迁移标记）。
         返回定义行（含 definition 契约映射）。"""
+        # 内部调用方也不能把模型写入新定义；历史行保留原始材料与哈希。
+        if definition.method == "llm_judge" and definition.judge_model is not None:
+            definition = replace(definition, judge_model=None)
         existing = await self._store.list_definitions()
         versions = {
             row["version"]
@@ -1195,10 +1198,7 @@ class EvaluationService:
         """spec 8 正式指标目录的预设定义（版本不可变；启动期幂等注册）。
 
         - deterministic：worker 内建 handler 执行；
-        - llm_judge：judge_model 取组合根 Judge 供给（env 基线或
-          None = 跟随组合根默认供给）；T4 起 Judge 未配置（None）也注册
-          llm_judge 预设——定义跟随默认供给，Provider 就绪后即可执行
-          （不再"注册即死条目"）；
+        - llm_judge：跟随运行时供给。兼容旧调用方传入 judge_model，但不写入定义；
         - human（feedback.helpful）单独注册，不在此清单。
         """
         defs: list[EvaluatorDefinition] = []
@@ -1258,7 +1258,7 @@ class EvaluationService:
                     range_or_categories=None,
                     direction="higher_is_better",
                     material_hash={},
-                    judge_model=judge_model,
+                    judge_model=None,
                     judge_params={"temperature": 0},
                     timeout_seconds=60,
                     budget=None,
@@ -1425,6 +1425,9 @@ class EvaluationService:
                     definition.definition_id, version
                 )
                 stored_mapping = dict(row["definition"])
+                # 历史模型字段已不影响执行，不能仅因此派生版本并切走线上定义。
+                if definition.method == "llm_judge":
+                    stored_mapping["judge_model"] = None
                 stored_mapping.pop("version", None)
                 if _sha256_hex(stored_mapping) == content_hash:
                     return  # 同内容已在既有版本登记：幂等跳过
@@ -1466,7 +1469,7 @@ class EvaluationService:
                     and definition.version in ("v1", "v2")
                 ):
                     continue
-                # 启用/更换 Judge 不覆盖既有不可变定义；正常冲突由顺序
+                # 评分规则变化不覆盖既有不可变定义；正常冲突由顺序
                 # 版本兜住，不让一个旧预设阻断后续预设的注册（重试耗尽的
                 # 病态并发场景上抛，由启动装配记录并下次启动重试）。
                 await self._register_preset_next_version(definition)

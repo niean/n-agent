@@ -2,7 +2,8 @@
 
 锁定 cleanup 的防泄漏契约（bug fix 260915：RUNNING 任务删除被拒 +
 `|| true` 吞错 + workspace 文件未跟踪，导致任务/派生 worker 会话/workspace
-文件泄漏为脏数据）。静态合同直接读源文件，防脚本回归。
+文件泄漏为脏数据）。静态合同直接读源文件，防脚本回归；判定调用合同以
+隔离沙箱驱动真实收口段（T5）。
 """
 from __future__ import annotations
 
@@ -10,6 +11,8 @@ import re
 from pathlib import Path
 
 import pytest
+
+import test_e2e_isolation as wiring
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_SOURCE = REPO_ROOT / "tests" / "e2e" / "artifacts.sh"
@@ -117,3 +120,41 @@ class TestWorkspaceFileCleanup:
             "cleanup() 未删除容器内 workspace 文件"
         assert "WARN: cleanup failed to remove workspace file" in body, \
             "workspace 文件删除失败必须输出 WARN"
+
+
+class TestVerdictClosingContract:
+    """v3 单层判定调用合同（T5）：evaluate 无 --scope；真实判定收口段以
+    临时冻结清单+结果记录驱动真实 CLI，单一结论与 0/3/2 退出码映射。"""
+
+    _SUITE = "artifacts"
+
+    def test_evaluate_call_has_no_scope(self, source):
+        assert "--scope" not in source, \
+            "evaluate 调用不得携带 --scope（v3 单层判定）"
+
+    def test_verdict_segment_pass_maps_exit_zero(self, tmp_path):
+        items, records = wiring.segment_case(self._SUITE, status="PASS")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "artifacts.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=0, expected_verdict="PASS")
+
+    def test_verdict_segment_blocked_maps_exit_three(self, tmp_path):
+        items, records = wiring.segment_case(self._SUITE, status="BLOCKED")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "artifacts.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=3, expected_verdict="BLOCKED")
+
+    def test_verdict_segment_fail_maps_exit_two(self, tmp_path):
+        items, records = wiring.segment_case(self._SUITE, status="FAIL")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "artifacts.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=2, expected_verdict="FAIL")

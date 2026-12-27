@@ -97,7 +97,7 @@ def test_comparison_artifact_contains_numbers_traces_and_failure_reason(tmp_path
 
 
 def test_comparison_is_manual_only_and_probe_still_runs_in_docker():
-    text = Path(__file__).with_name("otel_smoke.sh").read_text()
+    text = Path(__file__).with_name("otel_e2e.sh").read_text()
     assert "otel_langfuse_comparison.sh" not in text
     assert "langfuse-comparison" not in text
     shell = Path(__file__).with_name("otel_langfuse_comparison.sh").read_text()

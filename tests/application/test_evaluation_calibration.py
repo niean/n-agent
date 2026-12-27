@@ -920,8 +920,12 @@ class TestWorkerProvenancePassthrough:
         assert result is not None
         assert result["provenance"] == "calibration"
 
-    async def test_passed_calibration_yields_automatic_provenance(
-        self, tmp_path
+    @pytest.mark.parametrize(
+        ("calibrated_model", "expected"),
+        [("judge-model-x", "automatic"), ("previous-model", "calibration")],
+    )
+    async def test_calibration_follows_requested_model(
+        self, tmp_path, calibrated_model, expected
     ):
         store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
         service = EvaluationService(store, enabled=True)
@@ -937,7 +941,8 @@ class TestWorkerProvenancePassthrough:
                 store, d
             ),
         )
-        # 预置一条 passed 校准报告（与本 definition hash 对应）
+        # 校准只对报告所用模型生效，切换后不能沿用之前的 passed。
+        definition = _worker_definition(judge_model=calibrated_model)
         await store.save_calibration_report(
             {
                 "cache_key": calibration_cache_key(
@@ -959,7 +964,7 @@ class TestWorkerProvenancePassthrough:
 
         result = await _result_for_job(store, job_id)
         assert result is not None
-        assert result["provenance"] == "automatic"
+        assert result["provenance"] == expected
 
     async def test_self_judge_provenance_passthrough(self, tmp_path):
         """self_judge 标记到达 result 行，且优先于校准通过（不得作为唯一

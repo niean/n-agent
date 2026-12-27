@@ -3731,6 +3731,7 @@ class _FakeBrowserHelper:
 def _orch_deps(tmp_path, *, driver, judge=None, cleaner=None, cli=None,
                acp=None, side_effects_fn=None, environ=None):
     return cr.RunnerDeps(
+        register_session=lambda *args: None,
         driver_factory=lambda base_url: driver,
         cli_driver_factory=lambda: cli if cli is not None else _FakeCli(),
         acp_driver_factory=lambda cwd: acp,
@@ -4448,6 +4449,7 @@ class TestOrchestrationCleanupOnly:
         def _no_judge():
             raise AssertionError("cleanup-only 不得初始化 Judge")
         return cr.RunnerDeps(
+            register_session=lambda *args: None,
             driver_factory=lambda base_url: driver or _FakeOrchDriver(),
             cli_driver_factory=lambda: _FakeCli(),
             acp_driver_factory=lambda cwd: None,

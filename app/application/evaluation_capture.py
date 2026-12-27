@@ -57,10 +57,12 @@ import re
 import threading
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Iterable
+from collections.abc import Awaitable, Iterable
+from contextvars import Context
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from fractions import Fraction
+from functools import partial
 from typing import Any, Callable, Mapping
 
 from app.application.evaluation_service import SubmitSampleRequest
@@ -647,14 +649,8 @@ def _rejected_image_entry(
 _COHORT_RANDOM = "random"
 _COHORT_FAILURE = "failure"
 
-# 合成观测探针会话保留前缀（准入排除）：otel_smoke.sh 以 otel-smoke- 前缀
-# 命名探针会话（otel-smoke-good/fail/cancel-<tag>），请求与回答都是脚本
-# 固定文本（如 DISCONNECT-PROBE -> TOOL-ROUND-COMPLETE），LLM 判分无意义
-# 且 0 分污染评估统计与人工标注队列。与 e2e- 前缀（会话 E2E 数据集逻辑
-# 隔离）同构的命名空间约定：采集准入按前缀排除，不产样本（同 allowlist
-# 未命中路径 drain 证据缓冲）；前缀出现在会话 id 中间不命中。新增探针
-# 脚本会话前缀时在此登记，禁止消费方复制字面量。
-SYNTHETIC_PROBE_SESSION_PREFIXES: tuple[str, ...] = ("otel-smoke-",)
+# 固定探针即使登记也不采集；其他 e2e- 会话必须匹配真实登记。
+SYNTHETIC_PROBE_SESSION_PREFIXES = ("e2e-otel-", "e2e-langfuse-")
 
 # 覆盖率计数字段集（与 PRODUCER_MEASURES 对齐）。T6 起并入 run_context
 # 扩展观测维度（spec-261214）：状态四态、遗漏原因合计、未知遗漏计数、
@@ -1384,6 +1380,7 @@ class EvaluationCaptureService:
         self,
         *,
         policy: EvaluationSamplingPolicy | None = None,
+        e2e_session_source: Callable[[str, str], Awaitable[str | None]] | None = None,
         policy_provider: Callable[[], EvaluationSamplingPolicy | None] | None = None,
         counters: EvaluationCaptureCounters | None = None,
         buffer: EvaluationCaptureBuffer | None = None,
@@ -1410,6 +1407,9 @@ class EvaluationCaptureService:
         # None 表示 C enabled=False（捕获总闸关闭）。未注入时退回构造期
         # 固定 policy（向后兼容 T16 直测路径）。
         self._policy_provider = policy_provider
+        self._e2e_session_source = e2e_session_source
+        self._pending_admissions: set[asyncio.Task[None]] = set()
+        self._admission_limit = max(1, queue_maxsize)
         self.counters = counters or EvaluationCaptureCounters()
         # 缓冲淘汰不入 producer gauge 口径（M1）：on_drop 仅做 debug 日志，
         # 淘汰量经 buffer.dropped_total 与快照 evidence_drops 单独观测
@@ -1496,7 +1496,20 @@ class EvaluationCaptureService:
         # T5：任务关联独立消费队列（与普通样本持久化队列互不依赖）
         await self.task_link_queue.start()
 
+    async def drain(self) -> None:
+        """先等待准入查询，再排空其产生的样本。"""
+        if self._pending_admissions:
+            _, pending = await asyncio.wait(tuple(self._pending_admissions), timeout=2)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+                logger.warning("evaluation admission timed out: %d", len(pending))
+        await self.queue.drain()
+
     async def stop(self) -> None:
+        if self._pending_admissions:
+            await self.drain()
         # T5：停止前有界排空任务关联队列（关停交接，避免刚入队的关联被
         # 静默丢弃）；两个队列的 stop 互不吞异常（try/finally）
         try:
@@ -1565,10 +1578,6 @@ class EvaluationCaptureService:
         任务关联，独立排队，不依赖普通样本提交成功；未装配约束解析能力
         时零行为。
         """
-        # T2 规格修正：预置 images 块与副本句柄，保证捕获路径任何异常
-        # （含 _process_request_media 自身失败）都能在 except 中安全引用
-        images_block: list[dict[str, Any]] | None = None
-        image_copy_ids: tuple[str, ...] = ()
         try:
             self.counters.bump("eligible")
             policy = self._current_policy()
@@ -1576,33 +1585,119 @@ class EvaluationCaptureService:
                 # C 类 enabled=False：捕获总闸关闭，静默跳过（eligible 已
                 # 计数反映探针活性，不产生 selected/captured）
                 return
-            if (policy.session_source_allowlist is not None
-                    and source not in policy.session_source_allowlist):
-                self.buffer.drain(session_id)
-                return
             if session_id.startswith(SYNTHETIC_PROBE_SESSION_PREFIXES):
-                # 合成观测探针会话（otel-smoke- 前缀）：非真实流量，判分
-                # 无意义，准入层排除（同 allowlist 未命中路径）。
                 self.buffer.drain(session_id)
                 return
-            cohort = policy.cohort_for(
-                self._service, subject_id, failed=failed,
+            ordinary = (
+                not session_id.startswith("e2e-")
+                and (policy.session_source_allowlist is None
+                     or source in policy.session_source_allowlist)
             )
-            if cohort is None:
+            # 仅三个回放入口可能登记。其他来源（含 eval-e2e-）保留同步准入。
+            lookup = self._e2e_session_source
+            if not session_id.startswith(("e2e-", "cli-", "acp-")):
+                lookup = None
+            if lookup is None and not ordinary:
+                self.buffer.drain(session_id)
                 return
-            self.counters.bump("selected")
-            # T3：采集期有效启用定义策略（与 worker 线上选择同一语义）。
-            # 注入 provider 后策略不可用（返回 None / 查询失败）即拒采并
-            # 计数（fail-closed，spec 1）；证据不 drain（与未选中路径一致，
-            # 留给下一次选中捕获）。未注入 provider 不写块（旧路径兼容）。
+
+            # 准入查询异步返回前必须确定本轮是否需要移交证据。未选中或定义
+            # 策略不可用时，普通流量保留缓冲，供下次选中捕获。
+            cohort = policy.cohort_for(self._service, subject_id, failed=failed)
+            if cohort is None:
+                if not ordinary:
+                    self.buffer.drain(session_id)
+                return
             applicability_policy = self._current_applicability_policy()
-            if (
+            unavailable = (
                 self._applicability_policy_provider is not None
                 and applicability_policy is None
-            ):
+            )
+            evidence = None if unavailable and ordinary else self.buffer.drain(session_id)
+            capture = partial(
+                self._capture_admitted, policy=policy,
+                cohort=cohort, applicability_policy=applicability_policy,
+                evidence=evidence,
+                subject_id=subject_id,
+                session_id=session_id,
+                query=query,
+                final_answer=final_answer,
+                source=source,
+                model=model,
+                target_versions=target_versions,
+                truth_refs=truth_refs,
+                run_id=run_id,
+                trace_carrier=trace_carrier,
+                failed=failed,
+                error=error,
+                finish_reason=finish_reason,
+                run_context_candidates=run_context_candidates,
+                run_context_call_index=run_context_call_index,
+                run_context_evidence_failed=run_context_evidence_failed,
+                request_media=request_media,
+                created_tasks=created_tasks,
+            )
+            if lookup is None:
+                capture()
+                return
+
+            # 只有准入成功才创建图片副本、任务关联和脱敏后的持久化队列条目。
+            if len(self._pending_admissions) >= self._admission_limit:
+                self.counters.bump("queue_full")
+                return
+
+            async def admit() -> None:
+                try:
+                    registered = await lookup(self._service, session_id)
+                except Exception:
+                    logger.warning("E2E registration lookup failed", exc_info=True)
+                    registered = None
+                admitted = ordinary if registered is None else registered == source
+                if admitted:
+                    capture()
+
+            task = asyncio.get_running_loop().create_task(admit(), context=Context())
+            self._pending_admissions.add(task)
+            task.add_done_callback(self._pending_admissions.discard, context=Context())
+        except Exception:
+            self._isolate_capture_error(f"session={session_id} subject={subject_id}")
+
+    def _capture_admitted(
+        self,
+        *,
+        policy: EvaluationSamplingPolicy,
+        cohort: str,
+        applicability_policy: frozenset[str] | None,
+        evidence: dict[str, Any] | None,
+        subject_id: str,
+        session_id: str,
+        query: str,
+        final_answer: str,
+        source: str | None = None,
+        model: str | None = None,
+        target_versions: Mapping[str, Any] | None = None,
+        truth_refs: Mapping[str, Any] | None = None,
+        run_id: str | None = None,
+        trace_carrier: Mapping[str, str] | None = None,
+        failed: bool = False,
+        error: str | None = None,
+        finish_reason: str | None = None,
+        run_context_candidates: RunContextCandidateSnapshot | None = None,
+        run_context_call_index: int | None = None,
+        run_context_evidence_failed: bool = False,
+        request_media: RequestMediaHandover | None = None,
+        created_tasks: Any = None,
+    ) -> None:
+        # T2 规格修正：预置 images 块与副本句柄，保证捕获路径任何异常
+        # （含 _process_request_media 自身失败）都能在 except 中安全引用
+        images_block: list[dict[str, Any]] | None = None
+        image_copy_ids: tuple[str, ...] = ()
+        try:
+            self.counters.bump("selected")
+            if self._applicability_policy_provider is not None and applicability_policy is None:
                 self.counters.bump("applicability_policy_unavailable")
                 return
-            evidence = self.buffer.drain(session_id)
+            assert evidence is not None
             applicability_block: dict[str, Any] | None = None
             if applicability_policy is not None:
                 block, unselected = _compute_applicability(

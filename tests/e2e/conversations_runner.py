@@ -3740,6 +3740,41 @@ def parse_cli_args(argv):
     return args
 
 
+class SessionRegistry:
+    """仅打开服务数据目录内已有的账本，不创建缺失库。"""
+
+    def __init__(self, environ, data_dir=None):
+        self.data_dir = data_dir
+        self.environ = environ
+
+    def __call__(self, session_id, run_id, case_id, source):
+        fields = ("n-agent", session_id, run_id, case_id, source)
+        try:
+            if self.data_dir is None and not Path("/.dockerenv").is_file():
+                raise ReplayError("仅允许 Docker 执行器登记测试会话")
+            data_dir = self.data_dir or Path("/app/locals")
+            root = data_dir.resolve(strict=True)
+            configured = self.environ.get(
+                "N_AGENT_EVALUATION_LEDGER_PATH", data_dir / "evaluations.db")
+            path = (data_dir.parent / configured).resolve(strict=True)
+            if root != data_dir.absolute() or not path.is_relative_to(root) or not path.is_file():
+                raise ReplayError("非法评估账本路径")
+            with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM evaluation_deletion_tombstones "
+                              "WHERE subject_kind='session' AND subject_id=?", (session_id,)).fetchone():
+                    raise ReplayError("禁止登记已删除会话")
+                db.execute("INSERT OR IGNORE INTO evaluation_e2e_sessions "
+                           "(service, session_id, run_id, case_id, source) VALUES (?,?,?,?,?)", fields)
+                row = db.execute("SELECT service, session_id, run_id, case_id, source "
+                                 "FROM evaluation_e2e_sessions WHERE service=? AND session_id=?",
+                                 fields[:2]).fetchone()
+                if row != fields:
+                    raise ReplayError("测试会话登记冲突")
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
+            raise ReplayError(f"测试会话登记失败: {exc}") from exc
+
+
 class RunnerDeps:
     """编排依赖注入面：真实默认 + 宿主单测 fake 替换。"""
 
@@ -3751,7 +3786,7 @@ class RunnerDeps:
                  run_id_fn=make_run_id, monotonic=time.monotonic,
                  environ=None, workspace_root=None, environment=None,
                  lock_path=RUN_LOCK_PATH, acp_cwd=None,
-                 cli_session_browser=browse_cli_session_ids,
+                 register_session=None, cli_session_browser=browse_cli_session_ids,
                  trace_collector_fn=_trace_report.collect_case):
         self.driver_factory = driver_factory
         self.cli_driver_factory = cli_driver_factory
@@ -3769,6 +3804,7 @@ class RunnerDeps:
         self.environment = environment or DEFAULT_ENVIRONMENT
         self.lock_path = lock_path
         self.acp_cwd = acp_cwd or str(Path(__file__).resolve().parents[2])
+        self.register_session = register_session or SessionRegistry(self.environ)
         self.cli_session_browser = cli_session_browser
         self.trace_collector_fn = trace_collector_fn
 
@@ -4110,6 +4146,32 @@ def _case_e2e_id(environ, run_id, case_id):
     return f"e2e-{run_id}-{case_id}"
 
 
+def _evaluation_source(case):
+    # 纯任务命令没有 dashboard 对话轮，首个 AgentRun 来自任务执行器。
+    if case.messages and all(m.replay_via == "task_api" for m in case.messages):
+        return "task"
+    return case.channel
+
+
+def _bind_task_outputs(case, run_id):
+    """仅在回放时为制品命令的输出加前缀，保留冻结语料与原路径冲突保护。"""
+    if case.id != "task-artifact-cmd":
+        return case
+    token = hashlib.sha256(f"{run_id}/{case.id}".encode()).hexdigest()[:16]
+    effects = [
+        {**se, "path": se["path"].replace("task-output-", f"task-{token}-output-")}
+        if se["type"] == "workspace_file" else se for se in case.side_effects
+    ]
+    messages = []
+    for msg in case.messages:
+        if msg.replay_via == "task_api":
+            params = msg.action_params
+            body = params["body"].replace("task-output-", f"task-{token}-output-")
+            msg = replace(msg, action_params={**params, "body": body})
+        messages.append(msg)
+    return replace(case, messages=messages, side_effects=effects)
+
+
 def _run_case(case, *, run_id, dataset_dir, driver, deps, recorder, judge):
     """执行单个用例，返回 (case_result, runner_error_flag)。
 
@@ -4118,6 +4180,7 @@ def _run_case(case, *, run_id, dataset_dir, driver, deps, recorder, judge):
     后续消息，不冒充 runner 错误（spec Error Handling）；副作用验证的
     ReplayError 属基础设施错误，置 runner_error_flag。
     """
+    case = _bind_task_outputs(case, run_id)
     result = _blocked_case_result(case, "")
     msg_results = result["messages"]
     runner_error = False
@@ -4181,6 +4244,14 @@ def _run_case(case, *, run_id, dataset_dir, driver, deps, recorder, judge):
         if acp is not None:
             acp.close()
         return result, runner_error
+    try:
+        deps.register_session(session_id, run_id, case.id, _evaluation_source(case))
+    except Exception as exc:
+        result["reason"] = f"session_registration_failed: {_truncate(str(exc), 300)}"
+        result["registration_failed"] = True
+        if acp is not None:
+            acp.close()
+        return result, True
     ctx.session_id = session_id
 
     # ACP 子进程清理由本 try/finally 统一承担：覆盖 acp.start() 成功后的
@@ -4495,7 +4566,7 @@ def _run_case_with_retries(case, *, run_id, args, deps, driver, recorder,
 
     失败后最多重试 args.max_retries 次，任一尝试 PASS 即判通过。重试用派生
     run_id（{run_id}-r{N}），会话 ID/CLI 入口键/任务幂等键随尝试天然隔离；
-    每次失败尝试的产物在下次尝试前按 manifest 清理。最终报告取通过尝试
+    未开启 keep 时重试前按 manifest 清理。最终报告取通过尝试
     （全失败取最后一次）。本函数是并行调度的最小单元：只读写本用例资源，
     共享的 recorder 由 ManifestRecorder 内部锁保护。
     """
@@ -4531,14 +4602,16 @@ def _run_case_with_retries(case, *, run_id, args, deps, driver, recorder,
         evidence_dir.mkdir(parents=True, exist_ok=True)
         atomic_write_json(evidence_dir / f"{case.id}-{attempt}.json", _scrub_secrets(
             attempts[-1], [deps.environ.get(_BROWSER_PASSWORD_ENV) or ""]))
+        if case_result.pop("registration_failed", False):
+            break
         if case_result["verdict"] == "PASS" or attempt == max_attempts:
             break
         print(f"RETRY {case.id} 第 {attempt + 1}/{max_attempts} "
               f"次尝试（上次失败: "
               f"{_truncate(case_result.get('reason') or '', 120)}）",
               file=sys.stderr)
-        _cleanup_failed_attempt(case, driver=driver, deps=deps,
-                                recorder=recorder)
+        if not args.keep:
+            _cleanup_failed_attempt(case, driver=driver, deps=deps, recorder=recorder)
     case_result["attempts"] = attempts
     case_result["attempt_count"] = len(attempts)
     return case_result, case_runner_error

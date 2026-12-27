@@ -8,6 +8,7 @@ import http.server
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -796,7 +797,7 @@ class WiringSandbox:
 
     def install_run_sh(self):
         shutil.copy2(E2E_DIR / "run.sh", self.e2e / "run.sh")
-        for name in ("conversations.sh", "artifacts.sh", "otel_smoke.sh",
+        for name in ("conversations.sh", "artifacts.sh", "otel_e2e.sh",
                      "evaluation_e2e.sh", "evaluation_reconciliation.sh"):
             _write_executable(self.e2e / name, SUITE_STUB)
         # T4 调度器改用真实报告与判定工具（run.sh 调 e2e_verdicts CLI 统一判定、
@@ -902,7 +903,7 @@ class TestRunShIsolationWiring:
         assert verify_after, "重启后必须发出身份复核只读命令"
         assert verify_after[0] < suites[0]
         assert [r["suite"] for r in records if "suite" in r] == [
-            "conversations.sh", "artifacts.sh", "otel_smoke.sh",
+            "conversations.sh", "artifacts.sh", "otel_e2e.sh",
             "evaluation_e2e.sh"]
         # 重启钉定到预检已证明专用的目标
         assert records[restarts[0]]["cpn"] == WIRING_DEDICATED
@@ -1012,7 +1013,7 @@ class TestRunShIsolationWiring:
 
 
 @pytest.mark.parametrize("script", [
-    "conversations.sh", "artifacts.sh", "otel_smoke.sh",
+    "conversations.sh", "artifacts.sh", "otel_e2e.sh",
     "evaluation_e2e.sh", "evaluation_reconciliation.sh"])
 def test_direct_run_entries_reuse_preflight_and_block_shared_target(
         tmp_path, script):
@@ -1307,7 +1308,7 @@ def test_run_sh_wrong_compose_project_blocks(tmp_path):
 
 
 @pytest.mark.parametrize("script", [
-    "conversations.sh", "artifacts.sh", "otel_smoke.sh",
+    "conversations.sh", "artifacts.sh", "otel_e2e.sh",
     "evaluation_e2e.sh", "evaluation_reconciliation.sh"])
 @pytest.mark.parametrize("injection", ["shared_volume", "wrong_project"])
 def test_direct_run_injection_matrix_blocks_before_any_write(
@@ -1823,14 +1824,17 @@ def test_dependency_missing_leaves_blocked_artifacts(tmp_path):
     by_id = {record["check_id"]: record for record in results}
     assert by_id["isolation-dependency"]["status"] == "SKIP"
     assert by_id["isolation-dependency"]["reason"] == "dependency_missing"
-    # BLOCKED verdict（scope=partial：delivery=NOT_EVALUATED，e2e=BLOCKED）
+    # BLOCKED verdict（v3 单层判定，无双层字段）
     verdict = json.loads((report_dir / "verdict.json").read_text("utf-8"))
-    assert verdict["e2e_verdict"] == "BLOCKED"
-    assert verdict["delivery_verdict"] == "NOT_EVALUATED"
+    assert verdict["verdict"] == "BLOCKED"
+    assert verdict["schema_version"] == 3
+    for legacy in ("delivery_verdict", "e2e_verdict", "layers", "scope"):
+        assert legacy not in verdict
     assert (report_dir / "report.json").is_file()
-    # result.md 骨架
+    # result.md 骨架：单一结论，无双层判定行
     skeleton = (report_dir / "result.md").read_text("utf-8")
     assert "BLOCKED" in skeleton
+    assert "delivery=" not in skeleton
 
 
 def test_isolation_failure_exit_stays_immediate_without_blocked_artifacts(
@@ -1916,3 +1920,149 @@ def test_evaluation_e2e_base_url_uses_single_source():
     content = (E2E_DIR / "evaluation_e2e.sh").read_text(encoding="utf-8")
     assert "BASE_URL=\"$(e2e_resolve_base_url" in content
     assert 'BASE_URL="${N_AGENT_EVAL_E2E_BASE_URL:-' not in content
+
+
+# ---------------------------------------------------------------------------
+# T5 套件脚本判定收口段沙箱：从套件脚本源码提取真实判定调用段
+# （verdict_blob= 起至 if/case 配对结束），以临时冻结清单与结果记录驱动
+# 真实 e2e_verdicts CLI，核对套件名、v3 清单、suite-verdict.json 单一结论
+# 与 0/3/2 退出码映射。业务与外部依赖由调用方预置状态承载，不触 Docker。
+# ---------------------------------------------------------------------------
+
+# 各套件脚本判定收口段的变量名约定：报告目录变量 / 基线退出码变量 / 收口
+# 后最终退出码变量。
+SEGMENT_VARS = {
+    "conversations.sh": {"dir_var": "EXPECTED_REPORT_DIR",
+                         "base_var": "result", "final_var": "final_rc"},
+    "artifacts.sh": {"dir_var": "REPORT_DIR",
+                     "base_var": "suite_rc", "final_var": "final_rc"},
+    "otel_e2e.sh": {"dir_var": "REPORT_DIR",
+                      "base_var": "result", "final_var": "result"},
+    "evaluation_e2e.sh": {"dir_var": "REPORT_DIR",
+                          "base_var": "final_rc", "final_var": "final_rc"},
+}
+
+SEGMENT_RUN_ID = "20261228-120000-abc123"
+
+
+def extract_verdict_segment(source: str, script_name: str = "") -> str:
+    """提取脚本中真实的判定收口段（verdict_blob= 起至块配对闭合）。"""
+    match = re.search(r"^[ \t]*verdict_blob=", source, re.M)
+    assert match, f"{script_name}: 缺少判定收口段起点 verdict_blob="
+    depth = 0
+    seen_block = False
+    lines = []
+    for line in source[match.start():].splitlines():
+        lines.append(line)
+        for token in re.findall(r"\b(if|fi|case|esac)\b", line):
+            if token in ("if", "case"):
+                depth += 1
+                seen_block = True
+            else:
+                depth -= 1
+        if seen_block and depth == 0:
+            break
+    assert depth == 0, f"{script_name}: 判定收口段块配对未闭合"
+    return "\n".join(lines)
+
+
+def run_verdict_segment(tmp_path, script_name, *, suite, items, records,
+                        base_rc, extra_env=None):
+    """在沙箱中执行指定套件脚本的真实判定收口段。
+
+    使用真实 tests/e2e 目录作为 SCRIPT_DIR（真实 e2e_verdicts CLI），清单
+    经 freeze CLI 冻结到临时报告目录，结果记录预写后驱动收口段。返回
+    (subprocess 结果, 报告目录路径)。
+
+    子进程使用显式最小 env（PATH/HOME/TMPDIR + extra_env 显式注入变量），
+    不继承宿主 N_AGENT_*/PARENT_SUITE 等环境变量，保证收口段行为只由
+    驱动脚本与注入变量决定。
+    """
+    import sys
+
+    vars_ = SEGMENT_VARS[script_name]
+    source = (E2E_DIR / script_name).read_text(encoding="utf-8")
+    segment = extract_verdict_segment(source, script_name)
+    report_dir = tmp_path / "report"
+    report_dir.mkdir(parents=True)
+    items_path = tmp_path / "items.json"
+    items_path.write_text(json.dumps(items, ensure_ascii=False),
+                          encoding="utf-8")
+    checklist_path = report_dir / "checklist.json"
+    with open(checklist_path, "w", encoding="utf-8") as fh:
+        subprocess.run(
+            [sys.executable, str(E2E_DIR / "e2e_verdicts.py"), "freeze",
+             "--suite", suite, "--run-id", SEGMENT_RUN_ID,
+             "--items", str(items_path)],
+            stdout=fh, check=True)
+    (report_dir / "results.json").write_text(
+        json.dumps(records, ensure_ascii=False), encoding="utf-8")
+    driver = tmp_path / "verdict-driver.sh"
+    driver.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -uo pipefail\n"
+        f"SCRIPT_DIR={json.dumps(str(E2E_DIR))}\n"
+        f"{vars_['dir_var']}={json.dumps(str(report_dir))}\n"
+        f"{vars_['base_var']}={base_rc}\n"
+        f"{segment}\n"
+        f"printf 'FINAL_RC=%s\\n' \"${vars_['final_var']}\"\n",
+        encoding="utf-8")
+    # 收口段实测仅依赖 PATH（python3/bash）与临时目录；HOME 兜底避免个别
+    # 解释器无 HOME 告警。其余宿主变量（N_AGENT_*/PARENT_SUITE 等）一律不透传。
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "TMPDIR": str(tmp_path),
+    }
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(["bash", str(driver)], env=env, capture_output=True,
+                          text=True, timeout=120)
+    return proc, report_dir
+
+
+def assert_segment_verdict(proc, report_dir, *, suite, expected_rc,
+                           expected_verdict):
+    """核对收口段最终退出码与 suite-verdict.json 的 v3 单一结论。"""
+    match = re.search(r"^FINAL_RC=(\d+)$", proc.stdout, re.M)
+    assert match, f"缺少 FINAL_RC 输出: {proc.stdout} {proc.stderr}"
+    assert int(match.group(1)) == expected_rc, (
+        f"退出码应为 {expected_rc}: {proc.stdout} {proc.stderr}")
+    blob = json.loads(
+        (report_dir / "suite-verdict.json").read_text(encoding="utf-8"))
+    assert blob["verdict"] == expected_verdict, blob
+    assert blob["schema_version"] == 3
+    for legacy in ("delivery_verdict", "e2e_verdict", "layers", "scope"):
+        assert legacy not in blob, f"禁止双层残留字段: {legacy}"
+    checklist = json.loads(
+        (report_dir / "checklist.json").read_text(encoding="utf-8"))
+    assert checklist["suite"] == suite
+    assert checklist["schema_version"] == 3
+    for item in checklist["items"]:
+        assert "layer" not in item, f"冻结清单项不得携带 layer: {item}"
+    return blob
+
+
+def segment_case(suite, *, status):
+    """构造判定收口段用例的清单项与结果记录（PASS/FAIL/BLOCKED 三态）。
+
+    BLOCKED 态：清单项声明 dependencies + expected_skip，记录按预期声明
+    SKIP(dependency_missing) 落盘，判定向上汇总为 BLOCKED（契约码 3）。
+    """
+    run_id = SEGMENT_RUN_ID
+    record_status = "SKIP" if status == "BLOCKED" else status
+    if status == "BLOCKED":
+        items = [{"check_id": f"{suite}-core", "required": True,
+                  "category": "功能", "dependencies": ["dedicated-instance"],
+                  "expected_skip": {"status": "SKIP",
+                                    "reason": "dependency_missing"}}]
+        reason = "dependency_missing"
+    else:
+        items = [{"check_id": f"{suite}-core", "required": True,
+                  "category": "功能"}]
+        reason = "" if status == "PASS" else "断言失败"
+    records = [{"parent_run_id": run_id, "run_id": run_id,
+                "check_id": item["check_id"], "case_id": item["check_id"],
+                "attempt": 1, "status": record_status, "reason": reason,
+                "target": {}} for item in items]
+    return items, records

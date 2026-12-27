@@ -176,6 +176,7 @@ from app.domain.evaluation.weighted_score import (
     SCORE_REVISION_V1,
     SCORE_WEIGHTS,
 )
+from app.infrastructure.evaluation import traffic
 from app.infrastructure.sqlite_support import apply_journal_mode, open_sqlite
 
 # ---------------------------------------------------------------------------
@@ -308,6 +309,7 @@ _RESET_LEDGER_TABLES: tuple[str, ...] = (
     "evaluation_producer_state",
     "evaluation_capture_counters",
     "evaluation_evidence_targets",
+    "evaluation_e2e_sessions",
     "evaluation_deletion_tombstones",
     "evaluation_deletion_tasks",
     "evaluation_budget_ledger",
@@ -967,6 +969,7 @@ def _split_sql_statements(sql: str) -> tuple[str, ...]:
 # 空库初始化、当前库重启的幂等补建、旧账本重置后的重建共用同一清单
 # （全部 IF NOT EXISTS，幂等），全部在写事务内逐条执行。
 _SCHEMA_STATEMENTS: tuple[str, ...] = _split_sql_statements(SCHEMA_SQL) + (
+    traffic.E2E_SESSIONS_DDL,
     _FEEDBACK_THREAD_UNIQUE_INDEX_DDL,
 )
 
@@ -6480,8 +6483,7 @@ class SQLiteEvaluationStore:
         "ELSE json_extract(f.target_json, '$.run_id') END AS run_id " + _RESULTS_PAGE_JOIN_SQL
     )
 
-    _COMPOSITE_ONLINE_SAMPLES_SQL = (
-        "raw_online_samples AS ("
+    _ONLINE_SAMPLE_IDENTITIES_SQL = (
         " SELECT s.sample_id, s.service AS target_service, s.created_at,"
         " s.snapshot_ref,"
         " COALESCE(NULLIF(json_extract(s.target_json, '$.run_id'), ''),"
@@ -6491,11 +6493,15 @@ class SQLiteEvaluationStore:
         " FROM evaluation_samples s"
         " LEFT JOIN evaluation_sample_identities si USING (sample_id)"
         " WHERE json_extract(s.target_json, '$.kind') = 'agent_run'"
-        " AND s.created_at < (SELECT snap FROM score_cutoff)"
         " AND (NOT EXISTS (SELECT 1 FROM evaluation_jobs j"
         " WHERE j.sample_id = s.sample_id AND j.experiment_id IS NOT NULL)"
         " OR EXISTS (SELECT 1 FROM evaluation_jobs j"
         " WHERE j.sample_id = s.sample_id AND j.experiment_id IS NULL))"
+    )
+
+    _COMPOSITE_ONLINE_SAMPLES_SQL = (
+        "raw_online_samples AS (" + _ONLINE_SAMPLE_IDENTITIES_SQL +
+        " AND s.created_at < (SELECT snap FROM score_cutoff)"
         " AND NOT EXISTS (SELECT 1 FROM evaluation_evidence_targets et"
         " JOIN evaluation_deletion_tombstones t ON " + _TOMBSTONE_MATCH_ON +
         " WHERE et.sample_id = s.sample_id)),"
@@ -6628,11 +6634,21 @@ class SQLiteEvaluationStore:
                 })
         return list(runs.values())
 
+    @staticmethod
+    def _is_e2e_sql(service: str, session: str) -> str:
+        """仅接受内部 SQL 表达式。GLOB 区分大小写，缺失会话保留原统计。"""
+        return (
+            f"(COALESCE({session} GLOB 'e2e-*' OR {session} GLOB 'eval-e2e-*', 0)"
+            " OR EXISTS (SELECT 1 FROM evaluation_e2e_sessions e"
+            f" WHERE e.service = {service} AND e.session_id = {session}))"
+        )
+
     async def query_composite_session_page(
         self, *, cursor: str | None = None,
         limit: int = _RUN_SCORES_DEFAULT_LIMIT,
         created_from: str | None = None, created_to: str | None = None,
         session_id: str | None = None,
+        traffic: str = "all", score_filter: str | None = None,
     ) -> dict[str, Any]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise EvaluationValidationError("limit 必须为正整数")
@@ -6640,13 +6656,14 @@ class SQLiteEvaluationStore:
             self._query_composite_session_page_sync,
             cursor, min(limit, _RESULTS_PAGE_MAX_LIMIT), created_from, created_to,
             # 空串归 None：与未筛选同语义（指纹旧 token 兼容）
-            session_id or None,
+            session_id or None, traffic, score_filter,
         )
 
     def _query_composite_session_page_sync(
         self, cursor: str | None, limit: int,
         created_from: str | None, created_to: str | None,
         session_id: str | None = None,
+        traffic: str = "all", score_filter: str | None = None,
     ) -> dict[str, Any]:
         date_bounds: dict[str, str] = {}
         for name, bound in (("created_from", created_from), ("created_to", created_to)):
@@ -6666,6 +6683,12 @@ class SQLiteEvaluationStore:
         if start and end and start >= end:
             raise EvaluationValidationError("created_from 必须早于 created_to")
 
+        if traffic not in ("all", "production", "e2e"):
+            raise EvaluationValidationError("traffic 必须是 all、production 或 e2e")
+        if traffic != "all":
+            date_bounds["traffic"] = traffic
+        if score_filter:
+            date_bounds["score_filter"] = score_filter
         fingerprint = _hash_mapping(date_bounds)[:16]
         parsed = (
             _parse_run_scores_cursor(cursor, namespace=_SESSION_SCORES_CURSOR_NS)
@@ -6705,12 +6728,18 @@ class SQLiteEvaluationStore:
             " activity AS (SELECT target_service, session_id, created_at"
             " FROM run_activity UNION ALL SELECT target_service, session_id,"
             " created_at FROM human_scores),"
-            " sessions AS (SELECT target_service, session_id,"
+            " grouped_sessions AS (SELECT target_service, session_id,"
             " MAX(created_at) AS last_created_at FROM activity"
-            " GROUP BY target_service, session_id)"
+            " GROUP BY target_service, session_id),"
+            " sessions AS (SELECT g.*, "
+            + self._is_e2e_sql("g.target_service", "g.session_id") +
+            " AS is_e2e FROM grouped_sessions g)"
         )
         clauses = ["1"]
-        params = [snap]
+        params: list[Any] = [snap]
+        if traffic != "all":
+            clauses.append("is_e2e = ?")
+            params.append(traffic == "e2e")
         # 会话筛选作用在外层 sessions 查询：计数与当前页共用条件，
         # 游标边界仅作用当前页（既有结构不动）
         if session_id:
@@ -6739,7 +6768,7 @@ class SQLiteEvaluationStore:
             conn.execute("BEGIN")
             total = conn.execute(count_sql, params).fetchone()[0]
             page = conn.execute(page_sql, [*page_params, limit + 1]).fetchall()
-            items = [dict(row, human_feedback=[]) for row in page[:limit]]
+            items = [dict(row, is_e2e=bool(row["is_e2e"]), human_feedback=[]) for row in page[:limit]]
             if items:
                 feedback_by_key = {
                     (row["target_service"], row["session_id"]): row["human_feedback"]
@@ -7107,6 +7136,13 @@ class SQLiteEvaluationStore:
             outer_where.append("definition_version = ?")
             outer_params.append(filters["definition_version"])
         sql = (
+            # 先解析唯一归属再排除已删除会话，避免登记清除后无会话的 Run 结果回流。
+            "WITH online_samples AS (" + self._ONLINE_SAMPLE_IDENTITIES_SQL + ")"
+            ", run_owners AS (SELECT target_service, run_id,"
+            " MAX(NULLIF(session_id, '')) AS session_id FROM online_samples"
+            " WHERE run_id IS NOT NULL AND run_id != ''"
+            " GROUP BY target_service, run_id"
+            " HAVING COUNT(DISTINCT NULLIF(session_id, '')) = 1) "
             "SELECT * FROM ( " + auto_sql + " UNION ALL " + human_sql + " ) "
         )
         if outer_where:
@@ -7208,6 +7244,14 @@ class SQLiteEvaluationStore:
             "  AND t.subject_id = r.result_id)",
         ]
 
+    @classmethod
+    def _production_session_sql(cls, service: str, session: str) -> str:
+        return (
+            "NOT " + cls._is_e2e_sql(service, session) +
+            " AND NOT EXISTS (SELECT 1 FROM evaluation_deletion_tombstones t"
+            f" WHERE t.subject_kind = 'session' AND t.subject_id = {session})"
+        )
+
     def _aggregate_grain_branch_sql(
         self, branch: str, filters: Mapping[str, Any]
     ) -> tuple[str, list[Any]]:
@@ -7223,6 +7267,11 @@ class SQLiteEvaluationStore:
                 "FROM evaluation_results r "
                 "JOIN evaluation_jobs j ON r.job_id = j.job_id "
                 "JOIN evaluation_samples s ON j.sample_id = s.sample_id "
+                "LEFT JOIN evaluation_sample_identities si ON si.sample_id = s.sample_id "
+                "LEFT JOIN run_owners o ON o.target_service = s.service "
+                "AND json_extract(s.target_json, '$.kind') = 'agent_run' "
+                "AND j.experiment_id IS NULL "
+                "AND o.run_id = COALESCE(NULLIF(json_extract(s.target_json, '$.run_id'), ''), si.run_id) "
                 "LEFT JOIN evaluation_definitions d "
                 "  ON d.definition_id = j.definition_id "
                 " AND d.version = j.definition_version "
@@ -7231,6 +7280,11 @@ class SQLiteEvaluationStore:
                 "r.job_id IS NOT NULL",
                 *self._results_current_view_conditions(),
             ]
+            where.append(self._production_session_sql(
+                "s.service",
+                "COALESCE(NULLIF(json_extract(s.target_json, '$.session_id'), ''), "
+                "NULLIF(si.session_id, ''), o.session_id)",
+            ))
             target_kind_cond = "json_extract(s.target_json, '$.kind') = ?"
             definition_id_expr = "j.definition_id"
             definition_version_expr = "j.definition_version"
@@ -7238,12 +7292,20 @@ class SQLiteEvaluationStore:
             from_sql = (
                 "FROM evaluation_results r "
                 "JOIN evaluation_feedback f ON r.feedback_id = f.feedback_id "
+                "LEFT JOIN run_owners o ON o.target_service = f.target_service "
+                "AND f.target_kind = 'agent_run' "
+                "AND o.run_id = json_extract(f.target_json, '$.run_id') "
                 "LEFT JOIN evaluation_definitions d "
                 "  ON d.definition_id = f.definition_id "
                 " AND d.version = f.definition_version "
             )
             # human current 视图（与标注队列分支共用同一谓词模板）
             where = [*self._human_current_view_conditions()]
+            where.append(self._production_session_sql(
+                "f.target_service",
+                "COALESCE(NULLIF(json_extract(f.target_json, '$.session_id'), ''), "
+                "CASE WHEN f.target_kind = 'session_feedback' THEN f.target_subject_id END, o.session_id)",
+            ))
             target_kind_cond = "f.target_kind = ?"
             definition_id_expr = "f.definition_id"
             definition_version_expr = "f.definition_version"
@@ -7817,6 +7879,13 @@ class SQLiteEvaluationStore:
     # Deletion tombstones (T18 prerequisite)
     # ------------------------------------------------------------------
 
+    async def e2e_session_source(self, service: str, session_id: str) -> str | None:
+        def lookup() -> str | None:
+            with self._connect() as conn:
+                return traffic.session_source(conn, service, session_id)
+
+        return await asyncio.to_thread(lookup)
+
     async def record_deletion_tombstone(
         self, tombstone: Mapping[str, Any]
     ) -> str:
@@ -7860,6 +7929,7 @@ class SQLiteEvaluationStore:
                     _iso(),
                 ),
             )
+            traffic.clear_session(conn, subject_kind, subject_id)
             conn.commit()
             return tombstone_id
 
@@ -7914,6 +7984,7 @@ class SQLiteEvaluationStore:
                             now,
                         ),
                     )
+                    traffic.clear_session(conn, subject_kind, subject_id)
                     inserted.append(True)
                 conn.commit()
             except Exception:

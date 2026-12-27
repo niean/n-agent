@@ -49,15 +49,15 @@ API_KEY = "judge-secret"
 CONFIG_MODEL = "judge-config-model"
 
 
-async def test_self_judge_uses_frozen_definition_model():
+async def test_self_judge_uses_current_model_for_legacy_definition():
     recorder = []
     judge = _make_judge("agent.answer_correctness", recorder,
                         lambda request: _chat_response(_score_payload(1)))
     definition = replace(_definition(), judge_model="frozen-selected-model")
     try:
-        result = await judge.evaluate(definition, _snapshot(_correctness_content(target_model="frozen-selected-model")))
+        result = await judge.evaluate(definition, _snapshot(_correctness_content(target_model=CONFIG_MODEL)))
         assert result["provenance"]["self_judge"] is True
-        assert json.loads(recorder[0].content)["model"] == "frozen-selected-model"
+        assert json.loads(recorder[0].content)["model"] == CONFIG_MODEL
     finally:
         await judge.aclose()
 
@@ -1626,9 +1626,7 @@ async def test_duplicate_chunk_content_yields_distinct_slots_and_mean():
 # ---------------------------------------------------------------------------
 
 
-def test_definition_model_overrides_adapter_model():
-    """#8：Judge 模型以冻结定义为准（definition.judge_model 优先于适配
-    器构造值）——评审请求遵循实验冻结配置，不随部署环境漂移。"""
+def test_adapter_model_overrides_legacy_definition_model():
     recorder: list[httpx.Request] = []
     judge = make_answer_correctness_judge(
         base_url=BASE_URL,
@@ -1639,12 +1637,11 @@ def test_definition_model_overrides_adapter_model():
         ),
     )
     definition = _definition(judge_params={})
-    definition.judge_model  # noqa: B018 - 形状自检（CONFIG_MODEL）
 
     asyncio.run(judge.evaluate(definition, _snapshot(_correctness_content())))
     assert recorder, "Judge 请求未发出"
     payload = json.loads(recorder[0].content)
-    assert payload["model"] == CONFIG_MODEL
+    assert payload["model"] == "adapter-default-model"
 
 
 def test_definition_rubric_and_temperature_used():
@@ -1765,11 +1762,7 @@ async def test_capture_evidence_drops_skip_scoring():
 
 
 def _stub_definition_no_model(**kwargs) -> EvaluatorDefinition:
-    """adapter-test-only 桩定义：judge_model=None（生产定义必须声明 judge_model，
-    域校验禁止 None；此处绕过校验以测试适配器回退链，不作为构造范例）。"""
-    definition = _definition(**kwargs)
-    object.__setattr__(definition, "judge_model", None)
-    return definition
+    return replace(_definition(**kwargs), judge_model=None)
 
 
 class TestDefaultSupplyResolver:
@@ -1867,7 +1860,7 @@ class TestDefaultSupplyResolver:
         assert result["provenance"]["judge_supply_source"] == "provider"
         assert result["provenance"]["judge_model"] == self.PROVIDER_MODEL
 
-    async def test_frozen_model_wins_with_provider_supply(self):
+    async def test_provider_model_wins_over_legacy_definition(self):
         recorder: list[httpx.Request] = []
         factory, _transports = self._factory_transports(
             recorder, lambda _req: _chat_response(_score_payload(1))
@@ -1884,12 +1877,11 @@ class TestDefaultSupplyResolver:
             )
         finally:
             await judge.aclose()
-        # 冻结定义命中模型，供给仍走 override（凭据不回落 env）
-        assert _body_of(recorder[0])["model"] == "frozen-selected-model"
+        assert _body_of(recorder[0])["model"] == self.PROVIDER_MODEL
         assert str(recorder[0].url) == f"{self.PROVIDER_URL}/chat/completions"
         assert recorder[0].headers["Authorization"] == f"Bearer {self.PROVIDER_KEY}"
         assert result["provenance"]["judge_supply_source"] == "provider"
-        assert result["provenance"]["judge_model"] == "frozen-selected-model"
+        assert result["provenance"]["judge_model"] == self.PROVIDER_MODEL
 
     async def test_provider_supply_with_empty_env_baseline(self):
         # 构造值三字段全空 + resolver 提供 override → 正常调用（不得写成
@@ -2068,8 +2060,7 @@ class TestDefaultSupplyResolver:
                 _stub_definition_no_model(), _snapshot(_correctness_content())
             )
             assert calls["n"] == 1
-            # 冻结定义给出模型时供给仍需解析（base_url/api_key 依赖快照），
-            # 每次 evaluate 恰调用一次
+            # 历史定义同样必须读取最新供给。
             await judge.evaluate(
                 replace(_definition(), judge_model="frozen"),
                 _snapshot(_correctness_content()),

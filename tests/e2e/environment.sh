@@ -53,7 +53,7 @@ e2e_isolation_run() {
     --shared-volumes "${N_AGENT_E2E_SHARED_VOLUMES:-}"
   )
   # 端点默认接线（2026-12-24 整改轮 Important-1，写前阻断门）：provider 取
-  # 套件 fake provider 激活后的实际回环 URL（otel_smoke/evaluation_e2e 同款
+  # 套件 fake provider 激活后的实际回环 URL（otel_e2e/evaluation_e2e 同款
   # 9999 端口），delivery 取预检 base_url 回环（与 --base-url 同源同默认）。
   # 旋钮显式声明优先（T18 显式传参通道保持）；未声明时补默认回环值——声明
   # 写种类而端点缺失时 guard 写入前阻断（build_manifest），默认接线保证实跑
@@ -89,11 +89,22 @@ e2e_isolation_run() {
 # 资源清单 JSON 落 REPORT_DIR。isolation_failure(2) 立即退出（误配下继续
 # 运行有写错目标风险，仅保留清单）；dependency_missing(3) 先落最小产物
 # （冻结清单 + 独立检查执行 + BLOCKED verdict + result.md 骨架，见
-# e2e_dependency_blocked_artifacts）再非零退出。
+# e2e_dependency_blocked_artifacts）再非零退出；阻断产物落盘或判定收口
+# 失败时不得伪报阻断，按 isolation_failure(2) 收口。
 e2e_isolation_preflight() {
   local self_dir repo_root run_id report_dir manifest rc=0
   self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   repo_root="$(cd "$self_dir/../.." && pwd)"
+  # 工作区显式授权只适用于默认目标。读取纯文本，禁止执行本地文件。
+  local permission="$repo_root/locals/e2e-project"
+  if [[ -z "${N_AGENT_E2E_COMPOSE_PROJECT+x}${N_AGENT_E2E_BASE_URL+x}${N_AGENT_E2E_PROJECT_DIR+x}${N_AGENT_E2E_COMPOSE_FILE+x}" &&
+        -z "${N_AGENT_E2E_SHARED_PROJECTS+x}${N_AGENT_E2E_OWNED_PROJECT+x}" &&
+        -f "$permission" && ! -L "$permission" &&
+        "$(<"$permission")" == "owned-shared n-agent" ]]; then
+    export N_AGENT_E2E_COMPOSE_PROJECT=n-agent
+    export N_AGENT_E2E_OWNED_PROJECT=n-agent
+    export N_AGENT_E2E_OWNED_CONFLICT_ACK="${N_AGENT_E2E_OWNED_CONFLICT_ACK-1}"
+  fi
   run_id="${N_AGENT_E2E_RUN_ID:-$(bash "$self_dir/new_run_id.sh")}"
   report_dir="${N_AGENT_E2E_REPORT_DIR:-$repo_root/locals/e2e-reports/$run_id}"
   mkdir -p "$report_dir"
@@ -103,9 +114,9 @@ e2e_isolation_preflight() {
   e2e_isolation_run guard "$run_id" > "$manifest" || rc=$?
   if [ "$rc" -ne 0 ]; then
     if [ "$rc" -eq 3 ]; then
-      # T20 guard 失败分级：dependency_missing 阻断轮留盘可判定证据
-      e2e_dependency_blocked_artifacts "$report_dir" "$run_id" \
-        || echo "E2E isolation preflight: 阻断产物落盘失败（保留清单，退出码仍为 3）" >&2
+      # T20 guard 失败分级：dependency_missing 阻断轮留盘可判定证据；
+      # 阻断产物落盘或判定收口失败时不得伪报阻断，按 isolation_failure(2) 收口
+      e2e_dependency_blocked_artifacts "$report_dir" "$run_id" || rc=2
     fi
     echo "E2E isolation preflight: 预检未通过(退出码 $rc)，资源清单: $manifest" >&2
     exit "$rc"
@@ -150,8 +161,9 @@ except Exception:
 }
 
 # T20(a) dependency_missing 阻断兜底：先落最小产物再退出（调用方保持退出
-# 码 3），保证阻断轮留有冻结清单、独立检查结果与 BLOCKED verdict 证据。
-# isolation_failure(2) 不走此路径。
+# 码 3），保证阻断轮留有冻结清单、独立检查结果与 BLOCKED verdict 证据；
+# 判定收口失败（非阻断结论、空/坏 JSON、错误版本或码不符）返回失败，由
+# 调用方按 isolation_failure(2) 收口。isolation_failure(2) 不走此路径。
 e2e_dependency_blocked_artifacts() { # <report_dir> <run_id>
   local report_dir="$1" run_id="$2"
   local self_dir repo_root
@@ -218,18 +230,35 @@ if os.path.isfile(os.path.join(dataset, "manifest.json")):
 with open(os.path.join(report_dir, "results.json"), "w", encoding="utf-8") as fh:
     json.dump(records, fh, ensure_ascii=False, indent=2)
 PYBLOCK
-  # BLOCKED verdict：scope=partial（阻断轮未覆盖整期，delivery 判 NOT_EVALUATED）
+  # BLOCKED verdict（v3 单层）：写文件前先验证退出码 3 且 JSON 为 v3
+  # BLOCKED；独立检查失败（FAIL）、空/坏 JSON、错误版本或结论与码不符
+  # 均不发布阻断报告（fail-closed，调用方按 2 收口）
   local blob rc=0
   blob="$(python3 "$self_dir/e2e_verdicts.py" evaluate \
-    --checklist "$report_dir/checklist.json" --results "$report_dir/results.json" \
-    --scope partial)" || rc=$?
-  if { [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; } || [ -z "$blob" ]; then
-    echo "E2E isolation preflight: BLOCKED 判定未产出(退出码 $rc)" >&2
+    --checklist "$report_dir/checklist.json" --results "$report_dir/results.json")" || rc=$?
+  if [ "$rc" -ne 3 ] || [ -z "$blob" ]; then
+    echo "E2E isolation preflight: BLOCKED 判定未产出或非阻断(退出码 $rc)" >&2
     return 1
   fi
-  printf '%s\n' "$blob" > "$report_dir/verdict.json"
-  printf '%s\n' "$blob" > "$report_dir/report.json"
-  VERDICT_BLOB="$blob" python3 - "$report_dir" "$run_id" <<'PYSKEL' || return 1
+  if ! printf '%s' "$blob" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if data.get("schema_version") != 3 or data.get("verdict") != "BLOCKED":
+    sys.exit(2)
+sys.exit(0)
+'; then
+    echo "E2E isolation preflight: 判定 JSON 非法或非 v3 BLOCKED，不发布阻断报告" >&2
+    return 1
+  fi
+  # 发布顺序 fail-closed：先写 result.md，最后写 verdict.json/report.json。
+  # 判定 JSON 是"已发布 v3 BLOCKED verdict"的唯一标志，放在最后保证
+  # result.md 写失败时盘上不留已发布判定与 rc=2 矛盾；回删半写 result.md
+  # （rm -f 失败不掩盖 return 1）。
+  local md_rc=0
+  VERDICT_BLOB="$blob" python3 - "$report_dir" "$run_id" <<'PYSKEL' || md_rc=$?
 import json, os, sys
 
 report_dir, run_id = sys.argv[1], sys.argv[2]
@@ -239,7 +268,7 @@ lines = [
     "",
     "- run_id: %s" % run_id,
     "- 状态: BLOCKED（专用实例依赖缺失，本轮未进入环境初始化与业务执行）",
-    "- 判定: delivery=%s e2e=%s" % (blob.get("delivery_verdict"), blob.get("e2e_verdict")),
+    "- 判定: %s" % blob.get("verdict"),
     "- 资源清单: isolation-manifest.json",
     "- 独立检查结果: results.json",
     "- 冻结清单: checklist.json",
@@ -249,6 +278,12 @@ lines = [
 with open(os.path.join(report_dir, "result.md"), "w", encoding="utf-8") as fh:
     fh.write("\n".join(lines) + "\n")
 PYSKEL
+  if [ "$md_rc" -ne 0 ]; then
+    rm -f "$report_dir/result.md"
+    return 1
+  fi
+  printf '%s\n' "$blob" > "$report_dir/verdict.json"
+  printf '%s\n' "$blob" > "$report_dir/report.json"
   return 0
 }
 

@@ -1180,7 +1180,7 @@ def register_evaluation_management_routes(
         params = dict(request.query_params)
         unknown = set(params) - {
             "created_from", "created_to", "session_id", "score_filter",
-            "cursor", "limit",
+            "cursor", "limit", "traffic",
         }
         if unknown:
             return _err(422, "protocol_invalid", f"unknown parameters: {sorted(unknown)}")
@@ -1189,13 +1189,16 @@ def register_evaluation_management_routes(
             return limit_err
         if limit < 1:
             return _err(422, "protocol_invalid", "limit 必须为正整数")
+        traffic = params.get("traffic", "all")
+        if traffic not in ("all", "production", "e2e"):
+            return _err(422, "protocol_invalid", "traffic 必须是 all、production 或 e2e")
         cursor = params.get("cursor")
         try:
             page = await score_service.list_session_scores_page(
                 created_from=params.get("created_from"), created_to=params.get("created_to"),
                 session_id=params.get("session_id") or None,
                 score_filter=params.get("score_filter") or None,
-                cursor=cursor, limit=limit,
+                cursor=cursor, limit=limit, traffic=traffic,
             )
         except EvaluationValidationError as exc:
             return _err(422, "cursor_invalid" if cursor is not None else "protocol_invalid", str(exc))

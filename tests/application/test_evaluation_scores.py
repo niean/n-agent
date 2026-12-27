@@ -208,7 +208,8 @@ async def test_session_scores_page_forwards_session_filter_and_scopes_inputs():
     assert calls == [
         (
             "session_page",
-            {"cursor": None, "limit": 50, "created_from": None, "created_to": None, "session_id": "A"},
+            {"cursor": None, "limit": 50, "created_from": None, "created_to": None,
+             "session_id": "A", "traffic": "all", "score_filter": None},
         ),
         (
             "inputs",

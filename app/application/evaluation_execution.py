@@ -106,10 +106,9 @@ class EvaluationExecutionService:
                 continue
             if row["version"] != latest.get(row["definition_id"]):
                 continue
-            full = await self.ledger.get_definition(row["definition_id"], row["version"])
             entries.append({"definition_id": row["definition_id"], "definition_version": row["version"],
                             "metric_name": row["metric_name"], "method": row["method"],
-                            "judge_model": full["definition"].get("judge_model"),
+                            "judge_model": state.get("judge_model") if row["method"] == "llm_judge" else None,
                             "executable": bool(state.get("ready") and (row["method"] != "llm_judge" or state.get("judge_ready")))})
         return {key: state.get(key) for key in ("ready", "judge_ready", "worker_ready", "target_model", "judge_model", "self_judge", "supports_vision")} | {
             "definitions": entries, "max_replicates": MAX_REPLICATES, "max_items": MAX_ITEMS, "max_queued": MAX_QUEUED,

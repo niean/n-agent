@@ -24,15 +24,15 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 case "$SUITE" in
-  all) CASE_SCRIPTS=("$SCRIPT_DIR/conversations.sh" "$SCRIPT_DIR/artifacts.sh" "$SCRIPT_DIR/otel_smoke.sh" "$SCRIPT_DIR/evaluation_e2e.sh") ;;
-  all-with-evaluation) CASE_SCRIPTS=("$SCRIPT_DIR/conversations.sh" "$SCRIPT_DIR/artifacts.sh" "$SCRIPT_DIR/otel_smoke.sh" "$SCRIPT_DIR/evaluation_e2e.sh" "$SCRIPT_DIR/evaluation_reconciliation.sh") ;;
+  all) CASE_SCRIPTS=("$SCRIPT_DIR/conversations.sh" "$SCRIPT_DIR/artifacts.sh" "$SCRIPT_DIR/otel_e2e.sh" "$SCRIPT_DIR/evaluation_e2e.sh") ;;
+  all-with-evaluation) CASE_SCRIPTS=("$SCRIPT_DIR/conversations.sh" "$SCRIPT_DIR/artifacts.sh" "$SCRIPT_DIR/otel_e2e.sh" "$SCRIPT_DIR/evaluation_e2e.sh" "$SCRIPT_DIR/evaluation_reconciliation.sh") ;;
   artifacts) CASE_SCRIPTS=("$SCRIPT_DIR/artifacts.sh") ;;
   conversations) CASE_SCRIPTS=("$SCRIPT_DIR/conversations.sh") ;;
-  otel-smoke) CASE_SCRIPTS=("$SCRIPT_DIR/otel_smoke.sh") ;;
+  otel-e2e) CASE_SCRIPTS=("$SCRIPT_DIR/otel_e2e.sh") ;;
   evaluation-e2e) CASE_SCRIPTS=("$SCRIPT_DIR/evaluation_e2e.sh") ;;
   evaluation-reconciliation) CASE_SCRIPTS=("$SCRIPT_DIR/evaluation_reconciliation.sh") ;;
   *)
-    echo "usage: tests/e2e/run.sh [all|all-with-evaluation|conversations|artifacts|otel-smoke|evaluation-e2e|evaluation-reconciliation]" >&2
+    echo "usage: tests/e2e/run.sh [all|all-with-evaluation|conversations|artifacts|otel-e2e|evaluation-e2e|evaluation-reconciliation]" >&2
     exit 2
     ;;
 esac
@@ -42,7 +42,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/environment.sh"
 # 写前阻断门接线（2026-12-24 整改轮 Important-1）：本入口编排全部子套件，
 # 声明子套件写操作种类的并集（SHARED_CONFIG_WRITE_KINDS 既有词汇）——
 # restart.sh/compose 重建=compose_override；fake provider 安装/激活与恢复
-# （otel_smoke/evaluation_e2e）=provider_activation；评估 C 类配置 PATCH 与
+# （otel_e2e/evaluation_e2e）=provider_activation；评估 C 类配置 PATCH 与
 # 恢复（evaluation_e2e/evaluation_reconciliation）=evaluation_config_restore。
 # 显式调用方旋钮优先（:= 只补缺省）；声明写种类而端点未核对/为空时 guard
 # 写入前阻断（isolation_failure 非零退出）。
@@ -77,7 +77,7 @@ export N_AGENT_E2E_REBUILT=1
 # （JSON，含 check_id→AC 映射）。all/all-with-evaluation/evaluation-e2e 含
 # 原三项（三元对账/实验/未采样迟到边界）；仅 all-with-evaluation 与
 # evaluation-reconciliation 含线上会话对账。单套件入口（conversations/
-# artifacts/otel-smoke，历史正式入口，usage 行保留）走同一冻结契约，清单为
+# artifacts/otel-e2e，历史正式入口，usage 行保留）走同一冻结契约，清单为
 # 套件级必需项。判定阶段校验执行套件与必需检查项与冻结清单一致，缺失即
 # 记执行故障（清单缺失应有检查不能通过）。
 ENTRY_ITEMS_FILE="$REPORT_DIR/entry-items.json"
@@ -98,10 +98,10 @@ JSON
 JSON
     ENTRY_RECONCILIATION=0
     ;;
-  otel-smoke)
+  otel-e2e)
     cat > "$ENTRY_ITEMS_FILE" <<'JSON'
 [
- {"check_id": "otel_smoke", "required": true, "category": "OTel", "ac_ref": "AC01"}
+ {"check_id": "otel_e2e", "required": true, "category": "OTel", "ac_ref": "AC01"}
 ]
 JSON
     ENTRY_RECONCILIATION=0
@@ -111,7 +111,7 @@ JSON
 [
  {"check_id": "conversations", "required": true, "category": "对话", "ac_ref": "AC14"},
  {"check_id": "artifacts", "required": true, "category": "制品", "ac_ref": "AC06"},
- {"check_id": "otel_smoke", "required": true, "category": "OTel", "ac_ref": "AC01"},
+ {"check_id": "otel_e2e", "required": true, "category": "OTel", "ac_ref": "AC01"},
  {"check_id": "evaluation_e2e", "required": true, "category": "评估", "ac_ref": "AC16"},
  {"check_id": "evaluation-e2e/recon-ledger-results", "required": true, "category": "评估证据", "ac_ref": "AC11"},
  {"check_id": "evaluation-e2e/experiment-replay", "required": true, "category": "评估证据", "ac_ref": "AC09"},
@@ -125,7 +125,7 @@ JSON
 [
  {"check_id": "conversations", "required": true, "category": "对话", "ac_ref": "AC14"},
  {"check_id": "artifacts", "required": true, "category": "制品", "ac_ref": "AC06"},
- {"check_id": "otel_smoke", "required": true, "category": "OTel", "ac_ref": "AC01"},
+ {"check_id": "otel_e2e", "required": true, "category": "OTel", "ac_ref": "AC01"},
  {"check_id": "evaluation_e2e", "required": true, "category": "评估", "ac_ref": "AC16"},
  {"check_id": "evaluation-e2e/recon-ledger-results", "required": true, "category": "评估证据", "ac_ref": "AC11"},
  {"check_id": "evaluation-e2e/experiment-replay", "required": true, "category": "评估证据", "ac_ref": "AC09"},
@@ -174,7 +174,7 @@ with open(os.path.join(report_dir, "entry-checklist.json"), "w", encoding="utf-8
     json.dump(doc, fh, ensure_ascii=False, indent=2, sort_keys=True)
 PY
 
-# ---- T4 调度器：预算/截止冻结、子报告预登记、收集后统一双层判定 ----
+# ---- T4 调度器：预算/截止冻结、子报告预登记、收集后统一判定 ----
 # 父进程契约（spec 第 2 节）：初始化时冻结总预算与绝对单调截止；派发前把
 # 剩余时间经环境变量传给子套件，子套件不得重置（每次派发前以冻结值重导出）。
 # 创建与消费水位查证在 T8（评估请求端）/T9（对话请求端）的实际写路径接入：
@@ -248,9 +248,10 @@ e2e_validate_child_report() { # <suite> <expected_dir> <child_exit>
 }
 
 # 收集完成后的统一判定输入：合并各子套件冻结清单与结果（suite 前缀重命名，
-# 与 e2e_verdicts.recompute_parent 同构）；对已绑定子套件按重算 e2e verdict
-# 校验退出码一致性（PASS=0、BLOCKED=3、其余=2），不符记执行故障；未绑定
-# 子套件注入合成失败项，父层不得凭空通过。
+# 与 e2e_verdicts.recompute_parent 同构）；对已绑定子套件按重算 verdict 校验
+# 退出码一致性（PASS=0、BLOCKED=3、其余=2），不符记执行故障；未绑定子套件
+# 注入合成失败项，父层不得凭空通过。父清单按 v3 冻结（freeze_checklist，
+# 含摘要），携带 layer 字段的子清单项会被拒绝（v3 fail-closed）。
 e2e_build_parent_judgment_inputs() {
   python3 - "$SCRIPT_DIR" "$REPORT_DIR" "$SUITE" <<'PY'
 import json, os, sys
@@ -259,78 +260,89 @@ script_dir, report_dir, parent_suite = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, script_dir)
 import e2e_verdicts as verdicts
 
-run_id = os.environ["N_AGENT_E2E_RUN_ID"]
-children_path = os.path.join(report_dir, "children.jsonl")
-faults_path = os.path.join(report_dir, "execution-faults.jsonl")
-faults = []
-if os.path.exists(faults_path):
-    with open(faults_path, encoding="utf-8") as fh:
+try:
+    run_id = os.environ["N_AGENT_E2E_RUN_ID"]
+    children_path = os.path.join(report_dir, "children.jsonl")
+    faults_path = os.path.join(report_dir, "execution-faults.jsonl")
+    faults = []
+    if os.path.exists(faults_path):
+        with open(faults_path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    faults.append(json.loads(line))
+                except ValueError:
+                    faults.append({"class": "unknown", "detail": line})
+
+    items, records = [], []
+    with open(children_path, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
-            try:
-                faults.append(json.loads(line))
-            except ValueError:
-                faults.append({"class": "unknown", "detail": line})
+            child = json.loads(line)
+            suite = child["suite"]
+            bound = child.get("dir")
+            if child.get("valid") and bound:
+                with open(os.path.join(bound, "checklist.json"), encoding="utf-8") as fh:
+                    checklist = json.load(fh)
+                with open(os.path.join(bound, "results.json"), encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                child_records = raw.get("records") if isinstance(raw, dict) else raw
+                # 退出码与重算 verdict 一致性（spec 第 8 节）：报告通过必须零
+                # 退出，未通过必须非零，退出码 3 为 BLOCKED 契约码；伪造
+                # BLOCKED（结果全部通过却退出 3）在此暴露为执行故障。真实
+                # 失败允许任意非零退出码，不误记执行故障。（T12 起 artifacts
+                # 子套件按同一契约产出清单与结果，无豁免分支。）
+                blob = verdicts.evaluate(checklist, child_records)
+                verdict = blob["verdict"]
+                exit_code = int(child.get("exit") or 0)
+                detail = None
+                if verdict == "PASS" and exit_code != 0:
+                    detail = ("退出码 %s 与重算 verdict PASS 不符（期望退出码 0）"
+                              % exit_code)
+                elif verdict != "PASS" and exit_code == 0:
+                    detail = ("退出码 0 与重算 verdict %s 不符（未通过必须非零退出）"
+                              % verdict)
+                elif exit_code == 3 and verdict != "BLOCKED":
+                    detail = ("退出码 3（BLOCKED 契约码）与重算 verdict %s 不符"
+                              % verdict)
+                if detail:
+                    faults.append({"class": "execution", "suite": suite, "detail": detail})
+                for item in checklist.get("items") or []:
+                    renamed = dict(item)
+                    renamed["check_id"] = "%s/%s" % (suite, item.get("check_id"))
+                    items.append(renamed)
+                for record in child_records or []:
+                    renamed = dict(record)
+                    renamed["parent_run_id"] = run_id
+                    renamed["check_id"] = "%s/%s" % (suite, record.get("check_id"))
+                    records.append(renamed)
+            else:
+                missing_id = "%s/missing-checklist" % suite
+                items.append({"check_id": missing_id, "required": True,
+                              "category": "其他"})
+                records.append({"parent_run_id": run_id, "run_id": run_id,
+                                "check_id": missing_id, "attempt": 1, "status": "FAIL",
+                                "reason": "子清单缺失: %s" % suite, "target": {}})
 
-items, records = [], []
-with open(children_path, encoding="utf-8") as fh:
-    for line in fh:
-        line = line.strip()
-        if not line:
-            continue
-        child = json.loads(line)
-        suite = child["suite"]
-        bound = child.get("dir")
-        if child.get("valid") and bound:
-            with open(os.path.join(bound, "checklist.json"), encoding="utf-8") as fh:
-                checklist = json.load(fh)
-            with open(os.path.join(bound, "results.json"), encoding="utf-8") as fh:
-                raw = json.load(fh)
-            child_records = raw.get("records") if isinstance(raw, dict) else raw
-            # 退出码与重算 verdict 一致性（spec 第 8 节）：报告通过必须零
-            # 退出，未通过必须非零，退出码 3 为 BLOCKED 契约码；伪造
-            # BLOCKED（结果全部通过却退出 3）在此暴露为执行故障。真实
-            # 失败允许任意非零退出码，不误记执行故障。（T12 起 artifacts
-            # 子套件按同一契约产出清单与结果，无豁免分支。）
-            blob = verdicts.evaluate(checklist, child_records, scope="partial")
-            verdict = blob["e2e_verdict"]
-            exit_code = int(child.get("exit") or 0)
-            detail = None
-            if verdict == "PASS" and exit_code != 0:
-                detail = ("退出码 %s 与重算 e2e verdict PASS 不符（期望退出码 0）"
-                          % exit_code)
-            elif verdict != "PASS" and exit_code == 0:
-                detail = ("退出码 0 与重算 e2e verdict %s 不符（未通过必须非零退出）"
-                          % verdict)
-            elif exit_code == 3 and verdict != "BLOCKED":
-                detail = ("退出码 3（BLOCKED 契约码）与重算 e2e verdict %s 不符"
-                          % verdict)
-            if detail:
-                faults.append({"class": "execution", "suite": suite, "detail": detail})
-            for item in checklist.get("items") or []:
-                renamed = dict(item)
-                renamed["check_id"] = "%s/%s" % (suite, item.get("check_id"))
-                items.append(renamed)
-            for record in child_records or []:
-                renamed = dict(record)
-                renamed["parent_run_id"] = run_id
-                renamed["check_id"] = "%s/%s" % (suite, record.get("check_id"))
-                records.append(renamed)
-        else:
-            missing_id = "%s/missing-checklist" % suite
-            items.append({"check_id": missing_id, "layer": "both", "required": True})
-            records.append({"parent_run_id": run_id, "run_id": run_id,
-                            "check_id": missing_id, "attempt": 1, "status": "FAIL",
-                            "reason": "子清单缺失: %s" % suite, "target": {}})
-
-with open(os.path.join(report_dir, "parent-checklist.json"), "w", encoding="utf-8") as fh:
-    json.dump({"run_id": run_id, "suite": parent_suite, "items": items}, fh, ensure_ascii=False)
-with open(os.path.join(report_dir, "parent-records.json"), "w", encoding="utf-8") as fh:
-    json.dump(records, fh, ensure_ascii=False)
-with open(os.path.join(report_dir, "parent-faults.json"), "w", encoding="utf-8") as fh:
-    json.dump(faults, fh, ensure_ascii=False)
+    # 父清单按 v3 冻结（schema_version=3 + 摘要）：套件名取真实入口
+    # （PARENT_SUITE 仅命名用途）；空清单、重复 check_id 或携带 layer 字段
+    # 的子清单项会被 freeze_checklist 拒绝，构建失败由调用方按 2 收口。
+    doc = verdicts.freeze_checklist(run_id, parent_suite, items)
+    with open(os.path.join(report_dir, "parent-checklist.json"), "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, ensure_ascii=False)
+    with open(os.path.join(report_dir, "parent-records.json"), "w", encoding="utf-8") as fh:
+        json.dump(records, fh, ensure_ascii=False)
+    with open(os.path.join(report_dir, "parent-faults.json"), "w", encoding="utf-8") as fh:
+        json.dump(faults, fh, ensure_ascii=False)
+except SystemExit:
+    raise
+except Exception as exc:
+    print("父层判定输入构建失败: %s: %s" % (type(exc).__name__, exc))
+    raise SystemExit(1)
 PY
 }
 
@@ -380,7 +392,7 @@ for case_script in "${CASE_SCRIPTS[@]}"; do
   category=对话
   case "$suite_name" in
     artifacts.sh) category=制品 ;;
-    otel_smoke.sh) category=OTel ;;
+    otel_e2e.sh) category=OTel ;;
     evaluation_e2e.sh) category=评估 ;;
     evaluation_reconciliation.sh) category=评估对账 ;;
   esac
@@ -503,36 +515,64 @@ if ! entry_errors="$(e2e_verify_entry_checklist 2>&1)"; then
   done <<< "$entry_errors"
 fi
 
-# 收集完成：统一双层判定（e2e_verdicts CLI；退出码契约 0=两层 PASS，
-# 3=存在 BLOCKED 且无 FAIL，2=其他未通过或用法/输入错误）。直跑入口
-# （evaluation-e2e/evaluation-reconciliation 及 otel-smoke/artifacts/
-# conversations 等单套件入口）按 AC18 scope=partial：delivery 判
-# NOT_EVALUATED，不得宣布本期通过。
-case "$SUITE" in
-  all|all-with-evaluation) PARENT_SCOPE=full ;;
-  *) PARENT_SCOPE=partial ;;
-esac
+# v3 判定核验（fail-closed）：解析 verdict JSON——必须是 v3 对象、结论合法
+# 且与判定退出码对应（PASS=0/BLOCKED=3/FAIL=2）；合法时输出对应退出码，
+# 异常时输出原因并以非零退出（调用方记 report 类故障并保留 incomplete）。
+e2e_validate_parent_verdict() { # <verdict_rc> <verdict_json_path>
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+
+# 非数字退出码输入转结构化错误（fail-closed，退出 1），不抛裸 traceback
+try:
+    rc = int(sys.argv[1])
+except ValueError:
+    raise SystemExit("判定退出码不是整数: %r" % (sys.argv[1],))
+try:
+    with open(sys.argv[2], encoding="utf-8") as fh:
+        blob = json.load(fh)
+except ValueError as exc:
+    raise SystemExit("verdict.json 不可解析: %s" % exc)
+if not isinstance(blob, dict):
+    raise SystemExit("verdict.json 不是 JSON 对象")
+if blob.get("schema_version") != 3:
+    raise SystemExit("判定 schema 版本不符: %r" % (blob.get("schema_version"),))
+verdict = blob.get("verdict")
+expected = {"PASS": 0, "BLOCKED": 3, "FAIL": 2}.get(verdict)
+if expected is None:
+    raise SystemExit("非法结论: %r" % (verdict,))
+if expected != rc:
+    raise SystemExit("判定 %s 对应退出码 %d，与判定退出码 %d 不符"
+                     % (verdict, expected, rc))
+print(expected)
+PY
+}
+
+# 收集完成：统一单层判定（e2e_verdicts CLI；退出码契约 0=PASS，3=BLOCKED
+# 且无 FAIL，2=其他未通过或用法/输入错误，由单一 verdict 推导）。直跑单套
+# 件入口与编排入口走同一契约：父层结论 = 子清单合并后的单一 verdict。
 # Minor 3 套件名透传：父层判定输入与 PARENT_SUITE 消费者（如
 # e2e_verdicts.recompute_parent）共用真实套件名，直跑单套件入口
 # verdict.json suite 字段真实（不再硬编码 all）。
 export PARENT_SUITE="$SUITE"
-if ! e2e_build_parent_judgment_inputs; then
-  e2e_record_fault "execution" "" "父层判定输入构建失败"
+# 异常详情并入持久化故障记录（同 entry_errors 模式）：freeze_checklist 拒绝
+# 原因等构建失败输出进入 execution-faults.jsonl/result.md；输出已自带
+# "父层判定输入构建失败" 前缀，不再重复拼接，同时回显控制台保可观测。
+if ! build_errors="$(e2e_build_parent_judgment_inputs 2>&1)"; then
+  echo "${build_errors:-父层判定输入构建失败（无输出）}" >&2
+  e2e_record_fault "execution" "" "${build_errors:-父层判定输入构建失败（无输出）}"
   exit 2
 fi
 set +e
 verdict_blob="$(python3 "$SCRIPT_DIR/e2e_verdicts.py" evaluate \
   --checklist "$REPORT_DIR/parent-checklist.json" \
   --results "$REPORT_DIR/parent-records.json" \
-  --faults "$REPORT_DIR/parent-faults.json" \
-  --scope "$PARENT_SCOPE")"
+  --faults "$REPORT_DIR/parent-faults.json")"
 verdict_rc=$?
 set -e
 if [ -z "$verdict_blob" ]; then
-  e2e_record_fault "execution" "" "双层判定未产出结果(退出码 $verdict_rc)，保留 incomplete 现场"
+  e2e_record_fault "execution" "" "判定未产出结果(退出码 $verdict_rc)，保留 incomplete 现场"
   exit 2
 fi
-final_rc="$verdict_rc"
 
 # 最终发布：显式完成后才原子 mv 到运行目录并移除 incomplete 标记；发布失败
 # 保留 incomplete、首错与清理异常，退出码改判非零（报告故障不得判通过）。
@@ -540,6 +580,29 @@ staging_dir="$REPORT_DIR/.finalizing"
 rm -rf "$staging_dir"
 mkdir -p "$staging_dir"
 printf '%s\n' "$verdict_blob" > "$staging_dir/verdict.json"
+# v3 判定核验（fail-closed）：aggregate 前解析 staging/verdict.json——必须是
+# v3 JSON 对象、结论合法且与判定 CLI 退出码对应（PASS=0/BLOCKED=3/FAIL=2）。
+# 退出码 0/3/2 由单一 verdict 推导；坏 JSON、错误版本、非法结论或码值不符
+# 一律保留 incomplete 并退出 2，禁止按用例通过兜底。
+# stderr 不并入捕获值：成功路径上的 Python 警告若混入 stdout 会使
+# final_rc 变多行非数字导致 exit "numeric argument required"；核验原因经
+# 临时文件并入故障 detail，捕获值另做纯数字校验兜底（非纯数字 fail-closed）。
+verdict_validate_err="$(mktemp)"
+if ! validated_rc="$(e2e_validate_parent_verdict "$verdict_rc" "$staging_dir/verdict.json" 2>"$verdict_validate_err")"; then
+  e2e_record_fault "report" "" "父层判定核验失败: $(tr '\n' ';' < "$verdict_validate_err" | sed 's/;$//')"
+  rm -f "$verdict_validate_err"
+  rm -rf "$staging_dir"
+  exit 2
+fi
+rm -f "$verdict_validate_err"
+case "$validated_rc" in
+  ''|*[!0-9]*)
+    e2e_record_fault "report" "" "父层判定核验输出非退出码: ${validated_rc:-空}"
+    rm -rf "$staging_dir"
+    exit 2
+    ;;
+esac
+final_rc="$validated_rc"
 # T29 遗留资源进报告：运行目录的 isolation-leftover.json（环境/子入口恢复
 # 被跳过时的遗留登记）与 verdict.json 同级暂存进 staging，聚合层消费后渲染
 # "环境恢复与遗留资源"节；文件缺失（预检未就绪或复核一致前的分支未走）时

@@ -10,7 +10,7 @@ created=0
 started=0
 published=0
 report_tool="$root/tests/e2e/result_report.py"
-BASE_URL="${N_AGENT_OTEL_SMOKE_BASE_URL:-http://127.0.0.1:8201}"
+BASE_URL="${N_AGENT_OTEL_E2E_BASE_URL:-http://127.0.0.1:8201}"
 
 # Manual-only entry: keep a standalone report, separate from the E2E suite.
 python3 "$report_tool" "$report" init-comparison "$run_id"

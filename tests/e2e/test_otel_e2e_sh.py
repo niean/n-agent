@@ -1,4 +1,4 @@
-"""宿主单测：otel_smoke.sh 观测冒烟编排脚本的静态合同（T10）。
+"""宿主单测：otel_e2e.sh 观测端到端编排脚本的静态合同（T10）。
 
 最小集合：成功链路三信号关联与脱敏、Provider 500、真实客户端断连。
 """
@@ -10,8 +10,10 @@ from pathlib import Path
 
 import pytest
 
+import test_e2e_isolation as wiring
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SMOKE_SOURCE = REPO_ROOT / "tests" / "e2e" / "otel_smoke.sh"
+SMOKE_SOURCE = REPO_ROOT / "tests" / "e2e" / "otel_e2e.sh"
 RUN_SOURCE = REPO_ROOT / "tests" / "e2e" / "run.sh"
 
 # T9 S4 锁定的 Prometheus 实际导出名称（docker/observability/
@@ -52,16 +54,16 @@ class TestRunShIntegration:
             "run.sh 缺少 exec bash 再执行"
         )
 
-    def test_all_includes_otel_smoke(self, run_sh):
+    def test_all_includes_otel_e2e(self, run_sh):
         all_line = next(
             line for line in run_sh.splitlines() if "all)" in line
         )
-        assert "otel_smoke.sh" in all_line, "all 列表未接入观测冒烟"
+        assert "otel_e2e.sh" in all_line, "all 列表未接入观测 E2E"
         for suite in ("artifacts.sh", "conversations.sh"):
             assert suite in all_line, f"既有 suite {suite} 被移除"
 
-    def test_usage_lists_otel_smoke(self, run_sh):
-        assert "otel-smoke" in run_sh, "usage 未列出 otel-smoke"
+    def test_usage_lists_otel_e2e(self, run_sh):
+        assert "otel-e2e" in run_sh, "usage 未列出 otel-e2e"
 
     def test_runner_keeps_single_rebuild_and_inherits_observability_env(
         self, run_sh
@@ -77,15 +79,15 @@ class TestRunShIntegration:
 
 
 # ---------------------------------------------------------------------------
-# otel_smoke.sh structure
+# otel_e2e.sh structure
 # ---------------------------------------------------------------------------
 
 
 class TestSmokeGating:
     def test_script_exists_and_executable(self):
-        assert SMOKE_SOURCE.is_file(), "tests/e2e/otel_smoke.sh 不存在"
+        assert SMOKE_SOURCE.is_file(), "tests/e2e/otel_e2e.sh 不存在"
         mode = SMOKE_SOURCE.stat().st_mode
-        assert mode & stat.S_IXUSR, "otel_smoke.sh 必须可执行（run.sh 直接调用）"
+        assert mode & stat.S_IXUSR, "otel_e2e.sh 必须可执行（run.sh 直接调用）"
 
     def test_self_gating_on_app_switch(self, smoke):
         """门控读取容器内应用开关，而非 compose profile。"""
@@ -119,7 +121,7 @@ class TestSmokeGating:
     def test_no_host_side_service_start(self, smoke):
         """宿主仅编排；禁止在宿主启动业务服务或观测栈。"""
         assert not re.search(r"uvicorn|python\s+(-m\s+)?app\.main", smoke), (
-            "冒烟脚本不得在宿主启动 N-Agent 服务"
+            "E2E 脚本不得在宿主启动 N-Agent 服务"
         )
         assert "127.0.0.1:8201" in smoke, "业务流量必须走容器发布端口"
 
@@ -265,3 +267,47 @@ def test_shared_backend_queries_use_independent_compose():
     assert 'obs_compose logs otel-collector' in source
     assert 'compose exec -T n-agent python3 - "$1"' not in source
     assert 'if compose exec -T n-agent python - "$TRACE_ID"' not in source
+
+
+# ---------------------------------------------------------------------------
+# T5 判定调用合同：evaluate 无 --scope；真实判定收口段以临时冻结清单+
+# 结果记录驱动真实 CLI，单一结论与 0/3/2 退出码映射。
+# ---------------------------------------------------------------------------
+
+class TestVerdictClosingContract:
+    _SUITE = "otel-e2e"
+
+    @pytest.fixture(scope="class")
+    def _smoke_source(self) -> str:
+        return SMOKE_SOURCE.read_text(encoding="utf-8")
+
+    def test_evaluate_call_has_no_scope(self, _smoke_source):
+        assert "--scope" not in _smoke_source, \
+            "evaluate 调用不得携带 --scope（v3 单层判定）"
+
+    def test_verdict_segment_pass_maps_exit_zero(self, tmp_path):
+        items, records = wiring.segment_case(self._SUITE, status="PASS")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "otel_e2e.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=0, expected_verdict="PASS")
+
+    def test_verdict_segment_blocked_maps_exit_three(self, tmp_path):
+        items, records = wiring.segment_case(self._SUITE, status="BLOCKED")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "otel_e2e.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=3, expected_verdict="BLOCKED")
+
+    def test_verdict_segment_fail_maps_exit_two(self, tmp_path):
+        items, records = wiring.segment_case(self._SUITE, status="FAIL")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "otel_e2e.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=2, expected_verdict="FAIL")

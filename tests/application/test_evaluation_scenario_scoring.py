@@ -71,11 +71,11 @@ def test_scenario_assertions_preset_registered():
     )
 
 
-def test_scenario_quality_preset_registered_with_judge_model():
+def test_scenario_quality_preset_follows_dashboard():
     defs = _preset_map("judge-model-x")
     d = defs[("agent.scenario_quality", "v3", ("agent_run", "experiment_item"))]
     assert d.method == "llm_judge"
-    assert d.judge_model == "judge-model-x"
+    assert d.judge_model is None
     assert d.output_type == "number"
     assert "turns" in d.required_fields
     assert d.target_kind == ("agent_run", "experiment_item")

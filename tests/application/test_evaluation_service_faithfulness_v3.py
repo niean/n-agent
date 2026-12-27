@@ -146,7 +146,7 @@ def test_faithfulness_v3_preset_freezes_scope_rubric_and_new_projection():
         "contexts",
     )
     assert v3.target_kind == v1.target_kind
-    assert v3.judge_model == "judge-model-a"
+    assert v3.judge_model is None
     assert v3.judge_params["temperature"] == 0
     assert v3.judge_params["rubric"] == FAITHFULNESS_SCOPE_RUBRIC
     assert v3.judge_params["contexts_projection"] == SOURCE_PROJECTION_VERSION_V3

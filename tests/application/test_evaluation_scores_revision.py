@@ -254,7 +254,7 @@ async def test_dispatch_facts_flow_into_vision_check():
 
 @pytest.mark.asyncio
 async def test_session_scores_group_by_revision_when_mixed():
-    """混合修订：顶层不合并（value=null），分组等权均值各自回算。"""
+    """混合修订（双方均有值）：顶层不合并（value=null），分组等权均值各自回算。"""
 
     class Ledger(_StaticLedger):
         async def query_composite_session_page(self, **filters):
@@ -325,8 +325,46 @@ async def test_session_scores_single_revision_receipt_plus_zero_mean_zero():
 
 
 @pytest.mark.asyncio
+async def test_session_scores_ignore_valueless_runs_for_revision_grouping():
+    """无值运行不构成修订归属（20261227 修复）：v1 有值运行 + v1.1 仅
+    evidence_missing 跳过的运行 → 会话按单一修订 v1 出值，覆盖分母如实
+    含无值运行；不产生修订分组，顶层不得降级为 unscored（覆盖率未知）。"""
+
+    class Ledger(_StaticLedger):
+        async def query_composite_session_page(self, **filters):
+            return {
+                "items": [{"target_service": "n-agent", "session_id": "conversation",
+                           "human_feedback": []}],
+                "snapshot_at": "evaluation-snapshot",
+            }
+
+    rows = [
+        _input("run-a", 1.0, revision="v1"),
+        _input("task-run", None, revision=V11, metrics=[
+            {"metric_name": "agent.task_success", "status": "skipped",
+             "typed_value": None, "skip_reason": "evidence_missing",
+             "score_revision": V11},
+        ]),
+    ]
+
+    async def registry(session_id):
+        return [_run("run-a", session_id=session_id),
+                _run("task-run", session_id=session_id)]
+
+    service = _service(Ledger(rows), registry=registry)
+    composite = (await service.list_session_scores_page())["items"][0]["composite"]
+    assert composite["status"] == "value"
+    assert composite["value"] == 1.0
+    assert composite["revision"] == "v1"
+    assert composite["scored_runs"] == 1
+    assert composite["total_runs"] == 2
+    assert "revision_groups" not in composite
+
+
+@pytest.mark.asyncio
 async def test_session_scores_group_without_values_is_null():
-    """分组内无任何可计分运行（仅受理轮）：该组 value=null。"""
+    """全部运行无值（仅受理/缺证据跳过）：不构成修订分组，顶层按单一修订
+    回退 unscored，覆盖率如实计数（20261227 语义精化：无值运行不归属修订）。"""
 
     class Ledger(_StaticLedger):
         async def query_composite_session_page(self, **filters):
@@ -355,12 +393,12 @@ async def test_session_scores_group_without_values_is_null():
 
     service = _service(Ledger(rows), receipt_facts=receipt_fact, registry=registry)
     composite = (await service.list_session_scores_page())["items"][0]["composite"]
+    assert composite["status"] == "unscored"
     assert composite["value"] is None
-    groups = {group["revision"]: group for group in composite["revision_groups"]}
-    assert groups[V11]["value"] is None
-    assert groups[V11]["status"] == "unscored"
-    assert groups["v1"]["value"] is None
-    assert groups["v1"]["status"] == "unscored"
+    assert composite["revision"] == "v1"
+    assert composite["scored_runs"] == 0
+    assert composite["total_runs"] == 2
+    assert "revision_groups" not in composite
 
 
 async def _async(value):

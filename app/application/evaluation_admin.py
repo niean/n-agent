@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Mapping
 
@@ -38,10 +39,6 @@ from app.application.evaluation_service import (
     EvaluationLedgerStore,
     EvaluationService,
     definition_from_mapping,
-)
-from app.domain.evaluation.config import (
-    EvaluationConfigValidationError,
-    validate_model_name_string,
 )
 from app.domain.evaluation.models import (
     ANSWER_RELEVANCE_V3_RUBRIC,
@@ -164,6 +161,7 @@ class EvaluationAdminService:
         store: EvaluationLedgerStore,
         *,
         judge_ready: Callable[[], Awaitable[bool]],
+        judge_state: Callable[[], Awaitable[Mapping[str, Any]]] | None = None,
         service: str = "n-agent",
         evaluation_service: EvaluationService | None = None,
     ) -> None:
@@ -171,6 +169,7 @@ class EvaluationAdminService:
         # T4：judge_ready 为 async callable——组合根供给判定含 Provider
         # secret 异步读取（registry.get_secret 无同步变体）
         self._judge_ready = judge_ready
+        self._judge_state = judge_state
         # usage 审计身份（updated_by）；注册路径委托正式注册用例
         self._service = service
         self._evaluation_service = evaluation_service or EvaluationService(store)
@@ -474,24 +473,10 @@ class EvaluationAdminService:
                     f"llm_judge 不接收 {name}（证据策略固定 snapshot，"
                     "输出 schema 固定 number，不接受外部取值范围）"
                 )
-        judge_model = payload.get("judge_model")
-        if judge_model is None:
-            # T4：None（载荷缺省）= 跟随组合根默认供给——定义材料不锁定
-            # 模型，后续 Provider 热切换不影响该定义（spec 未冻结语义）
-            pass
-        elif not isinstance(judge_model, str) or not judge_model.strip():
-            # 显式空串/空白/非字符串仍拒绝（空串 = 未声明，不是"跟随
-            # 默认"——只有 None 表示跟随默认供给）
+        if payload.get("judge_model") is not None:
             raise EvaluationValidationError(
-                "llm_judge judge_model 必须是非空字符串或 None（跟随默认）"
+                "评估器不允许指定 judge_model，请在评估模型页配置默认 Provider"
             )
-        else:
-            # 非空值经共用模型名校验（T5 单一来源，与 C 类配置覆盖同规则：
-            # 长度/控制字符/首尾空白，不静默 trim）；显式字符串冻结该模型
-            try:
-                validate_model_name_string(judge_model, allow_empty=False)
-            except EvaluationConfigValidationError as exc:
-                raise EvaluationValidationError(str(exc)) from exc
         judge_params = self._judge_params(payload.get("judge_params"))
         rubric = judge_params.get("rubric")
         material_hash: dict[str, str] = {}
@@ -526,7 +511,7 @@ class EvaluationAdminService:
             range_or_categories=None,
             direction=self._direction(payload),
             material_hash=material_hash,
-            judge_model=judge_model,
+            judge_model=None,
             judge_params=judge_params,
             timeout_seconds=self._timeout_seconds(payload, default=60),
             budget=self._budget(payload),
@@ -917,6 +902,11 @@ class EvaluationAdminService:
     async def _calibration_summary(
         self, definition: EvaluatorDefinition
     ) -> dict[str, Any] | None:
+        if definition.method == "llm_judge" and self._judge_state is not None:
+            state = await self._judge_state()
+            if not state.get("ready"):
+                return None
+            definition = replace(definition, judge_model=state.get("model"))
         definition_hash = calibration_definition_hash(definition)
         report = await self._store.get_latest_calibration_report(
             definition.definition_id, definition_hash

@@ -500,10 +500,12 @@ class TestSnapshotContent:
 
 
 class TestSyntheticProbeSessionExclusion:
-    """合成观测探针会话不进入线上评估采集：otel_smoke.sh 以 otel-smoke-
-    前缀命名探针会话（otel-smoke-good/fail/cancel-<tag>），请求与回答都是
-    脚本固定文本，判分无意义且污染评估统计与人工标注队列；抽样命中也
-    不产样本（准入层排除，同 allowlist 未命中路径 drain 证据缓冲）。"""
+    """合成会话不进入线上评估采集：E2E 合成会话统一使用 e2e- 前缀命名
+    空间——conversations_runner 业务会话（e2e-{run_id}-{suite}-{case_id}）、
+    langfuse_smoke 直写 Trace（e2e-langfuse-*）、otel_e2e.sh 观测探针
+    会话（e2e-otel-good/fail/cancel-<tag>），探针请求与回答都是脚本固定
+    文本，判分无意义且污染评估统计与人工标注队列；抽样命中也不产样本
+    （准入层排除，同 allowlist 未命中路径 drain 证据缓冲）。"""
 
     @staticmethod
     def _probe_capture(service, session_id):
@@ -513,25 +515,28 @@ class TestSyntheticProbeSessionExclusion:
             run_id="run-1",
             query="api_key=[REDACTED] DISCONNECT-PROBE",
             final_answer="TOOL-ROUND-COMPLETE answer=2",
-            model="otel-smoke-model",
+            model="otel-e2e-model",
             finish_reason="stop",
         )
 
-    def test_otel_smoke_prefix_session_not_captured_at_rate_one(self):
+    def test_e2e_prefix_session_not_captured_at_rate_one(self):
         service = make_capture_service(rate=1.0)
-        self._probe_capture(service, "otel-smoke-cancel-tag-1")
+        self._probe_capture(service, "e2e-otel-cancel-tag-1")
+        self._probe_capture(service, "e2e-1b4c2762-conversations-c1")
         assert service.queue.queued_items() == []
 
     def test_exclusion_is_reserved_prefix_match_only(self):
-        """排除仅按保留前缀：前缀出现在中间、无前缀、其它前缀的会话正常捕获。"""
+        """排除仅按保留前缀：前缀出现在中间、无前缀、旧 otel-smoke- 前缀
+        （历史命名，已迁移）的会话正常捕获。"""
         service = make_capture_service(rate=1.0)
         for session_id in (
-            "e2e-tag-otel-smoke-x",
-            "session-otel-smoke",
+            "probe-tag-e2e-x",
+            "session-probe-legacy",
+            "otel-smoke-x",
             "dashboard-1",
         ):
             self._probe_capture(service, session_id)
-        assert len(service.queue.queued_items()) == 3
+        assert len(service.queue.queued_items()) == 4
 
 
 class TestExceptionIsolation:

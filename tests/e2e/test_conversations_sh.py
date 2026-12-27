@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+import test_e2e_isolation as wiring
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_SOURCE = REPO_ROOT / "tests" / "e2e" / "conversations.sh"
 CONTAINER_NAME = "n-agent-n-agent-1"
@@ -921,3 +923,35 @@ class TestEvaluationReconciliationEntry:
         assert execs
         assert "--cleanup-only" in execs[0]["argv"]
         assert "N_AGENT_EVALUATION_LEDGER_PATH" not in execs[0]["env"]
+
+
+# ---------------------------------------------------------------------------
+# T5 判定调用合同：evaluate 无 --scope；真实判定收口段以临时冻结清单+
+# 结果记录驱动真实 CLI，单一结论与 0/3/2 退出码映射。
+# ---------------------------------------------------------------------------
+
+class TestVerdictClosingContract:
+    _SUITE = "conversations"
+
+    def test_evaluate_call_has_no_scope(self):
+        source = SCRIPT_SOURCE.read_text(encoding="utf-8")
+        assert "--scope" not in source, \
+            "evaluate 调用不得携带 --scope（v3 单层判定）"
+
+    def test_verdict_segment_pass_maps_exit_zero(self, tmp_path):
+        items, records = wiring.segment_case(self._SUITE, status="PASS")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "conversations.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=0, expected_verdict="PASS")
+
+    def test_verdict_segment_fail_maps_exit_two(self, tmp_path):
+        items, records = wiring.segment_case(self._SUITE, status="FAIL")
+        proc, report_dir = wiring.run_verdict_segment(
+            tmp_path, "conversations.sh", suite=self._SUITE, items=items,
+            records=records, base_rc=0)
+        wiring.assert_segment_verdict(
+            proc, report_dir, suite=self._SUITE,
+            expected_rc=2, expected_verdict="FAIL")

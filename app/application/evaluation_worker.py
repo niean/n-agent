@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -1712,20 +1713,22 @@ class EvaluationWorker:
         judge_request.call_seq_in_run 是本次 worker 运行内的调用序号
         （0 起），不是全局 attempt_index（后者含 claim marker 与跨 claim
         的所有行）；证据消费方不得把两者混用。"""
+        provenance = raw.get("provenance") if isinstance(raw, Mapping) else None
+        requested_model = provenance.get("judge_model") if isinstance(provenance, Mapping) else None
         request = {
             "definition_id": definition.definition_id,
             "definition_version": definition.version,
             "metric_name": definition.metric_name,
-            "judge_model": definition.judge_model,
+            "judge_model": requested_model,
             "snapshot_sha256": snapshot.content_sha256 if snapshot else None,
             "call_seq_in_run": call_no,
         }
-        judge_model = definition.judge_model
+        judge_model = requested_model
         usage_known = False
         input_tokens = output_tokens = total_tokens = None
         cost_usd = None
         if isinstance(raw, Mapping):
-            judge_model = raw.get("model") or definition.judge_model
+            judge_model = raw.get("model") or requested_model
             usage = raw.get("usage") or {}
             if isinstance(usage, Mapping):
                 input_tokens = usage.get("input_tokens")
@@ -1948,7 +1951,9 @@ class EvaluationWorker:
         if self._calibration_status_provider is None:
             return "calibration"
         try:
-            status = self._calibration_status_provider(definition)
+            # 校准按本次实际请求模型查找，不能沿用历史定义的模型或重读已切换的配置。
+            model = (judge_provenance or {}).get("judge_model")
+            status = self._calibration_status_provider(replace(definition, judge_model=model))
             if hasattr(status, "__await__"):
                 status = await status
         except Exception:
