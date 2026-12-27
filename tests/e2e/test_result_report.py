@@ -36,6 +36,205 @@ def test_otel_case_links_comparison_instead_of_one_trace_and_aggregate_rebases(t
     assert "[查看对比结果](../otel/comparison/comparison.md)" in (parent / "result.md").read_text()
 
 
+def test_aggregate_via_staging_with_link_base_then_mv_keeps_links_resolvable(tmp_path):
+    # T4 原子发布路径：aggregate 写入 staging（.finalizing），--link-base 指向
+    # 终位运行目录；mv 后相对链接必须按终位解析，不得退化为 ../staging 形式
+    # （链接解析到运行目录之外即失效）。
+    import subprocess
+    run_dir = tmp_path / "20261223-000000-abc123"
+    child = run_dir / "otel_smoke-report"
+    artifact = child / "comparison" / "comparison.md"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text("# 指标数值对比\n\nAgent 调用 Trace 列表\n")
+    state = report.new_report("run-1", comparison_only=True)
+    case = next((c for c in state["cases"] if c["id"] == "langfuse-comparison"), None)
+    assert case is not None
+    case.update(result="PASS", comparison_path="comparison/comparison.md")
+    report.finish(state, "", 0)
+    report.write_report(child, state)
+    staging = run_dir / ".finalizing"
+    completed = subprocess.run(
+        ["python3", str(Path(__file__).with_name("result_report.py")),
+         str(staging), "aggregate", "--link-base", str(run_dir), "run-1", "0", str(child)],
+        check=True, text=True, capture_output=True)
+    # 模拟 run.sh 原子发布：staging 产物 mv 到终位，staging 清空
+    for name in ("report.json", "result.md", "report.md"):
+        (staging / name).rename(run_dir / name)
+    staging.rmdir()
+    merged = json.loads((run_dir / "report.json").read_text())
+    row = next(c for c in merged["cases"] if c["id"] == "langfuse-comparison")
+    assert not row["comparison_path"].startswith(".."), (
+        "链接不得指向运行目录之外")
+    assert (run_dir / row["comparison_path"]).resolve() == artifact.resolve()
+    markdown = (run_dir / "result.md").read_text()
+    assert "[查看对比结果](otel_smoke-report/comparison/comparison.md)" in markdown
+
+
+def test_aggregate_cli_consumes_verdict_blob_and_renders_two_layer_first_screen(tmp_path):
+    # T17：run.sh 先把 verdict blob 写 staging/verdict.json 再调 aggregate；
+    # 聚合入口必须消费该 blob（apply_verdict 接入主路径），report.json 含
+    # verdict 键，result.md 首屏渲染双层判定节与两层结论行，终端打印判定行。
+    import subprocess
+    child = tmp_path / "otel"
+    state = report.new_report("run-1")
+    state["cases"][0].update(result="PASS")
+    report.finish(state, "", 0)
+    report.write_report(child, state)
+    blob = {
+        "delivery_verdict": "FAIL", "e2e_verdict": "FAIL", "scope": "full",
+        "dependencies": ["kb-adapter"], "missing_required": [], "optional_not_run": [],
+        "layers": {
+            "delivery": {"verdict": "FAIL", "required_total": 3, "passed": 1,
+                         "failed": 1, "blocked": 1,
+                         "blockers": [{"check_id": "kb-isolated-recall",
+                                       "dependencies": ["kb-routed-index"]}],
+                         "failures": [{"check_id": "kb-core", "reason": "Recall@5 0.2 < 0.5"}]},
+            "e2e": {"verdict": "FAIL", "required_total": 3, "passed": 2,
+                    "failed": 1, "blocked": 0}},
+        "faults": [], "conflicts": [],
+        "counts": {"cases": 19, "runs": 1, "tasks": 3, "slots": 3,
+                   "categories": {"功能": {"passed": 12, "total": 12}}},
+        "coverage": {"metric_coverage": {"declared": 3, "filled": 0},
+                     "formal_eligibility_coverage": {"declared": 2, "filled": 1},
+                     "macro_value": None, "diagnostic_macro_value": None},
+    }
+    staging = tmp_path / ".finalizing"
+    staging.mkdir()
+    (staging / "verdict.json").write_text(json.dumps(blob, ensure_ascii=False))
+    completed = subprocess.run(
+        ["python3", str(Path(__file__).with_name("result_report.py")),
+         str(staging), "aggregate", "--link-base", str(tmp_path), "run-1", "2", str(child)],
+        check=True, text=True, capture_output=True)
+    merged = json.loads((staging / "report.json").read_text())
+    assert merged["verdict"] == blob, "aggregate 入口必须消费 verdict blob"
+    assert merged["delivery_verdict"] == "FAIL" and merged["e2e_verdict"] == "FAIL"
+    markdown = (staging / "result.md").read_text()
+    assert "## 双层判定" in markdown
+    assert "| 结论 | FAIL | FAIL |" in markdown
+    assert markdown.index("## 双层判定") < markdown.index("## 结果汇总")
+    assert "- 阻断原因（本期交付）：kb-isolated-recall；依赖缺失：kb-routed-index" in markdown
+    assert "- 失败（本期交付）：kb-core：Recall@5 0.2 < 0.5" in markdown
+    assert "- 应评指标覆盖：0/3；正式资格覆盖：1/2" in markdown
+    assert "双层判定：本期交付 FAIL；完整 E2E FAIL" in completed.stdout
+
+
+def test_aggregate_suite_name_passthrough_for_single_suite_entry(tmp_path):
+    # D156：直跑单套件（如 run.sh evaluation-e2e）时聚合报告 suite 必须是
+    # 真实套件名而非硬编码 all；run.sh 调 aggregate 时显式透传 $SUITE。
+    import subprocess
+    child = tmp_path / "eval"
+    state = report.new_evaluation_report("run-1")
+    report.finish(state, "", 0)
+    report.write_report(child, state)
+    completed = subprocess.run(
+        ["python3", str(Path(__file__).with_name("result_report.py")),
+         str(tmp_path / "agg"), "aggregate", "--suite", "evaluation-e2e",
+         "run-1", "0", str(child)],
+        check=True, text=True, capture_output=True)
+    merged = json.loads((tmp_path / "agg" / "report.json").read_text())
+    assert merged["suite"] == "evaluation-e2e"
+    assert (tmp_path / "agg" / "result.md").read_text().startswith("E2E：evaluation-e2e；")
+
+
+def test_run_sh_passes_suite_name_to_aggregate():
+    source = Path(__file__).with_name("run.sh").read_text()
+    assert '--suite "$SUITE"' in source
+
+
+def test_run_sh_stages_isolation_leftover_next_to_verdict_for_aggregate():
+    # T29：运行目录的 isolation-leftover.json（恢复被跳过时的遗留登记）必须
+    # 与 verdict.json 同级暂存进 staging，供聚合层消费；缺失时跳过复制。
+    source = Path(__file__).with_name("run.sh").read_text()
+    assert 'cp "$REPORT_DIR/isolation-leftover.json" "$staging_dir/isolation-leftover.json"' in source
+
+
+def _aggregate_with_staging(tmp_path, staging_files):
+    import subprocess
+    child = tmp_path / "otel"
+    state = report.new_report("run-1")
+    state["cases"][0].update(result="PASS")
+    report.finish(state, "", 0)
+    report.write_report(child, state)
+    run_dir = tmp_path / "run"
+    staging = run_dir / ".finalizing"
+    staging.mkdir(parents=True)
+    for name, text in staging_files.items():
+        (staging / name).write_text(text, encoding="utf-8")
+    completed = subprocess.run(
+        ["python3", str(Path(__file__).with_name("result_report.py")),
+         str(staging), "aggregate", "--link-base", str(run_dir), "run-1", "0", str(child)],
+        check=True, text=True, capture_output=True)
+    return staging, completed
+
+
+def test_aggregate_consumes_isolation_leftover_and_renders_recovery_section(tmp_path):
+    # T29：运行目录存在 isolation-leftover.json 时，聚合报告必须消费它并在
+    # result.md 渲染"环境恢复与遗留资源"节（结论、漂移摘要、明细文件链接）。
+    leftover = {
+        "matched": False, "conclusion": "reverify_required",
+        "drift": [{"field": "container_ids", "before": ["a" * 12], "after": ["b" * 12]},
+                  {"field": "volumes", "before": ["vol-a"], "after": ["vol-b"]}],
+        "rebuild_evidence": [], "errors": [],
+        "reason": "资源身份快照不一致，放行写入前须重新验证",
+    }
+    staging, _ = _aggregate_with_staging(tmp_path, {
+        "isolation-leftover.json": json.dumps(leftover, ensure_ascii=False)})
+    merged = json.loads((staging / "report.json").read_text())
+    assert merged["isolation_leftover"] == leftover, "聚合层必须消费遗留资源登记"
+    markdown = (staging / "result.md").read_text()
+    assert "## 环境恢复与遗留资源" in markdown
+    assert "reverify_required" in markdown
+    assert "恢复被跳过，遗留资源在册" in markdown
+    assert "资源身份快照不一致，放行写入前须重新验证" in markdown
+    assert "- 资源漂移：container_ids：" in markdown
+    assert "- 资源漂移：volumes：" in markdown
+    assert "[isolation-leftover.json](isolation-leftover.json)" in markdown
+    assert markdown.index("## 环境恢复与遗留资源") < markdown.index("## 结果汇总")
+
+
+def test_aggregate_leftover_conclusion_isolated_renders_no_leftover(tmp_path):
+    # 恢复分支总会写登记文件：身份复核一致（matched=true）时节内注明无遗留。
+    leftover = {"matched": True, "conclusion": "isolated", "drift": [],
+                "rebuild_evidence": [], "errors": [], "reason": "资源身份一致"}
+    staging, _ = _aggregate_with_staging(tmp_path, {
+        "isolation-leftover.json": json.dumps(leftover, ensure_ascii=False)})
+    markdown = (staging / "result.md").read_text()
+    assert "## 环境恢复与遗留资源" in markdown
+    assert "isolated" in markdown
+    assert "无遗留资源" in markdown
+
+
+def test_aggregate_without_leftover_renders_explicit_empty_state_no_empty_link(tmp_path):
+    # 无登记文件时节内注明"本轮无遗留资源记录"；禁空链接（无 blob 不得渲染
+    # 指向不存在文件的链接）。
+    staging, _ = _aggregate_with_staging(tmp_path, {})
+    markdown = (staging / "result.md").read_text()
+    assert "## 环境恢复与遗留资源" in markdown
+    assert "本轮无遗留资源记录" in markdown
+    assert "](isolation-leftover.json)" not in markdown
+
+
+def test_aggregate_unparseable_leftover_fails_closed(tmp_path):
+    # 登记不可解析时不得静默当无遗留：按 fail-closed 记为遗留资源在册并
+    # 保留解析异常。
+    staging, _ = _aggregate_with_staging(tmp_path, {
+        "isolation-leftover.json": "not-json{"})
+    merged = json.loads((staging / "report.json").read_text())
+    blob = merged["isolation_leftover"]
+    assert blob["conclusion"] == "reverify_required"
+    assert blob["errors"], "解析异常必须保留在报告中"
+    markdown = (staging / "result.md").read_text()
+    assert "遗留资源登记不可解析" in markdown
+
+
+def test_child_suite_report_does_not_render_isolation_section(tmp_path):
+    # 子套件报告无遗留登记键，不渲染本节（避免空节噪声）。
+    state = report.new_report("run-1")
+    report.finish(state, "", 0)
+    report.write_report(tmp_path / "otel", state)
+    assert "环境恢复与遗留资源" not in (tmp_path / "otel" / "result.md").read_text()
+
+
 def test_trace_link_keeps_configured_origin_subpath_and_org():
     trace_id = "60dd333cd9bcbe72451017f4bd3d639d"
     url = report.trace_url("https://grafana.example/grafana/explore?orgId=2&panes=old", trace_id)
@@ -172,12 +371,32 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
     import os
     import shutil
     import subprocess
+    # T4 调度契约：父进程按冻结子清单统一判定，退出码 0=两层 PASS、
+    # 3=BLOCKED、2=其他未通过；子套件把 report/checklist/results 写进调度
+    # 预登记目录（日志回显 REPORT_DIR 不再被信任）。固定 run_id 供桩套件
+    # 通过父子 run_id 绑定校验。
+    run_id = "run-fixed"
     repo = tmp_path / "repo with spaces"
     scripts = repo / "tests/e2e"
     scripts.mkdir(parents=True)
-    for name in ("run.sh", "result_report.py", "trace_report.py", "tempo_query.py", "new_run_id.sh"):
+    for name in ("run.sh", "result_report.py", "trace_report.py", "tempo_query.py",
+                 "e2e_verdicts.py", "new_run_id.sh"):
         shutil.copy2(Path(__file__).with_name(name), scripts)
-    (scripts / "environment.sh").write_text('e2e_environment() { :; }\n')
+    (scripts / "environment.sh").write_text(
+        'e2e_environment() { :; }\n'
+        '# T2 预检接线桩：本测试只覆盖 run.sh 聚合逻辑，不触发真实 guard\n'
+        '# （接线行为由 test_e2e_isolation.py 沙箱用例覆盖）；仅建立运行\n'
+        '# 身份与报告目录，并放行身份复核。\n'
+        'e2e_isolation_preflight() {\n'
+        '  local root run_id dir\n'
+        '  root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"\n'
+        '  run_id="${N_AGENT_E2E_RUN_ID:-$(bash "$(dirname "${BASH_SOURCE[0]}")/new_run_id.sh")}"\n'
+        '  dir="$root/locals/e2e-reports/$run_id"\n'
+        '  mkdir -p "$dir"\n'
+        '  export N_AGENT_E2E_RUN_ID="$run_id" N_AGENT_E2E_REPORT_DIR="$dir"\n'
+        '  export N_AGENT_E2E_ISOLATION_MANIFEST="$dir/isolation-manifest.json"\n'
+        '}\n'
+        'e2e_isolation_verify() { return 0; }\n')
     docker = repo / "docker"
     docker.mkdir()
     restart = docker / "restart.sh"
@@ -186,44 +405,86 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
     (scripts / "artifacts.sh").write_text('#!/bin/sh\nexit 0\n')
     (scripts / "artifacts.sh").chmod(0o755)
 
-    def fake_suite(name, state, exit_code):
-        # 子套件契约：把子报告写进 N_AGENT_E2E_REPORT_DIR（运行目录）内，
-        # 并回显容器侧 REPORT_DIR 路径（run.sh 只取 basename 映射）。
-        body = ('#!/bin/sh\nd="$N_AGENT_E2E_REPORT_DIR/' + name + '"\n'
-                'mkdir -p "$d"\ncat > "$d/report.json" <<\'JSON_EOF\'\n'
+    def fake_suite(name, state, exit_code, status):
+        # 子套件契约（T4/T12）：report/checklist/results 写进预登记目录，
+        # 清单经 e2e_verdicts freeze CLI 冻结（评估套件带入口必需的原三项，
+        # 与真实套件冻结清单同构），结果记录逐项落盘，report.json 的
+        # exit_code 与子套件实际退出码一致（绑定校验）。
+        state = dict(state)
+        state["exit_code"] = exit_code
+        items = [{"check_id": name + "-core", "required": True,
+                  "category": "功能"}]
+        if name == "evaluation_e2e":
+            items += [{"check_id": cid, "required": True,
+                       "category": "评估证据"}
+                      for cid in ("recon-ledger-results", "experiment-replay",
+                                  "unlinked-real-run-projection")]
+        body = ('#!/bin/sh\nd="${N_AGENT_E2E_EXPECTED_REPORT_DIR:-}"\n'
+                'mkdir -p "$d"\n'
+                'cat > "$d/report.json" <<\'JSON_EOF\'\n'
                 + json.dumps(state) + '\nJSON_EOF\n'
-                'echo "REPORT_DIR /app/locals/e2e-reports/run/' + name + '"\n'
+                + 'cat > "$d/items.json" <<\'ITEMS_EOF\'\n'
+                + json.dumps(items) + '\nITEMS_EOF\n'
+                + 'python3 "$(dirname "$0")/e2e_verdicts.py" freeze --suite ' + name
+                + ' --run-id "$N_AGENT_E2E_RUN_ID" --items "$d/items.json" '
+                  '> "$d/checklist.json"\n'
+                + 'python3 - "$d" "$N_AGENT_E2E_RUN_ID" \''
+                + repr(status) + '\' <<\'REC_EOF\'\n'
+                'import json, sys\n'
+                'd, run_id, status = sys.argv[1], sys.argv[2], sys.argv[3]\n'
+                'with open(d + "/items.json", encoding="utf-8") as fh:\n'
+                '    items = json.load(fh)\n'
+                'records = [{"parent_run_id": run_id, "run_id": run_id,\n'
+                '            "check_id": i["check_id"], "case_id": i["check_id"],\n'
+                '            "attempt": 1, "status": status, "reason": "",\n'
+                '            "exit_code": 0, "target": {}} for i in items]\n'
+                'with open(d + "/results.json", "w", encoding="utf-8") as fh:\n'
+                '    json.dump(records, fh, ensure_ascii=False)\n'
+                'REC_EOF\n'
                 'exit ' + str(exit_code) + '\n')
         script = scripts / f"{name}.sh"
         script.write_text(body)
         script.chmod(0o755)
 
-    for name, state in (("conversations", {"run_id": "conv", "cases": [{"id": "c1", "verdict": "PASS", "messages": [{"id": "m1", "verdict": "PASS"}]}]}),
-                        ("otel_smoke", report.new_report("otel"))):
+    for name, state in (("conversations", {"run_id": run_id, "cases": [{"id": "c1", "verdict": "PASS", "messages": [{"id": "m1", "verdict": "PASS"}]}]}),
+                        ("otel_smoke", report.new_report(run_id))):
         if failed_suite == "missing" and name == "conversations":
             script = scripts / f"{name}.sh"
             script.write_text("#!/bin/sh\nexit 0\n")
             script.chmod(0o755)
             continue
-        fake_suite(name, state, 7 if failed_suite == name else 0)
-    fake_suite("evaluation_e2e", report.new_evaluation_report("eval"), 0)
-    completed = subprocess.run(["bash", str(scripts / "run.sh")], text=True, capture_output=True, env=os.environ)
-    assert completed.returncode == (1 if failed_suite == "missing" else 7 if failed_suite else 0), completed.stdout + completed.stderr
+        fake_suite(name, state, 7 if failed_suite == name else 0,
+                   "FAIL" if failed_suite == name else "PASS")
+    # artifacts 子套件（T12）：与 conversations/otel_smoke 同一契约产出
+    # report/checklist/results（管理检查不产生对话 Trace，单用例制品行）。
+    fake_suite("artifacts", {"run_id": run_id, "suite": "artifacts", "cases": [
+        {"category": "制品", "id": "artifacts", "name": "Artifact 管理检查",
+         "result": "PASS", "trace_id": None, "trace_url": None, "reason": ""}]},
+        0, "PASS")
+    fake_suite("evaluation_e2e", report.new_evaluation_report(run_id), 0, "PASS")
+    completed = subprocess.run(
+        ["bash", str(scripts / "run.sh")], text=True, capture_output=True,
+        env=dict(os.environ, N_AGENT_E2E_RUN_ID=run_id))
+    # T4 双层退出码：真实失败（含子套件非契约码 7）统一按 FAIL 判定退出 2；
+    # 失败不再中断调度（continue-on-failure），全部子报告都进入聚合。
+    assert completed.returncode == (2 if failed_suite else 0), (
+        completed.stdout + completed.stderr)
     summaries = [p for p in (repo / "locals/e2e-reports").glob("*/report.json")
                  if json.loads(p.read_text()).get("suite") == "all"]
     assert len(summaries) == 1
     merged = json.loads(summaries[0].read_text())
     categories = list(dict.fromkeys(c["category"] for c in merged["cases"]))
-    assert categories == (["对话"] if failed_suite else ["对话", "制品", "OTel", "评估"])
+    assert categories == ["对话", "制品", "OTel", "评估"]
     assert merged["exit_code"] == completed.returncode
     if failed_suite == "missing":
         assert any(case["result"] == "FAIL" for case in merged["cases"])
     if failed_suite == "conversations":
         # 用户裁定（2026-12-20）：套件级"套件执行或清理"行不是用例，不再
         # 生成。套件退出非零但用例全部通过时，失败仅由汇总头部退出码承载
-        # （结果内容是唯一事实源，不为退出码单独造行）。
-        assert all(case["result"] == "PASS" for case in merged["cases"])
-        assert merged["exit_code"] == 7
+        # （结果内容是唯一事实源，不为退出码单独造行）；退出码按 T4 双层
+        # 判定契约归一为 2（FAIL），不再透传子套件原始退出码 7。
+        assert all(case["result"] != "FAIL" for case in merged["cases"])
+        assert merged["exit_code"] == 2
 
 
 def test_cli_writes_result_file_and_prints_only_summary_and_location(tmp_path):

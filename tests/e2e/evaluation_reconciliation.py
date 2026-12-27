@@ -450,6 +450,46 @@ def _match_task_sample(samples, task_id):
     return None
 
 
+# 同名旧样本排除容差（秒）：本轮样本在回合执行期间捕获，必然晚于该会话
+# 首个应评事件的 start_ns（同机时钟因果顺序，非按时间猜配）。容差只吸收
+# 调度/计时抖动，不改变因果方向：捕获早于（会话地板 - 容差）的样本证明
+# 属于其他轮次，按本轮身份核对排除出匹配池与漂移扫描（AC14）。
+ROUND_FLOOR_TOLERANCE_SECONDS = 2.0
+
+
+def _provably_other_round_sample_ids(events, samples):
+    """按本轮身份找出同名旧样本（AC14）：样本捕获时间早于其会话首个应评
+    事件开始时间（减容差）的，证明属于其他轮次，返回需排除的 sample_id。
+
+    因果依据：本轮回合的样本在回合执行期间由服务端捕获，晚于回合开始的
+    start_ns；旧轮样本即使复用本轮会话身份（同名旧样本），其 captured_at
+    也早于本轮会话地板。缺 captured_at、事件缺 start_ns 或会话无事件的
+    样本无法证明旧轮，保守保留（不扩大排除面）。
+    """
+    floors: dict[str, float] = {}
+    for e in events:
+        session = e.get("session_id")
+        start_ns = e.get("start_ns") or 0
+        if not session or not start_ns:
+            continue
+        floor = start_ns / 1e9 - ROUND_FLOOR_TOLERANCE_SECONDS
+        if session not in floors or floor < floors[session]:
+            floors[session] = floor
+    if not floors:
+        return frozenset()
+    stale = set()
+    for s in samples:
+        session = s.get("session_id")
+        if session not in floors:
+            continue
+        captured = _parse_epoch(s.get("captured_at"))
+        if captured is None:
+            continue
+        if captured < floors[session]:
+            stale.add(s.get("sample_id"))
+    return frozenset(stale)
+
+
 def _classify_metric(job_row, result_row, definition, deadline_crossed,
                      deliveries_by_result, expected_sinks=None):
     """单个定义 x 事件的预期评估 -> 指标对账行。"""
@@ -528,6 +568,10 @@ def classify_events(events, ledger, *, deadline_crossed=False,
     运行会话内未被任何事件关联的样本记 unlinked（归属漂移）；
     非本运行会话的样本（探针/同期套件）被读取门面限定排除。
 
+    同名旧样本（旧轮写入本轮会话身份、捕获早于会话首轮事件开始的样本）
+    按本轮身份核对排除出匹配池/unknown 池/漂移扫描（AC14，因果地板 +
+    ROUND_FLOOR_TOLERANCE_SECONDS 容差，见 _provably_other_round_sample_ids）。
+
     expected_sinks：部署装配的预期投递 sink 集（如 {"otel","langfuse"}，
     由 expected_sinks_from_env 按容器环境判定；None = 不做 sink 完整性
     预期）。有值结果的每个预期 sink 必须有投递行，缺失 -> missing
@@ -539,6 +583,13 @@ def classify_events(events, ledger, *, deadline_crossed=False,
     evaluation_on = bool(capture) and bool(ledger.get("evaluation_enabled",
                                                           True))
     samples = ledger.get("samples", [])
+    # 同名旧样本按本轮身份核对（AC14）：旧轮写入本轮会话身份的样本早于
+    # 会话首轮事件开始，证明属于其他轮次——排除出匹配池、unknown 池与
+    # 漂移扫描（"排除已证明属于其他轮次的记录"）。
+    stale_ids = _provably_other_round_sample_ids(events, samples)
+    if stale_ids:
+        samples = [s for s in samples
+                   if s.get("sample_id") not in stale_ids]
     jobs_by_sample = _index_jobs(ledger)
     results_by_job = _index_results(ledger)
     deliveries_by_result = {}

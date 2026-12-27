@@ -7,6 +7,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
+# 套件身份（T12 子报告绑定）：run.sh 编排下由调用入口下发（如
+# evaluation_reconciliation），独立运行按本脚本名。
+SUITE_NAME="${N_AGENT_E2E_SUITE_NAME:-conversations}"
 # 容器名由 docker/ 下 compose 项目名（n-agent）与服务名（n-agent）派生
 CONTAINER_NAME="n-agent-n-agent-1"
 DEFAULT_BASE_URL="http://127.0.0.1:8201"
@@ -105,12 +108,28 @@ fi
 # Cleanup-only never sends turns and must not restart the deployment.
 if [ "$MODE" = replay ]; then
   source "$SCRIPT_DIR/environment.sh"
+  # 写前阻断门接线（2026-12-24 整改轮 Important-1）：本轮实际写操作按
+  # SHARED_CONFIG_WRITE_KINDS 既有词汇声明——restart.sh/compose 重建=
+  # compose_override；Runner 评估对账共用本入口且结束时段执行 C 类评估
+  # 配置注入与恢复（apply/restore_evaluation_config）=
+  # evaluation_config_restore。显式调用方旋钮优先（:= 只补缺省）；声明写
+  # 种类而端点未核对/为空时 guard 写入前阻断（isolation_failure 非零退出）。
+  : "${N_AGENT_E2E_WRITE_KINDS:=compose_override,evaluation_config_restore}"
+  export N_AGENT_E2E_WRITE_KINDS
+  # 只读隔离预检：早于 e2e_environment、trap、重建与业务请求
+  e2e_isolation_preflight
   e2e_environment default "$0" ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
 fi
 
 # ---- 回放模式：先重建服务（run.sh 已重建则跳过），成功后再 inspect ----
 if [ "$MODE" = "replay" ] && [ "${N_AGENT_E2E_REBUILT:-0}" != "1" ]; then
   (cd "$REPO_ROOT/docker" && bash ./restart.sh)
+  # 启动后复核资源身份一致才放行业务写入（预检清单由入口预检生成）
+  if ! e2e_isolation_verify "$N_AGENT_E2E_ISOLATION_MANIFEST" \
+      "${N_AGENT_E2E_ISOLATION_MANIFEST%/*}/isolation-reverify.json"; then
+    echo "conversations.sh: 重启后资源身份与预检清单不一致，停止业务写入" >&2
+    exit 2
+  fi
 fi
 
 MOUNTS_JSON="$(docker inspect "$CONTAINER_NAME" --format '{{json .Mounts}}')" \
@@ -125,8 +144,13 @@ if [ "$MODE" = "replay" ]; then
   mkdir -p "$REPO_REAL/locals/e2e-reports"
   REPORTS_REAL="$(resolve_dir "$REPO_REAL/locals/e2e-reports")"
   # run.sh 编排时导出 N_AGENT_E2E_REPORT_DIR：Runner 报告嵌套进单次运行目录，
-  # 不再落报告根顶层（单次运行内容全部收敛在一个目录）。
-  if [ -n "${N_AGENT_E2E_REPORT_DIR:-}" ]; then
+  # 不再落报告根顶层（单次运行内容全部收敛在一个目录）。T12 子报告绑定：
+  # 预登记目录（N_AGENT_E2E_EXPECTED_REPORT_DIR）优先——Runner 报告与冻结
+  # 清单/结果记录必须写入该目录，供 run.sh 绑定校验。
+  if [ -n "${N_AGENT_E2E_EXPECTED_REPORT_DIR:-}" ]; then
+    mkdir -p "$N_AGENT_E2E_EXPECTED_REPORT_DIR"
+    RUN_REPORTS_REAL="$(resolve_dir "$N_AGENT_E2E_EXPECTED_REPORT_DIR")"
+  elif [ -n "${N_AGENT_E2E_REPORT_DIR:-}" ]; then
     mkdir -p "${N_AGENT_E2E_REPORT_DIR}"
     RUN_REPORTS_REAL="$(resolve_dir "$N_AGENT_E2E_REPORT_DIR")"
   fi
@@ -240,13 +264,177 @@ if [ "$MODE" = "replay" ]; then
       EXEC_ENV+=(-e "$name")
     fi
   done
+  # T12 子报告绑定（仅编排模式）：预登记目录存在时透传该目录与父轮 run_id，
+  # Runner 采用父轮 run_id 并把报告直接写入预登记目录；独立运行不透传任何
+  # 评估外 env（保持既有白名单行为）。
+  if [ -n "${N_AGENT_E2E_EXPECTED_REPORT_DIR:-}" ]; then
+    for name in N_AGENT_E2E_RUN_ID N_AGENT_E2E_EXPECTED_REPORT_DIR; do
+      if [ -n "${!name:-}" ]; then
+        EXEC_ENV+=(-e "$name")
+      fi
+    done
+    # T24 套件维度（D155 首要根因）：编排模式所有子套件共用父轮 run_id，
+    # Runner 必须把套件名编入业务会话 ID（e2e-{run_id}-{suite}-{case_id}），
+    # 禁止跨套件共享业务会话身份（spec 第 2 节）。套件名取宿主侧 SUITE_NAME
+    # （N_AGENT_E2E_SUITE_NAME 缺省 conversations），显式传值不依赖宿主导出；
+    # 直跑不透传，Runner 回退既有格式。
+    EXEC_ENV+=(-e "N_AGENT_E2E_SUITE_NAME=$SUITE_NAME")
+  fi
 fi
+
+# ---- T12 编排模式契约收口：冻结清单 -> 执行 -> 结果记录与双层 verdict ----
+EXPECTED_REPORT_DIR=""
+if [ "$MODE" = "replay" ] && [ -n "${N_AGENT_E2E_EXPECTED_REPORT_DIR:-}" ]; then
+  EXPECTED_REPORT_DIR="$N_AGENT_E2E_EXPECTED_REPORT_DIR"
+  # 冻结清单（测试后不可缩小）：数据集用例逐项（--only 过滤）+ 清理检查；
+  # 对账入口追加线上会话对账项。清单摘要由 e2e_verdicts freeze 统一计算。
+  DATASET_DIR="$REPO_ROOT/tests/e2e/conversations" \
+  ONLY_VALUE="$ONLY_VALUE" SEEN_ONLY="$SEEN_ONLY" \
+  SUITE_NAME="$SUITE_NAME" EXPECTED_REPORT_DIR="$EXPECTED_REPORT_DIR" \
+  python3 - <<'PY'
+import json, os
+from pathlib import Path
+
+dataset = Path(os.environ["DATASET_DIR"])
+only = ({x.strip() for x in os.environ["ONLY_VALUE"].split(",") if x.strip()}
+        if os.environ["SEEN_ONLY"] == "1" else None)
+items = []
+for f in sorted(dataset.glob("*.json")):
+    cid = json.loads(f.read_text(encoding="utf-8")).get("id")
+    if not cid or (only and cid not in only):
+        continue
+    items.append({"check_id": cid, "required": True, "category": "对话",
+                  "ac_ref": "AC14"})
+items.append({"check_id": "suite-cleanup", "required": True, "category": "质量断言"})
+if os.environ["SUITE_NAME"] == "evaluation_reconciliation":
+    items.append({"check_id": "online-session-reconciliation",
+                  "required": True, "category": "评估对账", "ac_ref": "AC14"})
+with open(os.path.join(os.environ["EXPECTED_REPORT_DIR"], "items.json"),
+          "w", encoding="utf-8") as fh:
+    json.dump(items, fh, ensure_ascii=False)
+PY
+  python3 "$SCRIPT_DIR/e2e_verdicts.py" freeze --suite "$SUITE_NAME" \
+    --run-id "${N_AGENT_E2E_RUN_ID:?N_AGENT_E2E_RUN_ID missing}" \
+    --items "$EXPECTED_REPORT_DIR/items.json" \
+    > "$EXPECTED_REPORT_DIR/checklist.json" \
+    || fail "conversations checklist freeze failed"
+fi
+
+finalize_child_contract() { # $1=runner_rc -> 双层判定收口后的最终退出码
+  # 收口函数自管错误处理（set +e）：判定未产出结果按 2 收口，不让 set -e
+  # 把失败掩盖成 runner 退出码透传。
+  set +e
+  local runner_rc="$1" result="$1" verdict_blob verdict_rc final_rc
+  # 第一步：结果记录落盘（不写 exit_code——与 otel/artifacts 对齐，report.json
+  # 的 exit_code 必须在 verdict 计算并折算出最终退出码之后注入，否则
+  # runner_rc=0 而 verdict FAIL 时（如对账 degraded）绑定校验会因退出码
+  # 不符丢弃真实子报告换 missing 兜底，污染证据链）
+  CHECKLIST_JSON="$EXPECTED_REPORT_DIR/checklist.json" \
+  SUITE_NAME="$SUITE_NAME" \
+  python3 - "$EXPECTED_REPORT_DIR/report.json" \
+    "$EXPECTED_REPORT_DIR/results.json" <<'PY'
+import json, os, sys
+
+report_path, results_path = sys.argv[1], sys.argv[2]
+with open(report_path, encoding="utf-8") as fh:
+    report = json.load(fh)
+
+def parent_id():
+    return os.environ.get("N_AGENT_E2E_RUN_ID")
+
+records = []
+for case in report.get("cases") or []:
+    verdict = (case.get("verdict") or "FAIL").upper()
+    if verdict == "RUNNING":
+        verdict = "FAIL"
+    records.append({
+        "parent_run_id": parent_id(),
+        "run_id": report.get("run_id"),
+        "check_id": case.get("id"),
+        "case_id": case.get("id"),
+        "attempt": max(1, int(case.get("attempt_count") or 1)),
+        "status": "PASS" if verdict == "PASS" else "FAIL",
+        "reason": case.get("reason") or "",
+        "target": {},
+    })
+cleanup = report.get("cleanup") or {}
+cleanup_failed = bool(cleanup.get("failed"))
+records.append({
+    "parent_run_id": parent_id(),
+    "run_id": report.get("run_id"),
+    "check_id": "suite-cleanup",
+    "case_id": "suite-cleanup",
+    "attempt": 1,
+    "status": "FAIL" if cleanup_failed else "PASS",
+    "reason": "; ".join(str(f.get("reason") or f)
+                        for f in cleanup.get("failed") or []),
+    "target": {},
+})
+if os.environ["SUITE_NAME"] == "evaluation_reconciliation":
+    recon = report.get("reconciliation") or {}
+    if recon.get("passed"):
+        recon_status, recon_reason = "PASS", ""
+    elif recon.get("skipped"):
+        recon_status, recon_reason = "SKIP", recon.get("reason") or ""
+    else:
+        orphans = len((recon.get("classification") or {}).get("orphans") or [])
+        recon_status = "FAIL"
+        recon_reason = recon.get("reason") or (
+            "%d 个孤行" % orphans if orphans else "对账未收敛")
+    records.append({
+        "parent_run_id": parent_id(),
+        "run_id": report.get("run_id"),
+        "check_id": "online-session-reconciliation",
+        "case_id": "online-session-reconciliation",
+        "attempt": 1,
+        "status": recon_status,
+        "reason": recon_reason,
+        "target": {},
+    })
+with open(results_path, "w", encoding="utf-8") as fh:
+    json.dump({"records": records}, fh, ensure_ascii=False, indent=2)
+PY
+  verdict_blob="$(python3 "$SCRIPT_DIR/e2e_verdicts.py" evaluate \
+    --checklist "$EXPECTED_REPORT_DIR/checklist.json" \
+    --results "$EXPECTED_REPORT_DIR/results.json" \
+    --scope partial 2>/dev/null)"
+  verdict_rc=$?
+  if [ -n "$verdict_blob" ]; then
+    printf '%s\n' "$verdict_blob" > "$EXPECTED_REPORT_DIR/suite-verdict.json"
+    final_rc="$result"
+    case "$verdict_rc" in
+      # 清单未声明 expected_skip，BLOCKED（契约码 3）不可达；出现即视为
+      # 判定器行为异常，按 2 收口（fail-closed）
+      0) [ "$final_rc" -ne 0 ] || final_rc=0 ;;
+      *) final_rc=2 ;;
+    esac
+  else
+    echo "FAIL: e2e_verdicts 判定未产出结果（退出码 ${verdict_rc}），不判通过" >&2
+    final_rc=2
+  fi
+  # 第二步：exit_code 注入（绑定校验要求 report.json 的 exit_code 与契约
+  # 收口后的最终退出码一致；报告由 Runner 统一脱敏后原子写入，此处仅注入
+  # 退出码字段）。注入失败按 2 收口，不判通过。
+  python3 - "$EXPECTED_REPORT_DIR/report.json" "$final_rc" <<'PY'
+import json, sys
+
+report_path, exit_code = sys.argv[1], int(sys.argv[2])
+with open(report_path, encoding="utf-8") as fh:
+    report = json.load(fh)
+report["exit_code"] = exit_code
+with open(report_path, "w", encoding="utf-8") as fh:
+    json.dump(report, fh, ensure_ascii=False, indent=2)
+PY
+  [ $? -eq 0 ] || { echo "FAIL: report.json exit_code 注入失败，不判通过" >&2; final_rc=2; }
+  printf '%s\n' "$final_rc"
+}
 
 # ---- 独立 argv 数组执行 Runner，透传退出码 ----
 if [ "$MODE" = "replay" ]; then
   RUNNER_ARGS=(
     --dataset-dir "$CONTAINER_REPO/tests/e2e/conversations"
-    # 编排模式下嵌套运行目录；独立运行落报告根（Runner 自建新命名目录）
+    # 编排模式下 Runner 直接写入预登记目录；独立运行落报告根
+    # （Runner 自建新命名目录）
     --report-dir "${CONTAINER_RUN_REPORTS:-$CONTAINER_REPORTS}"
     --base-url "$BASE_URL"
   )
@@ -258,6 +446,16 @@ else
   RUNNER_ARGS=(--cleanup-only "$CONTAINER_MANIFEST")
 fi
 
+runner_rc=0
 docker exec ${EXEC_ENV[@]+"${EXEC_ENV[@]}"} "$CONTAINER_NAME" \
   python "$CONTAINER_REPO/tests/e2e/conversations_runner.py" \
-  ${RUNNER_ARGS[@]+"${RUNNER_ARGS[@]}"}
+  ${RUNNER_ARGS[@]+"${RUNNER_ARGS[@]}"} || runner_rc=$?
+
+if [ -n "$EXPECTED_REPORT_DIR" ]; then
+  if ! final_rc="$(finalize_child_contract "$runner_rc")"; then
+    echo "FAIL: conversations 契约收口失败，不判通过" >&2
+    exit 2
+  fi
+  exit "$final_rc"
+fi
+exit "$runner_rc"

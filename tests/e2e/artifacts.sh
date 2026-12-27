@@ -13,8 +13,38 @@
 
 # Isolate autonomous skill evolution for this suite and every child/restart.
 source "$(dirname "${BASH_SOURCE[0]}")/environment.sh"
+# 写前阻断门接线（2026-12-24 整改轮 Important-1）：本轮实际写操作按
+# SHARED_CONFIG_WRITE_KINDS 既有词汇声明——environment.sh 层 restart.sh
+# 重建=compose_override；制品 CRUD/PATCH 属本轮业务写，非共享配置写。
+# 显式调用方旋钮优先（:= 只补缺省）；声明写种类而端点未核对/为空时 guard
+# 写入前阻断（isolation_failure 非零退出）。
+: "${N_AGENT_E2E_WRITE_KINDS:=compose_override}"
+export N_AGENT_E2E_WRITE_KINDS
+# 只读隔离预检：早于 e2e_environment、trap、重建与业务请求
+e2e_isolation_preflight
 e2e_environment default "$0" "$@"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
+
+# 报告契约（T12）：run.sh 编排时写入预登记目录并使用父轮 run_id；独立运行
+# 落报告根。清单先冻结后执行（测试后不可缩小），子报告绑定校验要求
+# report.json/checklist.json/results.json 齐备且退出码一致。
+if [ -n "${N_AGENT_E2E_EXPECTED_REPORT_DIR:-}" ]; then
+  REPORT_DIR="$N_AGENT_E2E_EXPECTED_REPORT_DIR"
+else
+  REPORT_DIR="${N_AGENT_E2E_REPORT_DIR:-$REPO_ROOT/locals/e2e-reports}/management-checks-$(bash "$SCRIPT_DIR/new_run_id.sh")"
+fi
+REPORT_RUN_ID="${N_AGENT_E2E_RUN_ID:-management-checks-$(bash "$SCRIPT_DIR/new_run_id.sh")}"
+mkdir -p "$REPORT_DIR"
+cat > "$REPORT_DIR/items.json" <<'JSON'
+[{"check_id": "artifacts-workbench", "required": true, "category": "制品", "ac_ref": "AC06"}]
+JSON
+python3 "$SCRIPT_DIR/e2e_verdicts.py" freeze --suite artifacts --run-id "$REPORT_RUN_ID" \
+  --items "$REPORT_DIR/items.json" > "$REPORT_DIR/checklist.json" \
+  || { echo "FAIL: artifacts checklist freeze failed" >&2; exit 2; }
+
+suite_rc=0
 (
   set -eu
   set -o pipefail
@@ -936,4 +966,36 @@ PYEOF
   echo "[Artifact E2E] 13. ok (CAS conflict -> 409, no silent overwrite)"
 
   echo "[Artifact E2E] PASS"
-)
+) || suite_rc=$?
+
+# 子套件契约收口（T12）：report.json（exit_code 与实际退出码一致，绑定校验）
+# + results.json + 双层 verdict（scope=partial，直跑未覆盖整期 delivery 判
+# NOT_EVALUATED）；退出码契约 0=PASS、3=BLOCKED、2=FAIL/判定错误。
+verdict=PASS
+[ "$suite_rc" -eq 0 ] || verdict=FAIL
+# report.json 直接落盘：套件名必须为 artifacts（run.sh 子报告绑定校验按
+# 登记套件名核对；管理检查不产生对话 Trace，单用例制品行）
+printf '{"run_id":"%s","suite":"artifacts","schema_version":2,"exit_code":%s,"cases":[{"category":"制品","id":"artifacts-workbench","name":"Artifact 制品工作台","result":"%s","trace_id":null,"trace_url":null,"reason":"管理接口与文件/配置检查不产生对话 Trace"}]}\n' \
+  "$REPORT_RUN_ID" "$suite_rc" "$verdict" > "$REPORT_DIR/report.json" \
+  || { echo "FAIL: artifacts report write failed" >&2; exit 2; }
+printf '[{"parent_run_id":"%s","run_id":"%s","check_id":"artifacts-workbench","case_id":"artifacts-workbench","attempt":1,"status":"%s","reason":"","exit_code":%s,"target":{}}]\n' \
+  "$REPORT_RUN_ID" "$REPORT_RUN_ID" "$verdict" "$suite_rc" > "$REPORT_DIR/results.json"
+verdict_blob="$(python3 "$SCRIPT_DIR/e2e_verdicts.py" evaluate \
+  --checklist "$REPORT_DIR/checklist.json" --results "$REPORT_DIR/results.json" \
+  --scope partial 2>/dev/null)"
+verdict_rc=$?
+if [ -n "$verdict_blob" ]; then
+  printf '%s\n' "$verdict_blob" > "$REPORT_DIR/suite-verdict.json"
+  final_rc="$suite_rc"
+  case "$verdict_rc" in
+    0) [ "$final_rc" -ne 0 ] || final_rc=0 ;;
+    3) final_rc=3 ;;
+    *) final_rc=2 ;;
+  esac
+else
+  echo "FAIL: e2e_verdicts 判定未产出结果（退出码 ${verdict_rc}），不判通过" >&2
+  final_rc=2
+fi
+python3 "$SCRIPT_DIR/result_report.py" "$REPORT_DIR" finish "" "$final_rc" \
+  || { echo "FAIL: artifacts report finish failed" >&2; final_rc=2; }
+exit "$final_rc"

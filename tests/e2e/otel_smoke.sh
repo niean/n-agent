@@ -7,6 +7,15 @@
 # environment overlays, dashboard checks or backend restarts.
 # Isolate autonomous skill evolution for this suite and every child/restart.
 source "$(dirname "${BASH_SOURCE[0]}")/environment.sh"
+# 写前阻断门接线（2026-12-24 整改轮 Important-1）：本轮实际写操作按
+# SHARED_CONFIG_WRITE_KINDS 既有词汇声明——environment.sh 层 restart.sh
+# 重建=compose_override；fake provider 安装/激活与恢复=provider_activation。
+# 显式调用方旋钮优先（:= 只补缺省）；声明写种类而端点未核对/为空时 guard
+# 写入前阻断（isolation_failure 非零退出）。
+: "${N_AGENT_E2E_WRITE_KINDS:=compose_override,provider_activation}"
+export N_AGENT_E2E_WRITE_KINDS
+# 只读隔离预检：早于 e2e_environment、trap、重建与业务请求
+e2e_isolation_preflight
 e2e_environment default "$0" "$@"
 
 set -uo pipefail
@@ -23,8 +32,17 @@ HEALTH_ATTEMPTS=90
 
 RUN_TAG="otel-smoke-$(date +%s)-$$"
 # 报告目录统一新命名（UTC+8 时间戳 + 6 位随机后缀）；run.sh 编排时嵌套进
-# N_AGENT_E2E_REPORT_DIR 指向的单次运行目录，独立运行落报告根。
-REPORT_DIR="${N_AGENT_E2E_REPORT_DIR:-$REPO_ROOT/locals/e2e-reports}/otel-smoke-$(bash "$SCRIPT_DIR/new_run_id.sh")"
+# N_AGENT_E2E_REPORT_DIR 指向的单次运行目录，并使用调度器预登记的
+# N_AGENT_E2E_EXPECTED_REPORT_DIR（子报告绑定校验要求写入预登记目录）；
+# 独立运行落报告根。
+if [ -n "${N_AGENT_E2E_EXPECTED_REPORT_DIR:-}" ]; then
+  REPORT_DIR="$N_AGENT_E2E_EXPECTED_REPORT_DIR"
+else
+  REPORT_DIR="${N_AGENT_E2E_REPORT_DIR:-$REPO_ROOT/locals/e2e-reports}/otel-smoke-$(bash "$SCRIPT_DIR/new_run_id.sh")"
+fi
+# 报告/清单/结果记录 run_id：编排时必须等于父轮 run_id（run.sh 子报告绑定
+# 校验），直跑时回退本轮套件标识。
+REPORT_RUN_ID="${N_AGENT_E2E_RUN_ID:-$RUN_TAG}"
 TRACE_PAGE_URL=""
 # Credential-format sentinel: sanitized detail text is allowed, credentials are not.
 SENTINEL="E2EOTELSENTINEL-$(date +%s)-$$"
@@ -922,6 +940,57 @@ PY
 cleanup() {
   local result=$?
   set +e
+  # 判定契约收口（T12）：results.json + 双层 verdict（scope=partial，直跑
+  # 未覆盖整期 delivery 判 NOT_EVALUATED）；退出码契约 0=PASS、3=BLOCKED、
+  # 2=FAIL/判定错误。finish（写入最终 exit_code 与 Trace 链接）在契约收口
+  # 之后调用，保证 report.json 的 exit_code 与子套件实际退出码一致。
+  if [ -f "$REPORT_DIR/checklist.json" ] && [ -f "$REPORT_DIR/report.json" ]; then
+    CHECKLIST_JSON="$REPORT_DIR/checklist.json" python3 - "$REPORT_DIR/report.json" \
+      "$REPORT_DIR/results.json" <<'PY'
+import json, os, sys
+
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+records = []
+for case in report.get("cases") or []:
+    status = case.get("result") or "FAIL"
+    if status == "RUNNING":
+        status = "FAIL"
+    records.append({
+        "parent_run_id": os.environ.get("N_AGENT_E2E_RUN_ID"),
+        "run_id": report.get("run_id"),
+        "check_id": case.get("id"),
+        "case_id": case.get("id"),
+        "attempt": 1,
+        "status": status,
+        "reason": case.get("reason") or "",
+        "target": {},
+    })
+if not records:
+    checklist = json.load(open(os.environ["CHECKLIST_JSON"], encoding="utf-8"))
+    first = next((item.get("check_id") for item in checklist.get("items") or []),
+                 "otel-smoke/execution")
+    records = [{"parent_run_id": os.environ.get("N_AGENT_E2E_RUN_ID"),
+                "run_id": report.get("run_id"), "check_id": first, "attempt": 1,
+                "status": "FAIL", "reason": "套件未产出任何检查记录", "target": {}}]
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    json.dump({"records": records}, handle, ensure_ascii=False, indent=2)
+PY
+    verdict_blob="$(python3 "$SCRIPT_DIR/e2e_verdicts.py" evaluate \
+      --checklist "$REPORT_DIR/checklist.json" --results "$REPORT_DIR/results.json" \
+      --scope partial 2>/dev/null)"
+    verdict_rc=$?
+    if [ -n "$verdict_blob" ]; then
+      printf '%s\n' "$verdict_blob" > "$REPORT_DIR/suite-verdict.json"
+      case "$verdict_rc" in
+        0) [ "$result" -ne 0 ] || result=0 ;;
+        3) result=3 ;;
+        *) result=2 ;;
+      esac
+    else
+      echo "FAIL: e2e_verdicts 判定未产出结果（退出码 ${verdict_rc}），不判通过" >&2
+      result=2
+    fi
+  fi
   if [ -f "$REPORT_DIR/report.json" ]; then
     python3 "$SCRIPT_DIR/result_report.py" "$REPORT_DIR" finish "$TRACE_PAGE_URL" "$result" || result=1
   fi
@@ -951,7 +1020,24 @@ command -v python3 >/dev/null 2>&1 || fail "otel smoke requires host python3"
 report_case() {
   python3 "$SCRIPT_DIR/result_report.py" "$REPORT_DIR" "$@" || fail "E2E report write failed"
 }
-report_case init "$RUN_TAG"
+report_case init "$REPORT_RUN_ID"
+
+# 冻结清单（T12，测试后不可缩小）：三个探针用例均声明 OTel 未启用时的
+# 预期跳过（缺观测栈属缺必需依赖，判定为 BLOCKED 而非静默通过）
+mkdir -p "$REPORT_DIR"
+cat > "$REPORT_DIR/items.json" <<'JSON'
+[
+ {"check_id": "good", "required": true, "category": "OTel", "ac_ref": "AC01",
+  "expected_skip": {"status": "SKIP", "reason": "OTel 未启用"}},
+ {"check_id": "fail", "required": true, "category": "OTel", "ac_ref": "AC01",
+  "expected_skip": {"status": "SKIP", "reason": "OTel 未启用"}},
+ {"check_id": "cancel", "required": true, "category": "OTel", "ac_ref": "AC01",
+  "expected_skip": {"status": "SKIP", "reason": "OTel 未启用"}}
+]
+JSON
+python3 "$SCRIPT_DIR/e2e_verdicts.py" freeze --suite otel-smoke --run-id "$REPORT_RUN_ID" \
+  --items "$REPORT_DIR/items.json" > "$REPORT_DIR/checklist.json" \
+  || fail "otel smoke checklist freeze failed"
 
 wait_health "$HEALTH_ATTEMPTS"
 OTEL_ENABLED="$(app_env N_AGENT_OTEL_ENABLED)"
@@ -962,7 +1048,9 @@ echo "[otel-smoke] N_AGENT_OTEL_ENABLED=$OTEL_ENABLED N_AGENT_PROFILING_ENABLED=
 if [ "$OTEL_ENABLED" != "true" ]; then
   report_case disabled
   run_disabled_checks
-  exit 0
+  # 缺观测栈属缺必需依赖：三个必跑探针预期跳过，清单判定 BLOCKED，
+  # 退出码 3（T12 契约 0=PASS/3=BLOCKED/2=FAIL），不以 0 静默通过
+  exit 3
 else
   run_otel_checks
 

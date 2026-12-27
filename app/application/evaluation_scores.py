@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
 from app.application.evaluation_service import EvaluationService
 from app.domain.evaluation.models import EvidenceSnapshot, EvaluationValidationError
 from app.domain.evaluation.weighted_score import (
+    SCORE_REVISION_V1,
     SCORE_WEIGHTS,
     coverage_run_ids,
     score_run,
@@ -81,6 +82,80 @@ def _score_notices(row: Row, evidence: Row) -> list[str]:
     return notes
 
 
+def _resolve_run_revision(row: Row, metrics: Sequence[Row]) -> tuple[str | None, bool]:
+    """按运行解析评分修订（plan-261222 T5）。
+
+    绑定表（运行行 score_revision）为权威归属；结果行修订仅作继承投影。
+
+    返回 (score_revision, revision_conflict)：
+    - 绑定存在且结果行修订一致（或缺失）→ (绑定值, False)；
+    - 同运行修订冲突（结果行修订互相不一致或与绑定不一致）→ (绑定值, True)；
+    - 结果行带修订而运行无绑定（归属不全）→ (None, True)，投影为 error，
+      新采集缺失不得回退；
+    - 绑定与结果行修订均缺失 → (None, False)，旧记录按 v1 展示。
+    """
+    binding = row.get("score_revision")
+    if not isinstance(binding, str) or not binding:
+        binding = None
+    metric_revisions = {
+        metric["score_revision"] for metric in metrics
+        if isinstance(metric, Mapping)
+        and isinstance(metric.get("score_revision"), str)
+        and metric["score_revision"]
+    }
+    if binding is None:
+        if metric_revisions:
+            return None, True
+        return None, False
+    if len(metric_revisions) > 1 or (
+        metric_revisions and binding not in metric_revisions
+    ):
+        return binding, True
+    return binding, False
+
+
+def _session_composite(
+    revision_scores: Mapping[str, Mapping[str, float]],
+    run_revision: Mapping[str, str],
+    eligible: set[str] | None,
+) -> dict[str, Any]:
+    """会话综合分按修订分组（plan-261222 T5，spec 第 4 节）。
+
+    - 单一修订（含全部为 v1）：等权均值 + 覆盖率（分母 = coverage_run_ids
+      全部合格运行，含合格受理轮；分子 = 其中有数值的不同运行数）；
+    - 混合修订：顶层不合并（value=null），仅返回分组详情，各组按各自
+      可计分运行等权平均，无值 null。
+
+    混合修订分组的分母口径差异（刻意保守，M-2 声明）：仅按样本输入行归
+    属修订——有本地登记（coverage_run_ids 命中）但本轮无样本输入行的合格
+    运行不落入任何修订分组，各组分母合计可小于单修订口径的 total_runs。
+    混合会话顶层本就无合并值（value=null），该差异不影响任何合并结论；
+    未知修订运行归组会引入无法验证的归属猜测，不做。
+    """
+    distinct = set(run_revision.values())
+    if len(distinct) <= 1:
+        revision = next(iter(distinct)) if distinct else SCORE_REVISION_V1
+        scores: dict[str, float] = {}
+        for values in revision_scores.values():
+            scores.update(values)
+        composite = score_session(scores, eligible)
+        composite["revision"] = revision
+        return composite
+    groups = []
+    for revision in sorted(distinct):
+        group_eligible = (
+            {run_id for run_id in eligible if run_revision.get(run_id) == revision}
+            if eligible is not None else None
+        )
+        group = score_session(revision_scores.get(revision, {}), group_eligible)
+        group["revision"] = revision
+        groups.append(group)
+    return {
+        "status": "unscored", "value": None, "revision": None,
+        "revision_groups": groups,
+    }
+
+
 class ScoreLedger(Protocol):
     async def query_composite_run_inputs(
         self, keys: Sequence[ScoreKey], *, by_session: bool = False,
@@ -94,6 +169,38 @@ class ScoreLedger(Protocol):
     ) -> Row: ...
 
 
+def _dispatch_facts_from_ledger(
+    ledger: ScoreLedger,
+) -> Callable[[str, str], Awaitable[Mapping[str, Any] | None]]:
+    """T6 默认派发凭据读取（plan-261222 T6）：未显式注入 load_dispatch_
+    facts 时经账本读取链路装配（ScoreLedger 可选端口
+    load_vision_dispatch_facts）。账本无该端口（测试桩/旧适配）返回
+    None——评分侧按既有保守口径处理，不推断已发送。"""
+    async def _load(service: str, run_id: str) -> Mapping[str, Any] | None:
+        method = getattr(ledger, "load_vision_dispatch_facts", None)
+        if method is None:
+            return None
+        return await method(service, run_id)
+    return _load
+
+
+def _receipt_fact_from_ledger(
+    ledger: ScoreLedger,
+) -> Callable[[str, str], Awaitable[Mapping[str, Any] | None]]:
+    """T15 默认受理事实读取（plan-261222 T15，2026-12-23 用户裁决解除
+    T12 显式冻结）：未显式注入 load_receipt_fact 时经账本读取链路装配
+    （ScoreLedger 可选端口 load_receipt_fact——SQLiteEvaluationStore 按
+    受理事件关联（parent_run_id）join 执行交付事实记录装配受理正向事实）。
+    账本无该端口（测试桩/旧适配）或事实记录缺失时返回 None——评分侧
+    维持保守 insufficient 判定，不推测。"""
+    async def _load(service: str, run_id: str) -> Mapping[str, Any] | None:
+        method = getattr(ledger, "load_receipt_fact", None)
+        if method is None:
+            return None
+        return await method(service, run_id)
+    return _load
+
+
 class EvaluationScoreService:
     def __init__(
         self,
@@ -103,12 +210,43 @@ class EvaluationScoreService:
         load_snapshot: Callable[[str], Awaitable[EvidenceSnapshot]] | None = None,
         lookup_run: Callable[[str], Awaitable[Row | None]] | None = None,
         list_session_runs: Callable[[str], Awaitable[Sequence[Row]]] | None = None,
+        load_receipt_fact: (
+            Callable[[str, str], Awaitable[Mapping[str, Any] | None]] | None
+        ) = None,
+        load_dispatch_facts: (
+            Callable[[str, str], Awaitable[Mapping[str, Any] | None]] | None
+        ) = None,
     ) -> None:
         self._ledger = ledger
         self._evaluations = evaluations
         self._load_snapshot = load_snapshot
         self._lookup_run = lookup_run
         self._list_session_runs = list_session_runs
+        # 受理正向事实与派发事实加载器（plan-261222 T5/T6/T15）：应用层
+        # 按运行加载可验证事实传入领域计分，HTTP/UI 不重新计分。
+        # T6 已接派发凭据读取：load_dispatch_facts 未显式注入时经账本
+        # 读取链路装配（SQLiteEvaluationStore.load_vision_dispatch_facts，
+        # 按调用 ID 读取被采纳 vision 结果的冻结必需图片标识与实际出站
+        # 摘要多重集，不从实验快照推断已发送）；账本无该端口时返回 None。
+        #   load_receipt_fact：冻结受理事件（关联已创建任务）+ 本轮无执行
+        #     交付 → {"task_created": True, "execution_delivered": False}；
+        # T12 显式冻结已解除（plan-261222 T15，2026-12-23 用户裁决）：账本
+        # 侧执行交付事实源已建立（v16 evaluation_execution_facts 表，受理
+        # 关联任务入账时同事务落库有无独立执行运行、任务终态状态），
+        # load_receipt_fact 未显式注入时经账本读取链路装配
+        # （SQLiteEvaluationStore.load_receipt_fact）；事实记录缺失时返回
+        # None，评分侧维持保守 insufficient 并按缺证口径标注，不降级为
+        # 满分或推测。
+        self._load_receipt_fact = (
+            load_receipt_fact
+            if load_receipt_fact is not None
+            else _receipt_fact_from_ledger(ledger)
+        )
+        self._load_dispatch_facts = (
+            load_dispatch_facts
+            if load_dispatch_facts is not None
+            else _dispatch_facts_from_ledger(ledger)
+        )
 
     async def list_run_scores_page(self, **filters: Any) -> dict[str, Any]:
         session_id = filters.get("session_id") or None
@@ -226,8 +364,9 @@ class EvaluationScoreService:
 
         async def project(item: Row) -> dict[str, Any]:
             key = (item["target_service"], item["session_id"])
-            scores = {}
             notices: set[str] = set()
+            revision_scores: dict[str, dict[str, float]] = defaultdict(dict)
+            run_revision: dict[str, str] = {}
             async with semaphore:
                 registry = await self._get_session_runs(*key)
                 runs = {row["id"]: row for row in registry or ()}
@@ -237,11 +376,12 @@ class EvaluationScoreService:
                     if run and run.get("business_owner_deleted_at") is not None:
                         continue
                     result = await self._score(row, run)
+                    run_revision[run_id] = result.get("revision") or SCORE_REVISION_V1
                     if result["status"] == "value":
-                        scores[run_id] = result["value"]
+                        revision_scores[run_revision[run_id]][run_id] = result["value"]
                     notices.update(result.get("notices", ()))
                 eligible = coverage_run_ids(registry) if registry is not None else None
-            composite = score_session(scores, eligible)
+            composite = _session_composite(revision_scores, run_revision, eligible)
             if notices:
                 composite["notices"] = sorted(notices)
             return {**item, "composite": composite}
@@ -274,6 +414,35 @@ class EvaluationScoreService:
         task_evidence_verified = (
             run is None or self._task_ownership_verified(row, run)
         )
+        # 评分修订解析（绑定权威，结果列仅投影）：冲突/归属不全 → error
+        score_revision, revision_conflict = _resolve_run_revision(row, metrics)
+        receipt_fact: Mapping[str, Any] | None = None
+        vision_facts: Mapping[str, Any] | None = None
+        service = row.get("target_service")
+        run_id = row.get("run_id")
+        # 受理正向事实（T15 默认端口）/派发事实（T6 默认端口）读取
+        # fail-soft（与相邻 lookup_run/list_session_runs 同口径）：读取故障
+        # 降级为无事实 → 领域层按既有保守口径判定（疑似受理缺归属
+        # insufficient、必需图片缺证），不让观测/凭据读取故障使整页投影
+        # 失败
+        if self._load_receipt_fact is not None:
+            try:
+                receipt_fact = await self._load_receipt_fact(service, run_id)
+            except Exception as exc:
+                logger.warning(
+                    "Weighted score receipt fact load failed (%s)",
+                    type(exc).__name__,
+                )
+                receipt_fact = None
+        if self._load_dispatch_facts is not None:
+            try:
+                vision_facts = await self._load_dispatch_facts(service, run_id)
+            except Exception as exc:
+                logger.warning(
+                    "Weighted score dispatch facts load failed (%s)",
+                    type(exc).__name__,
+                )
+                vision_facts = None
         run_ref = row.get("snapshot_ref")
         snapshot = None
         snapshot_loaded = False
@@ -313,6 +482,10 @@ class EvaluationScoreService:
             metrics, snapshot.content if snapshot else None, run,
             task_evidence=task_evidence,
             task_evidence_verified=task_evidence_verified,
+            score_revision=score_revision,
+            revision_conflict=revision_conflict,
+            receipt_fact=receipt_fact,
+            vision_facts=vision_facts,
         )
 
         if snapshot is not None and isinstance(snapshot.content, Mapping):

@@ -25,6 +25,21 @@ def test_llm_title_is_opt_in(monkeypatch):
     assert Settings(_env_file=None).session_title_llm_enabled is True
 
 
+@pytest.fixture(autouse=True)
+def restore_telemetry_configuration(monkeypatch):
+    """build_application_services 发布组合根全局投影配置；用例结束后恢复，
+    不改变后续单元测试的运行模式（与 test_agent_run_business_cancellation
+    同款隔离；plan-261222 整改轮 T15 组合回归发现，D158）。"""
+    from app.application import telemetry_details, telemetry_semantics
+    from app.infrastructure.observability import http_capture
+    from app.infrastructure.observability import logging as obs
+    monkeypatch.setattr(telemetry_details, "_config", telemetry_details._config)
+    monkeypatch.setattr(telemetry_semantics, "_span_attr_sanitizer", telemetry_semantics._span_attr_sanitizer)
+    monkeypatch.setattr(obs, "_sanitizer", obs._sanitizer)
+    monkeypatch.setattr(obs, "_content_max_bytes", obs._content_max_bytes)
+    monkeypatch.setattr(http_capture, "_content_limit", http_capture._content_limit)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_title_generator_wiring(tmp_path, enabled):
     from app.main import build_application_services

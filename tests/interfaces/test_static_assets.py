@@ -2288,3 +2288,40 @@ def test_evaluation_filter_controls_use_normal_font_size(tmp_path):
     assert empty_rules and 'font-size: var(--font-size-sm)' in empty_rules[0], (
         '.evaluations-combobox__empty 必须显式声明辅助字号 token（P094）'
     )
+
+
+def test_evaluation_score_revision_detail_contract():
+    """评分修订 online-evidence-v1.1 展示合同（plan-261222 T5）：
+    1. 运行详情显示评分修订与原因（receipt_only 等状态原因码中文标签），
+       混合修订会话的分组详情在详情路径渲染（revision_groups）；
+    2. 列表保持精简：列表行不渲染原因与分组（分组渲染仅出现在
+       compositeRevisionDetail helper 内，由详情/showNotices 路径调用）；
+    3. HTTP/UI 不重新计分：前端不出现修订判断逻辑（只读展示 revision）。
+    """
+    body = (STATIC_DIR / 'evaluation.js').read_text()
+    assert "kvRow('评分修订'" in body, (
+        '运行详情必须展示评分修订行'
+    )
+    assert 'function compositeRevisionDetail(' in body, (
+        '评分修订详情渲染必须收敛在 compositeRevisionDetail helper'
+    )
+    assert 'revision_groups' in body, (
+        '混合修订会话必须渲染分组详情'
+    )
+    for code in ('receipt_only', 'revision_conflict', 'revision_unknown',
+                 'image_evidence_missing', 'image_dispatch_unauthorized'):
+        assert f"'{code}'" in body, f'缺少状态原因码 {code} 的中文标签映射'
+    # 列表精简：列表行单元格构造处不传 showNotices（仅详情弹窗传入），
+    # 原因与分组仅经 showNotices 详情路径渲染
+    assert "compositeScoreCell(item.composite, { showNotices: true })" in body
+    assert "compositeScoreCell(item.composite)," in body, (
+        '列表综合分单元格必须保持精简（无 showNotices 详情载荷）'
+    )
+    # HTTP/UI 不重新计分：前端不判定修订默认值或改写 revision
+    assert "SCORE_REVISION_DEFAULT" not in body, (
+        '前端禁止携带修订默认值（计分仅发生在 domain/application）'
+    )
+    # 校准中 Judge 的旧口径数值标记为诊断值（spec 第 4 节展示口径）
+    assert "m.provenance === 'calibration' ? '校准（诊断值）' : m.provenance" in body, (
+        '运行详情评分来源须把 calibration 标记为诊断值'
+    )

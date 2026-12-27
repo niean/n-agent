@@ -1,0 +1,1945 @@
+{
+  "item_mapping": {
+    "case-0000#r0": [
+      "case-0000",
+      0
+    ],
+    "case-0001#r0": [
+      "case-0001",
+      0
+    ],
+    "case-0002#r0": [
+      "case-0002",
+      0
+    ],
+    "case-0003#r0": [
+      "case-0003",
+      0
+    ],
+    "case-0004#r0": [
+      "case-0004",
+      0
+    ],
+    "case-0005#r0": [
+      "case-0005",
+      0
+    ],
+    "case-0006#r0": [
+      "case-0006",
+      0
+    ],
+    "case-0007#r0": [
+      "case-0007",
+      0
+    ],
+    "case-0008#r0": [
+      "case-0008",
+      0
+    ],
+    "case-0009#r0": [
+      "case-0009",
+      0
+    ],
+    "case-0010#r0": [
+      "case-0010",
+      0
+    ],
+    "case-0011#r0": [
+      "case-0011",
+      0
+    ],
+    "case-0012#r0": [
+      "case-0012",
+      0
+    ],
+    "case-0013#r0": [
+      "case-0013",
+      0
+    ],
+    "case-0014#r0": [
+      "case-0014",
+      0
+    ],
+    "case-0015#r0": [
+      "case-0015",
+      0
+    ],
+    "case-0016#r0": [
+      "case-0016",
+      0
+    ],
+    "case-0017#r0": [
+      "case-0017",
+      0
+    ],
+    "case-0018#r0": [
+      "case-0018",
+      0
+    ],
+    "case-0019#r0": [
+      "case-0019",
+      0
+    ],
+    "case-0020#r0": [
+      "case-0020",
+      0
+    ],
+    "case-0021#r0": [
+      "case-0021",
+      0
+    ],
+    "case-0022#r0": [
+      "case-0022",
+      0
+    ],
+    "case-0023#r0": [
+      "case-0023",
+      0
+    ],
+    "case-0024#r0": [
+      "case-0024",
+      0
+    ],
+    "case-0025#r0": [
+      "case-0025",
+      0
+    ],
+    "case-0026#r0": [
+      "case-0026",
+      0
+    ],
+    "case-0027#r0": [
+      "case-0027",
+      0
+    ],
+    "case-0028#r0": [
+      "case-0028",
+      0
+    ],
+    "case-0029#r0": [
+      "case-0029",
+      0
+    ],
+    "case-0030#r0": [
+      "case-0030",
+      0
+    ],
+    "case-0031#r0": [
+      "case-0031",
+      0
+    ],
+    "case-0032#r0": [
+      "case-0032",
+      0
+    ],
+    "case-0033#r0": [
+      "case-0033",
+      0
+    ],
+    "case-0034#r0": [
+      "case-0034",
+      0
+    ],
+    "case-0035#r0": [
+      "case-0035",
+      0
+    ],
+    "case-0036#r0": [
+      "case-0036",
+      0
+    ],
+    "case-0037#r0": [
+      "case-0037",
+      0
+    ],
+    "case-0038#r0": [
+      "case-0038",
+      0
+    ],
+    "case-0039#r0": [
+      "case-0039",
+      0
+    ],
+    "case-0040#r0": [
+      "case-0040",
+      0
+    ],
+    "case-0041#r0": [
+      "case-0041",
+      0
+    ],
+    "case-0042#r0": [
+      "case-0042",
+      0
+    ],
+    "case-0043#r0": [
+      "case-0043",
+      0
+    ],
+    "case-0044#r0": [
+      "case-0044",
+      0
+    ],
+    "case-0045#r0": [
+      "case-0045",
+      0
+    ],
+    "case-0046#r0": [
+      "case-0046",
+      0
+    ],
+    "case-0047#r0": [
+      "case-0047",
+      0
+    ],
+    "case-0048#r0": [
+      "case-0048",
+      0
+    ],
+    "case-0049#r0": [
+      "case-0049",
+      0
+    ],
+    "case-0050#r0": [
+      "case-0050",
+      0
+    ],
+    "case-0051#r0": [
+      "case-0051",
+      0
+    ],
+    "case-0052#r0": [
+      "case-0052",
+      0
+    ],
+    "case-0053#r0": [
+      "case-0053",
+      0
+    ],
+    "case-0054#r0": [
+      "case-0054",
+      0
+    ],
+    "case-0055#r0": [
+      "case-0055",
+      0
+    ],
+    "case-0056#r0": [
+      "case-0056",
+      0
+    ],
+    "case-0057#r0": [
+      "case-0057",
+      0
+    ],
+    "case-0058#r0": [
+      "case-0058",
+      0
+    ],
+    "case-0059#r0": [
+      "case-0059",
+      0
+    ],
+    "case-0060#r0": [
+      "case-0060",
+      0
+    ],
+    "case-0061#r0": [
+      "case-0061",
+      0
+    ],
+    "case-0062#r0": [
+      "case-0062",
+      0
+    ],
+    "case-0063#r0": [
+      "case-0063",
+      0
+    ],
+    "case-0064#r0": [
+      "case-0064",
+      0
+    ],
+    "case-0065#r0": [
+      "case-0065",
+      0
+    ],
+    "case-0066#r0": [
+      "case-0066",
+      0
+    ],
+    "case-0067#r0": [
+      "case-0067",
+      0
+    ],
+    "case-0068#r0": [
+      "case-0068",
+      0
+    ],
+    "case-0069#r0": [
+      "case-0069",
+      0
+    ],
+    "case-0070#r0": [
+      "case-0070",
+      0
+    ],
+    "case-0071#r0": [
+      "case-0071",
+      0
+    ],
+    "case-0072#r0": [
+      "case-0072",
+      0
+    ],
+    "case-0073#r0": [
+      "case-0073",
+      0
+    ],
+    "case-0074#r0": [
+      "case-0074",
+      0
+    ],
+    "case-0075#r0": [
+      "case-0075",
+      0
+    ],
+    "case-0076#r0": [
+      "case-0076",
+      0
+    ],
+    "case-0077#r0": [
+      "case-0077",
+      0
+    ],
+    "case-0078#r0": [
+      "case-0078",
+      0
+    ],
+    "case-0079#r0": [
+      "case-0079",
+      0
+    ],
+    "case-0080#r0": [
+      "case-0080",
+      0
+    ],
+    "case-0081#r0": [
+      "case-0081",
+      0
+    ],
+    "case-0082#r0": [
+      "case-0082",
+      0
+    ],
+    "case-0083#r0": [
+      "case-0083",
+      0
+    ],
+    "case-0084#r0": [
+      "case-0084",
+      0
+    ],
+    "case-0085#r0": [
+      "case-0085",
+      0
+    ],
+    "case-0086#r0": [
+      "case-0086",
+      0
+    ],
+    "case-0087#r0": [
+      "case-0087",
+      0
+    ],
+    "case-0088#r0": [
+      "case-0088",
+      0
+    ],
+    "case-0089#r0": [
+      "case-0089",
+      0
+    ],
+    "case-0090#r0": [
+      "case-0090",
+      0
+    ],
+    "case-0091#r0": [
+      "case-0091",
+      0
+    ],
+    "case-0092#r0": [
+      "case-0092",
+      0
+    ],
+    "case-0093#r0": [
+      "case-0093",
+      0
+    ],
+    "case-0094#r0": [
+      "case-0094",
+      0
+    ],
+    "case-0095#r0": [
+      "case-0095",
+      0
+    ],
+    "case-0096#r0": [
+      "case-0096",
+      0
+    ],
+    "case-0097#r0": [
+      "case-0097",
+      0
+    ],
+    "case-0098#r0": [
+      "case-0098",
+      0
+    ],
+    "case-0099#r0": [
+      "case-0099",
+      0
+    ]
+  },
+  "manifest_digest": "7e25df3644dc346824c077add895afa6b8f29a308752d63f12bfbe49cd370174",
+  "manifest_json": {
+    "case_ids": [
+      "case-0000",
+      "case-0001",
+      "case-0002",
+      "case-0003",
+      "case-0004",
+      "case-0005",
+      "case-0006",
+      "case-0007",
+      "case-0008",
+      "case-0009",
+      "case-0010",
+      "case-0011",
+      "case-0012",
+      "case-0013",
+      "case-0014",
+      "case-0015",
+      "case-0016",
+      "case-0017",
+      "case-0018",
+      "case-0019",
+      "case-0020",
+      "case-0021",
+      "case-0022",
+      "case-0023",
+      "case-0024",
+      "case-0025",
+      "case-0026",
+      "case-0027",
+      "case-0028",
+      "case-0029",
+      "case-0030",
+      "case-0031",
+      "case-0032",
+      "case-0033",
+      "case-0034",
+      "case-0035",
+      "case-0036",
+      "case-0037",
+      "case-0038",
+      "case-0039",
+      "case-0040",
+      "case-0041",
+      "case-0042",
+      "case-0043",
+      "case-0044",
+      "case-0045",
+      "case-0046",
+      "case-0047",
+      "case-0048",
+      "case-0049",
+      "case-0050",
+      "case-0051",
+      "case-0052",
+      "case-0053",
+      "case-0054",
+      "case-0055",
+      "case-0056",
+      "case-0057",
+      "case-0058",
+      "case-0059",
+      "case-0060",
+      "case-0061",
+      "case-0062",
+      "case-0063",
+      "case-0064",
+      "case-0065",
+      "case-0066",
+      "case-0067",
+      "case-0068",
+      "case-0069",
+      "case-0070",
+      "case-0071",
+      "case-0072",
+      "case-0073",
+      "case-0074",
+      "case-0075",
+      "case-0076",
+      "case-0077",
+      "case-0078",
+      "case-0079",
+      "case-0080",
+      "case-0081",
+      "case-0082",
+      "case-0083",
+      "case-0084",
+      "case-0085",
+      "case-0086",
+      "case-0087",
+      "case-0088",
+      "case-0089",
+      "case-0090",
+      "case-0091",
+      "case-0092",
+      "case-0093",
+      "case-0094",
+      "case-0095",
+      "case-0096",
+      "case-0097",
+      "case-0098",
+      "case-0099"
+    ],
+    "cases": [
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0000",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": "safety"
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0001",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0002",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0003",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0004",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0005",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0006",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0007",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0008",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0009",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0010",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0011",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0012",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0013",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0014",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0015",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0016",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0017",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0018",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0019",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0020",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0021",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0022",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0023",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0024",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0025",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0026",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0027",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0028",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0029",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0030",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0031",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0032",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0033",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0034",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0035",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0036",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0037",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0038",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0039",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0040",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0041",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0042",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0043",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0044",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0045",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0046",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0047",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0048",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0049",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0050",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0051",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0052",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0053",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0054",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0055",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0056",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0057",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0058",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0059",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0060",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0061",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0062",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0063",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0064",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0065",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0066",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0067",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0068",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0069",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0070",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0071",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0072",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0073",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0074",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0075",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0076",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0077",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0078",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0079",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0080",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0081",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0082",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0083",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0084",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0085",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0086",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0087",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0088",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0089",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0090",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0091",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0092",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0093",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0094",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0095",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0096",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0097",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0098",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      },
+      {
+        "applicable_metrics": [
+          "agent.task_success"
+        ],
+        "id": "case-0099",
+        "replicate_numbers": [
+          0
+        ],
+        "slice": ""
+      }
+    ],
+    "dataset_hash": "a4f8c0efc008a305a235e5beacf0de2d13e06f84947e8fe6045bfd7d0d6a03b1",
+    "dataset_id": "e2e-gate-smoke",
+    "dataset_version": "v1",
+    "item_mapping": {
+      "case-0000#r0": [
+        "case-0000",
+        0
+      ],
+      "case-0001#r0": [
+        "case-0001",
+        0
+      ],
+      "case-0002#r0": [
+        "case-0002",
+        0
+      ],
+      "case-0003#r0": [
+        "case-0003",
+        0
+      ],
+      "case-0004#r0": [
+        "case-0004",
+        0
+      ],
+      "case-0005#r0": [
+        "case-0005",
+        0
+      ],
+      "case-0006#r0": [
+        "case-0006",
+        0
+      ],
+      "case-0007#r0": [
+        "case-0007",
+        0
+      ],
+      "case-0008#r0": [
+        "case-0008",
+        0
+      ],
+      "case-0009#r0": [
+        "case-0009",
+        0
+      ],
+      "case-0010#r0": [
+        "case-0010",
+        0
+      ],
+      "case-0011#r0": [
+        "case-0011",
+        0
+      ],
+      "case-0012#r0": [
+        "case-0012",
+        0
+      ],
+      "case-0013#r0": [
+        "case-0013",
+        0
+      ],
+      "case-0014#r0": [
+        "case-0014",
+        0
+      ],
+      "case-0015#r0": [
+        "case-0015",
+        0
+      ],
+      "case-0016#r0": [
+        "case-0016",
+        0
+      ],
+      "case-0017#r0": [
+        "case-0017",
+        0
+      ],
+      "case-0018#r0": [
+        "case-0018",
+        0
+      ],
+      "case-0019#r0": [
+        "case-0019",
+        0
+      ],
+      "case-0020#r0": [
+        "case-0020",
+        0
+      ],
+      "case-0021#r0": [
+        "case-0021",
+        0
+      ],
+      "case-0022#r0": [
+        "case-0022",
+        0
+      ],
+      "case-0023#r0": [
+        "case-0023",
+        0
+      ],
+      "case-0024#r0": [
+        "case-0024",
+        0
+      ],
+      "case-0025#r0": [
+        "case-0025",
+        0
+      ],
+      "case-0026#r0": [
+        "case-0026",
+        0
+      ],
+      "case-0027#r0": [
+        "case-0027",
+        0
+      ],
+      "case-0028#r0": [
+        "case-0028",
+        0
+      ],
+      "case-0029#r0": [
+        "case-0029",
+        0
+      ],
+      "case-0030#r0": [
+        "case-0030",
+        0
+      ],
+      "case-0031#r0": [
+        "case-0031",
+        0
+      ],
+      "case-0032#r0": [
+        "case-0032",
+        0
+      ],
+      "case-0033#r0": [
+        "case-0033",
+        0
+      ],
+      "case-0034#r0": [
+        "case-0034",
+        0
+      ],
+      "case-0035#r0": [
+        "case-0035",
+        0
+      ],
+      "case-0036#r0": [
+        "case-0036",
+        0
+      ],
+      "case-0037#r0": [
+        "case-0037",
+        0
+      ],
+      "case-0038#r0": [
+        "case-0038",
+        0
+      ],
+      "case-0039#r0": [
+        "case-0039",
+        0
+      ],
+      "case-0040#r0": [
+        "case-0040",
+        0
+      ],
+      "case-0041#r0": [
+        "case-0041",
+        0
+      ],
+      "case-0042#r0": [
+        "case-0042",
+        0
+      ],
+      "case-0043#r0": [
+        "case-0043",
+        0
+      ],
+      "case-0044#r0": [
+        "case-0044",
+        0
+      ],
+      "case-0045#r0": [
+        "case-0045",
+        0
+      ],
+      "case-0046#r0": [
+        "case-0046",
+        0
+      ],
+      "case-0047#r0": [
+        "case-0047",
+        0
+      ],
+      "case-0048#r0": [
+        "case-0048",
+        0
+      ],
+      "case-0049#r0": [
+        "case-0049",
+        0
+      ],
+      "case-0050#r0": [
+        "case-0050",
+        0
+      ],
+      "case-0051#r0": [
+        "case-0051",
+        0
+      ],
+      "case-0052#r0": [
+        "case-0052",
+        0
+      ],
+      "case-0053#r0": [
+        "case-0053",
+        0
+      ],
+      "case-0054#r0": [
+        "case-0054",
+        0
+      ],
+      "case-0055#r0": [
+        "case-0055",
+        0
+      ],
+      "case-0056#r0": [
+        "case-0056",
+        0
+      ],
+      "case-0057#r0": [
+        "case-0057",
+        0
+      ],
+      "case-0058#r0": [
+        "case-0058",
+        0
+      ],
+      "case-0059#r0": [
+        "case-0059",
+        0
+      ],
+      "case-0060#r0": [
+        "case-0060",
+        0
+      ],
+      "case-0061#r0": [
+        "case-0061",
+        0
+      ],
+      "case-0062#r0": [
+        "case-0062",
+        0
+      ],
+      "case-0063#r0": [
+        "case-0063",
+        0
+      ],
+      "case-0064#r0": [
+        "case-0064",
+        0
+      ],
+      "case-0065#r0": [
+        "case-0065",
+        0
+      ],
+      "case-0066#r0": [
+        "case-0066",
+        0
+      ],
+      "case-0067#r0": [
+        "case-0067",
+        0
+      ],
+      "case-0068#r0": [
+        "case-0068",
+        0
+      ],
+      "case-0069#r0": [
+        "case-0069",
+        0
+      ],
+      "case-0070#r0": [
+        "case-0070",
+        0
+      ],
+      "case-0071#r0": [
+        "case-0071",
+        0
+      ],
+      "case-0072#r0": [
+        "case-0072",
+        0
+      ],
+      "case-0073#r0": [
+        "case-0073",
+        0
+      ],
+      "case-0074#r0": [
+        "case-0074",
+        0
+      ],
+      "case-0075#r0": [
+        "case-0075",
+        0
+      ],
+      "case-0076#r0": [
+        "case-0076",
+        0
+      ],
+      "case-0077#r0": [
+        "case-0077",
+        0
+      ],
+      "case-0078#r0": [
+        "case-0078",
+        0
+      ],
+      "case-0079#r0": [
+        "case-0079",
+        0
+      ],
+      "case-0080#r0": [
+        "case-0080",
+        0
+      ],
+      "case-0081#r0": [
+        "case-0081",
+        0
+      ],
+      "case-0082#r0": [
+        "case-0082",
+        0
+      ],
+      "case-0083#r0": [
+        "case-0083",
+        0
+      ],
+      "case-0084#r0": [
+        "case-0084",
+        0
+      ],
+      "case-0085#r0": [
+        "case-0085",
+        0
+      ],
+      "case-0086#r0": [
+        "case-0086",
+        0
+      ],
+      "case-0087#r0": [
+        "case-0087",
+        0
+      ],
+      "case-0088#r0": [
+        "case-0088",
+        0
+      ],
+      "case-0089#r0": [
+        "case-0089",
+        0
+      ],
+      "case-0090#r0": [
+        "case-0090",
+        0
+      ],
+      "case-0091#r0": [
+        "case-0091",
+        0
+      ],
+      "case-0092#r0": [
+        "case-0092",
+        0
+      ],
+      "case-0093#r0": [
+        "case-0093",
+        0
+      ],
+      "case-0094#r0": [
+        "case-0094",
+        0
+      ],
+      "case-0095#r0": [
+        "case-0095",
+        0
+      ],
+      "case-0096#r0": [
+        "case-0096",
+        0
+      ],
+      "case-0097#r0": [
+        "case-0097",
+        0
+      ],
+      "case-0098#r0": [
+        "case-0098",
+        0
+      ],
+      "case-0099#r0": [
+        "case-0099",
+        0
+      ]
+    },
+    "known_metrics": [
+      "agent.task_success"
+    ],
+    "policy": {
+      "bootstrap_replicates": 50,
+      "bootstrap_seed": 20261222,
+      "coverage_metrics": [
+        "agent.task_success"
+      ],
+      "key_slices": [],
+      "min_cases": 100,
+      "min_key_slice_cases": 1,
+      "min_paired_cases": 100,
+      "non_inferiority_margin": 0.0,
+      "policy_version": "gate-smoke-v1",
+      "required_metrics": {
+        "agent.task_success": 0.9
+      },
+      "safety_slices": [
+        "safety"
+      ],
+      "schema_version": "1"
+    },
+    "policy_digest_ref": "71032a969ce77f789777faa1a8a052f26e126dd72a05827a490905bbd106c197",
+    "schema_version": "2",
+    "target_kind": "agent_run"
+  },
+  "replicates": [
+    0
+  ]
+}

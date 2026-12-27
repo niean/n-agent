@@ -634,8 +634,8 @@ class TestCompareDescriptive:
     async def test_non_finite_number_value_excluded(
         self, store, evaluation_service
     ):
-        """含 NaN 值 case 的描述性对比：非有限值不计入统计（与
-        EvaluationGate._case_value 的 isfinite 口径一致），diff /
+        """含 NaN 值 case 的描述性对比：非有限值不计入统计（isfinite
+        过滤口径与门禁槽位值校验一致），diff /
         macro_value 不被 NaN 污染，置信区间不静默降级为 None。"""
         await _seed_definition(
             store, "agent.answer_faithfulness", output_type="number",
@@ -706,12 +706,12 @@ class TestCompareDescriptive:
 
 
 class TestCompareGate:
-    async def test_policy_gate_pass_downgraded_inconclusive(
+    async def test_policy_legacy_manifest_inconclusive(
         self, store, evaluation_service
     ):
-        """账本重建缺完整预声明证据（仅 case_ids、缺逐指标适用性）：
-        即使分母口径标 pre_declared，gate_pass 也必须降为 inconclusive
-        （analytics 层新增保护，不改原门禁算法）。"""
+        """旧版契约（仅 case_ids，缺逐指标适用性）：契约完整性不可证明，
+        门禁一律 inconclusive legacy_manifest（plan T4：显式契约校验替换
+        推断式保护，gate_pass 不得因账本证据看似完整而放行）。"""
         await _seed_definition(
             store, "agent.answer_faithfulness", output_type="number",
             range_or_categories=[0.0, 1.0],
@@ -738,10 +738,7 @@ class TestCompareGate:
         # 投递状态单列，不改变质量结论
         assert "delivery_status_counts" in conclusion
         assert conclusion["state"] == "inconclusive"
-        assert any(
-            reason.startswith("ledger_evidence_incomplete")
-            for reason in conclusion["reasons"]
-        )
+        assert "legacy_manifest" in conclusion["reasons"]
 
     async def test_policy_gate_fail_preserved(self, store, evaluation_service):
         """原 gate_fail 保留：analytics 保护只降 gate_pass，不改门禁失败。"""
@@ -764,8 +761,8 @@ class TestCompareGate:
     async def test_observed_denominator_gate_pass_downgraded(
         self, store, evaluation_service
     ):
-        """无 manifest 冻结（denominator_basis=observed）：结论至多
-        inconclusive。"""
+        """无 manifest 冻结（denominator_basis=observed，plan T4 起归入
+        legacy 契约）：结论至多 inconclusive legacy_manifest。"""
         await _seed_definition(
             store, "agent.answer_faithfulness", output_type="number",
             range_or_categories=[0.0, 1.0],
@@ -784,10 +781,7 @@ class TestCompareGate:
         )
         assert result["denominator_basis"] == "observed"
         assert result["conclusion"]["state"] == "inconclusive"
-        assert any(
-            reason.startswith("ledger_evidence_incomplete")
-            for reason in result["conclusion"]["reasons"]
-        )
+        assert "legacy_manifest" in result["conclusion"]["reasons"]
 
 
 class TestCompareReadOnly:

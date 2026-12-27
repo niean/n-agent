@@ -137,6 +137,7 @@ def test_authentication_precedes_route_and_body_reading() -> None:
         assert not bridge.calls
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -162,6 +163,7 @@ def test_authenticated_json_delegates_with_same_deadline_and_cancel_event() -> N
         assert isinstance(bridge.calls[0][3], threading.Event)
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -192,6 +194,7 @@ def test_visible_ascii_token_is_authenticated_byte_for_byte_over_raw_http() -> N
         assert len(bridge.calls) == 1
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -242,6 +245,7 @@ def test_auth_failures_are_uniform_before_route_or_expect(header: bytes) -> None
         assert not bridge.calls
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -265,6 +269,7 @@ def test_authenticated_expect_continue_is_sent_only_before_body_read() -> None:
             assert final.startswith(b"HTTP/1.1 200 ")
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -354,6 +359,7 @@ def test_authenticated_framing_and_json_rejections(
         assert not bridge.calls
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -380,6 +386,7 @@ def test_oversized_and_extra_bodies_are_rejected() -> None:
         assert not bridge.calls
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -418,6 +425,7 @@ def test_request_line_header_bytes_and_header_count_are_bounded() -> None:
         assert huge.startswith(b"HTTP/1.1 431 ")
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -459,6 +467,7 @@ def test_slow_header_and_body_share_one_absolute_deadline() -> None:
         assert not bridge.calls
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -510,6 +519,7 @@ def test_handler_capacity_returns_stable_busy_without_new_thread() -> None:
         release.set()
         first.join(2)
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -539,6 +549,7 @@ def test_client_disconnect_sets_shared_cancellation_event() -> None:
         assert bridge.calls[0][3].is_set()
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -574,6 +585,7 @@ def test_exact_six_business_routes_delegate_with_shared_context(
         assert bridge.calls[0][2] > time.monotonic()
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -627,6 +639,7 @@ def test_oversized_complete_screenshot_is_removed_not_truncated(
             assert payload["warning_code"] == "screenshot_unavailable"
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -652,6 +665,7 @@ def test_internal_exception_details_are_redacted() -> None:
         assert b"host_bridge_internal_error" in response
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -681,6 +695,7 @@ def test_invalid_bridge_response_is_stable_500(result) -> None:
         )
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -705,6 +720,7 @@ def test_health_aggregates_lifecycle_bridge_controller_and_store() -> None:
         assert server.lifecycle == "draining"
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
     assert server.lifecycle == "stopped"
 
@@ -727,6 +743,7 @@ def test_health_actively_probes_store_without_health_property() -> None:
         assert b"sqlite" not in response
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -754,6 +771,7 @@ def test_disconnect_watchers_do_not_outlive_completed_requests() -> None:
         ]
     finally:
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -802,6 +820,7 @@ def test_shutdown_uses_one_shared_grace_for_bridge_and_handlers() -> None:
     assert entered.wait(1)
     started = time.monotonic()
     server.shutdown()
+    server.server_close()
     elapsed = time.monotonic() - started
     client.close()
     thread.join(2)
@@ -818,7 +837,9 @@ def test_shutdown_is_idempotent_and_reports_bridge_cleanup_failure() -> None:
     bridge = FailingBridge()
     server, thread = _start(bridge)
     server.shutdown()
+    server.server_close()
     server.shutdown()
+    server.server_close()
     thread.join(2)
     assert bridge.shutdown_count == 1
     assert server.lifecycle == "stopped"
@@ -834,6 +855,7 @@ def test_shutdown_requires_exact_true_cleanup_outcome() -> None:
     bridge = UnconfirmedBridge()
     server, thread = _start(bridge)
     server.shutdown()
+    server.server_close()
     thread.join(2)
     assert bridge.shutdown_count == 1
     assert server.cleanup_confirmed is False
@@ -903,6 +925,7 @@ def test_late_bridge_response_is_dropped_and_cancelled() -> None:
     finally:
         client.close()
         server.shutdown()
+        server.server_close()
         thread.join(2)
 
 
@@ -954,6 +977,7 @@ def test_draining_wins_between_capacity_and_registration() -> None:
     client.close()
     thread.join(2)
     server.shutdown()
+    server.server_close()
     assert b"host_bridge_busy" in response
     assert bridge.calls == []
     assert server._inflight == {}

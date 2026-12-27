@@ -1044,6 +1044,9 @@ class Experiment:
     status: str
     baseline_id: str | None = None
     manifest_json: str = ""
+    # manifest v2 规范 JSON SHA-256 摘要（plan T2）：与 manifest_json 同批
+    # 冻结持久化；空串表示未携带摘要的旧实验行
+    manifest_digest: str = ""
     gate_report_ref: str | None = None
 
     def __post_init__(self) -> None:
@@ -1058,6 +1061,8 @@ class Experiment:
                 f"非法 mode: {self.mode!r}，仅允许 {EXPERIMENT_MODES}"
             )
         _require_non_empty_str(self.status, "status")
+        if self.manifest_digest:
+            _require_sha256_hex(self.manifest_digest, "manifest_digest")
         if self.baseline_id is not None:
             _require_non_empty_str(self.baseline_id, "baseline_id")
         if self.gate_report_ref is not None:

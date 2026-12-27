@@ -1172,6 +1172,12 @@ class AcpDriver:
         self._loop.call_soon_threadsafe(self._loop.stop)
         if self._thread is not None:
             self._thread.join(timeout=10)
+        # D145：stop 后必须 close，否则 loop 对象被 GC 时产生 unraisable
+        # ResourceWarning（unclosed event loop），-W error 下归因漂移。
+        try:
+            self._loop.close()
+        except (RuntimeError, OSError):
+            pass  # 已在其它线程崩溃等极端场景下尽力而为
         self._loop = None
         self._thread = None
 
@@ -3327,6 +3333,136 @@ def restore_evaluation_config(driver, snapshot):
         return False
 
 
+# task-artifact 用例的评估任务关联核对（plan-261222 T9，spec-261222 第 5
+# 节 Data Flow"对话子套件在清理前核对异步任务"）。
+TASK_ARTIFACT_CASE_IDS = ("task-artifact-chat", "task-artifact-cmd")
+# 两用例均为 dashboard 渠道：关联来源必须为受信会话来源 dashboard
+TASK_ARTIFACT_EXPECTED_SOURCE = "dashboard"
+# 聊天路径任务必须携带父 run 身份；task_api 命令用例允许为空（父运行可无）
+TASK_ARTIFACT_CHAT_CASE_ID = "task-artifact-chat"
+
+
+def _open_task_links_readonly(ledger_path):
+    """只读打开账本并确认 evaluation_task_links 可查。
+
+    返回 (conn, skip_reason)：账本不可用/无关联表时 conn 为 None 并给出
+    skip 原因（旧账本结构不可核，不算失败也不虚报通过）。
+    """
+    path = Path(ledger_path) if ledger_path else None
+    if path is None or not path.exists():
+        return None, "评估账本不可用（未注入 LEDGER 路径或文件缺失），关联核对跳过"
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        return None, f"评估账本只读打开失败，关联核对跳过: {exc}"
+    try:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    except sqlite3.Error as exc:
+        conn.close()
+        return None, f"评估账本结构不可读，关联核对跳过: {exc}"
+    if "evaluation_task_links" not in tables:
+        conn.close()
+        return None, "账本无 evaluation_task_links 表（旧账本），关联核对跳过"
+    return conn, None
+
+
+def _load_task_link(conn, task_id):
+    try:
+        row = conn.execute(
+            "SELECT task_id, source, origin_session_id, parent_run_id, "
+            "status FROM evaluation_task_links WHERE task_id = ?",
+            (task_id,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    keys = ("task_id", "source", "origin_session_id", "parent_run_id",
+            "status")
+    return dict(zip(keys, row))
+
+
+def verify_task_artifact_links(*, ledger_path, resources, wait_seconds=15.0,
+                               poll_interval=2.0, sleep=time.sleep,
+                               clock=time.monotonic):
+    """清理前核对 task-artifact 用例的评估任务关联（只读账本）。
+
+    清理会删除会话/任务/制品，评估关联证据必须在此之前核对。共享实例
+    终态服务默认关闭（B 类 env-only），本核对只验证关联的结构归属——
+    每用例任务在 evaluation_task_links 中唯一绑定（task_id 主键）、来源
+    为受信 dashboard、归属本轮会话、聊天路径任务携带父运行（命令用例
+    可无）；终态版本与 current 评分核对归专用实例正例（plan T9 依赖前
+    置登记，见 evaluation_e2e.sh task-terminal-dedicated）。
+
+    账本不可用（未注入 LEDGER 路径/文件缺失/无关联表）→ skipped，不算
+    失败也不虚报通过；关联缺失、来源/会话/父运行不符 → fail。关联由
+    采集端异步消费者落库：缺行先带界等待（wait_seconds，poll_interval
+    轮询）再判失败。结果 {passed, skipped, reason, cases}。
+    """
+    resources = list(resources or [])
+
+    def _case_shell(verdict, reasons):
+        return {"verdict": verdict, "reasons": reasons}
+
+    conn, skip_reason = _open_task_links_readonly(ledger_path)
+    cases: dict[str, dict[str, Any]] = {}
+    if conn is None:
+        for case_id in TASK_ARTIFACT_CASE_IDS:
+            cases[case_id] = _case_shell("skipped", [skip_reason])
+        return {"passed": True, "skipped": True, "reason": skip_reason,
+                "cases": cases}
+
+    try:
+        for case_id in TASK_ARTIFACT_CASE_IDS:
+            tasks = [r for r in resources
+                     if r.get("type") == "task"
+                     and r.get("case_id") == case_id]
+            if not tasks:
+                cases[case_id] = _case_shell(
+                    "skipped", ["task unresolved（用例未创建任务，无关联可核）"])
+                continue
+            task_id = str(tasks[0].get("id") or "")
+            expected_session = tasks[0].get("owner_session_id")
+            reasons: list[str] = []
+            link = None
+            deadline = clock() + max(0.0, float(wait_seconds))
+            while True:
+                link = _load_task_link(conn, task_id)
+                if link is not None:
+                    break
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    break
+                sleep(min(float(poll_interval), remaining))
+            if link is None:
+                cases[case_id] = _case_shell(
+                    "fail",
+                    [f"关联缺失: 账本无 evaluation_task_links 行 "
+                     f"(task_id={task_id})"])
+                continue
+            source = str(link.get("source") or "")
+            if source != TASK_ARTIFACT_EXPECTED_SOURCE:
+                reasons.append(
+                    f"来源不符: 预期 {TASK_ARTIFACT_EXPECTED_SOURCE} "
+                    f"实际 {source or '<empty>'}")
+            session = link.get("origin_session_id")
+            if expected_session and session != expected_session:
+                reasons.append(
+                    f"归属会话不符: 预期 {expected_session} 实际 "
+                    f"{session or '<empty>'}")
+            if case_id == TASK_ARTIFACT_CHAT_CASE_ID \
+                    and not link.get("parent_run_id"):
+                reasons.append(
+                    "父运行缺失: 聊天路径任务必须携带父 run 身份")
+            cases[case_id] = _case_shell(
+                "fail" if reasons else "pass", reasons)
+    finally:
+        conn.close()
+    failed = any(c["verdict"] == "fail" for c in cases.values())
+    return {"passed": not failed, "skipped": False, "reason": None,
+            "cases": cases}
+
+
 def reconcile_evaluation(report, *, ledger_path, effective_config=None,
                          trace_page_url="", capture_before=None, wait=True,
                          monotonic=time.monotonic, sleep=time.sleep,
@@ -3957,6 +4093,23 @@ def _blocked_case_result(case, reason):
             "side_effects": [], "attempts": [], "attempt_count": 0}
 
 
+def _case_e2e_id(environ, run_id, case_id):
+    """业务会话身份构造（D155 套件维度分离）。
+
+    编排模式（conversations.sh 编排段透传 N_AGENT_E2E_SUITE_NAME）必须
+    携带套件维度：awe 等编排下所有子套件共用父轮 run_id，既有
+    e2e-{run_id}-{case_id} 格式会让 conversations 与
+    evaluation_reconciliation 生成相同业务会话 ID；前套件清理删除传播
+    写墓碑后，后套件重建同 ID 会话被评估采集写侧门禁拒绝。直跑/独立
+    调用无该 env 时保持既有格式。attempt 维度由重试派生 run_id
+    （{run_id}-r{N}）承载，本函数不重复处理。
+    """
+    suite = environ.get("N_AGENT_E2E_SUITE_NAME") or ""
+    if suite:
+        return f"e2e-{run_id}-{suite}-{case_id}"
+    return f"e2e-{run_id}-{case_id}"
+
+
 def _run_case(case, *, run_id, dataset_dir, driver, deps, recorder, judge):
     """执行单个用例，返回 (case_result, runner_error_flag)。
 
@@ -3981,7 +4134,7 @@ def _run_case(case, *, run_id, dataset_dir, driver, deps, recorder, judge):
         return result, runner_error
 
     # 2. 建会话并记录 manifest（intent 先落盘，真实 ID 获得即 upsert）。
-    e2e_id = f"e2e-{run_id}-{case.id}"
+    e2e_id = _case_e2e_id(deps.environ, run_id, case.id)
     cli = None
     acp = None
     conversation_id = None
@@ -4441,13 +4594,21 @@ def _run_replay_locked(args, deps):
     except DatasetError as exc:
         print(f"ERROR 数据集校验失败: {exc}", file=sys.stderr)
         return 2
-    run_id = deps.run_id_fn()
-    report_dir = Path(args.report_dir) / run_id
-    if report_dir.exists():
-        print(f"ERROR 报告目录已存在，拒绝覆盖: {report_dir}", file=sys.stderr)
-        return 2
-    # exist_ok=False 与上方 exists 检查对称：并发重建导致目录出现时同样拒绝覆盖。
-    report_dir.mkdir(parents=True, exist_ok=False)
+    # T12 子报告绑定：run.sh 编排时（经 conversations.sh 透传 N_AGENT_E2E_RUN_ID）
+    # 必须采用父轮 run_id——绑定校验要求子报告 run_id 与本轮一致；直跑保持
+    # 自生成 run_id。
+    run_id = deps.environ.get("N_AGENT_E2E_RUN_ID") or deps.run_id_fn()
+    if deps.environ.get("N_AGENT_E2E_EXPECTED_REPORT_DIR"):
+        # 编排模式：报告直接写入调度器预登记目录（已存在，不建嵌套子目录），
+        # report.json/checklist.json/results.json 落同一目录供绑定校验。
+        report_dir = Path(args.report_dir)
+    else:
+        report_dir = Path(args.report_dir) / run_id
+        if report_dir.exists():
+            print(f"ERROR 报告目录已存在，拒绝覆盖: {report_dir}", file=sys.stderr)
+            return 2
+        # exist_ok=False 与上方 exists 检查对称：并发重建导致目录出现时同样拒绝覆盖。
+        report_dir.mkdir(parents=True, exist_ok=False)
     password = deps.environ.get(_BROWSER_PASSWORD_ENV) or ""
     secrets_ = [password] if password else []
     recorder = ManifestRecorder(
@@ -4526,6 +4687,24 @@ def _run_replay_locked(args, deps):
     # 功能 verdict 独立。
     reconciliation = None
     recon_failed = False
+    # 清理前核对 task-artifact 用例的评估任务关联（plan T9，spec 第 5 节
+    # Data Flow：对话子套件在清理前核对异步任务——清理会删除会话/任务/
+    # 制品，关联证据必须在此之前核对；只读账本，失败与对账同级并入退出
+    # 码，功能 verdict 独立。账本不可用时记 skipped，不算失败也不虚报
+    # 通过）。
+    try:
+        links_check = verify_task_artifact_links(
+            ledger_path=evaluation_ledger,
+            resources=recorder.snapshot()["resources"])
+    except Exception as exc:
+        links_check = {
+            "passed": False, "skipped": False,
+            "reason": f"关联核对异常 {type(exc).__name__}: "
+                      f"{_truncate(str(exc), 300)}",
+            "cases": {}}
+    report["task_artifact_links"] = links_check
+    if evaluation_ledger and not links_check.get("passed", False):
+        recon_failed = True
     if evaluation_ledger:
         try:
             trace_page_url = ""

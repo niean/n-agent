@@ -822,7 +822,7 @@ class EvaluationWorker:
                 self._heartbeat_loop(job_id, token)
             )
         try:
-            value, judge_provenance, judge_detail_code = (
+            value, judge_provenance, judge_detail_code, adopted_call_no = (
                 await self._evaluate_claimed(job, definition, snapshot)
             )
             if value is None:
@@ -835,6 +835,8 @@ class EvaluationWorker:
             committed = await self._commit_if_still_running(
                 job, definition, snapshot, value, judge_provenance,
                 detail_code=judge_detail_code,
+                adopted_call_no=adopted_call_no,
+                is_vision_job=is_vision_job,
             )
             if committed:
                 self._bump_vision_judge_skip(
@@ -988,6 +990,38 @@ class EvaluationWorker:
                 copy_ids.append(copy_id)
         return copy_ids
 
+    @staticmethod
+    def _snapshot_required_image_ids(snapshot: Any) -> list[str]:
+        """从快照 images 块冻结必需图片受控引用（plan-261222 T6）：
+        真实受控引用条目按位置序多重集返回（重复引用保留）；采集端核验
+        标记条目（detail_code / eimage:missing-* 哨兵）不计。作为作业级
+        冻结事实传给 Judge（发送前越权外发核对的基准），派发凭据据此
+        逐调用核对实际出站摘要多重集。"""
+        content = getattr(snapshot, "content", None)
+        images = (
+            content.get("images")
+            if isinstance(content, Mapping) else None
+        )
+        if not isinstance(images, (list, tuple)):
+            return []
+
+        def _ordinal(entry: Any) -> int:
+            value = entry.get("ordinal") if isinstance(entry, Mapping) else None
+            return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+        ids: list[str] = []
+        for entry in sorted(images, key=_ordinal):
+            if not isinstance(entry, Mapping) or "detail_code" in entry:
+                continue
+            ref = entry.get("ref")
+            if (
+                isinstance(ref, str)
+                and ref.startswith("eimage:")
+                and not ref.startswith("eimage:missing-")
+            ):
+                ids.append(ref)
+        return ids
+
     async def _release_image_copies_after_commit(self, snapshot: Any) -> None:
         """终态结果落库后立即释放快照引用的图片受控副本。
 
@@ -1012,13 +1046,17 @@ class EvaluationWorker:
         job: Mapping[str, Any],
         definition: EvaluatorDefinition,
         snapshot: EvidenceSnapshot | None,
-    ) -> tuple[EvaluationValue | None, Mapping[str, Any] | None, str | None]:
+    ) -> tuple[
+        EvaluationValue | None, Mapping[str, Any] | None, str | None, int | None,
+    ]:
         """按定义 method 执行评估；返回 (value, judge_provenance,
-        detail_code)。value 为 None 表示已直接落终态（skipped 提交或
-        error 终结），调用方无需再提交；judge_provenance 是 Judge 适配器
-        输出携带的 provenance 信息（self_judge 等），供结果行 provenance
-        判定；detail_code 是 evaluator skipped 输出的细分码（T4 视觉
-        路径等，DETAIL_CODES 词表成员或 None）。"""
+        detail_code, adopted_call_no)。value 为 None 表示已直接落终态
+        （skipped 提交或 error 终结），调用方无需再提交；judge_provenance
+        是 Judge 适配器输出携带的 provenance 信息（self_judge 等），供
+        结果行 provenance 判定；detail_code 是 evaluator skipped 输出的
+        细分码（T4 视觉路径等，DETAIL_CODES 词表成员或 None）；
+        adopted_call_no 是被采纳 Judge 结果的调用序号（T6 派发凭据按
+        调用 ID 绑定；None = 未走 Judge 重试路径）。"""
         job_id = job["job_id"]
         token = job["lease_token"]
         if definition.method == "llm_judge" and snapshot is None:
@@ -1035,10 +1073,10 @@ class EvaluationWorker:
                 terminal_status=EvaluationJobStatus.skipped.value,
                 provenance=self._skip_provenance(definition),
             )
-            return None, None, None
+            return None, None, None, None
         if definition.method == "deterministic":
             try:
-                return self._evaluate_deterministic(definition, snapshot), None, None
+                return self._evaluate_deterministic(definition, snapshot), None, None, None
             except Exception:
                 # 快照内容与指标契约不符等：error 终结，不留悬挂 running
                 logger.exception(
@@ -1048,7 +1086,7 @@ class EvaluationWorker:
                     job, token, "deterministic_error",
                     definition=definition, snapshot=snapshot,
                 )
-                return None, None, None
+                return None, None, None, None
         return await self._evaluate_with_retries(job, definition, snapshot)
 
     def _applicability_skip(
@@ -1201,13 +1239,17 @@ class EvaluationWorker:
         value: EvaluationValue,
         judge_provenance: Mapping[str, Any] | None = None,
         detail_code: str | None = None,
+        *,
+        adopted_call_no: int | None = None,
+        is_vision_job: bool = False,
     ) -> bool:
         """取消检查 + 提交：cancel 清空 lease token，即使 evaluator 已返回
         也不得提交 succeeded；已发生的费用与 attempts 保留。detail_code
         为 evaluator skipped 输出的细分码（T4）。返回 True 表示结果已
         成功落库；False 表示作业已不在 running（结果被丢弃）或提交被
         存储层拒绝——调用方据此决定是否进行提交后动作（如 vision skip
-        计数）。"""
+        计数）。adopted_call_no / is_vision_job（T6）：vision 作业被采纳
+        结果按调用 ID 提取派发凭据随结果行同事务落库。"""
         job_id = job["job_id"]
         current = await self._store.get_job(job_id)
         if current["status"] != EvaluationJobStatus.running.value:
@@ -1221,6 +1263,9 @@ class EvaluationWorker:
         provenance = await self._resolve_provenance(
             definition, judge_provenance
         )
+        vision_dispatch = self._adopted_vision_dispatch(
+            is_vision_job, value, judge_provenance, adopted_call_no
+        )
         return await self._commit_result(
             job,
             definition,
@@ -1233,7 +1278,86 @@ class EvaluationWorker:
             ),
             provenance=provenance,
             detail_code=detail_code,
+            vision_dispatch=vision_dispatch,
         )
+
+    @staticmethod
+    def _adopted_vision_dispatch(
+        is_vision_job: bool,
+        value: EvaluationValue,
+        judge_provenance: Mapping[str, Any] | None,
+        adopted_call_no: int | None,
+    ) -> Mapping[str, Any] | None:
+        """被采纳 vision 结果的派发凭据提取（T6）：Judge 适配器输出的
+        provenance.vision.dispatch（冻结必需图片标识 + 本次实际出站多重
+        集）按调用 ID 绑定；仅 value 终态携带（skipped/error 无实际出站，
+        不留凭据行）。凭据形状异常时不落凭据（fail-closed：读取侧无凭据
+        按缺证处理，绝不放宽）。"""
+        if not is_vision_job or value.status != "value":
+            return None
+        if not isinstance(judge_provenance, Mapping):
+            return None
+        vision = judge_provenance.get("vision")
+        if not isinstance(vision, Mapping):
+            return None
+        dispatch = vision.get("dispatch")
+        if not isinstance(dispatch, Mapping):
+            logger.warning(
+                "vision value result missing dispatch credential "
+                "(fail-closed: scoring reads no dispatch -> missing)"
+            )
+            return None
+        required = dispatch.get("required_image_ids")
+        sent = dispatch.get("sent_image_ids")
+        valid = (
+            isinstance(required, (list, tuple))
+            and isinstance(sent, (list, tuple))
+            and all(isinstance(item, str) and item for item in required)
+            and all(isinstance(item, str) and item for item in sent)
+        )
+        if not valid:
+            logger.warning(
+                "vision dispatch credential malformed "
+                "(fail-closed: scoring reads no dispatch -> missing)"
+            )
+            return None
+        return {
+            "call_id": str(adopted_call_no),
+            "required_image_ids": [str(item) for item in required],
+            "sent_image_ids": [str(item) for item in sent],
+        }
+
+    async def _score_revision_projection(
+        self, job: Mapping[str, Any]
+    ) -> str | None:
+        """结果行 score_revision 投影（plan-261222 T5/T6）：按样本目标
+        服务+运行读取评分修订绑定（绑定在样本受理时冻结，只读查询）。
+        无 run_id 的采集不绑定 → None（旧口径按 v1 展示）；查询故障
+        fail-soft 为 None（缺投影按 v1 展示，不影响业务结果语义）。"""
+        sample_id = job.get("sample_id")
+        if not sample_id:
+            return None
+        try:
+            sample = await self._store.load_sample(sample_id)
+            target = sample.get("target") or {}
+            run_id = target.get("run_id")
+            service = sample.get("service")
+            if (
+                not isinstance(run_id, str) or not run_id
+                or not isinstance(service, str) or not service
+            ):
+                return None
+            loader = getattr(self._store, "load_score_revision_binding", None)
+            if loader is None:
+                return None
+            return await loader(service, run_id)
+        except Exception:
+            logger.warning(
+                "evaluation score revision projection lookup failed: job=%s",
+                job.get("job_id"),
+                exc_info=True,
+            )
+            return None
 
     async def _heartbeat_loop(self, job_id: str, lease_token: str) -> None:
         try:
@@ -1259,9 +1383,13 @@ class EvaluationWorker:
         job: Mapping[str, Any],
         definition: EvaluatorDefinition,
         snapshot: EvidenceSnapshot | None,
-    ) -> tuple[EvaluationValue | None, Mapping[str, Any] | None, str | None]:
+    ) -> tuple[
+        EvaluationValue | None, Mapping[str, Any] | None, str | None, int | None,
+    ]:
         """执行 Judge 调用（含重试）；返回 (value, judge_provenance,
-        detail_code)。value 为 None 表示 job 已被 _fail 终结。"""
+        detail_code, adopted_call_no)。value 为 None 表示 job 已被 _fail
+        终结；adopted_call_no 为被采纳结果的调用序号（T6 派发凭据按调用
+        ID 绑定被采纳的 Judge 结果）。"""
         job_id = job["job_id"]
         token = job["lease_token"]
         loop = asyncio.get_running_loop()
@@ -1274,13 +1402,22 @@ class EvaluationWorker:
                 job, token, "attempt_cap_exceeded",
                 definition=definition, snapshot=snapshot,
             )
-            return None, None, None
+            return None, None, None, None
         transient_used = 0
         format_used = 0
         # T7：run_context 策略作业的本次调用专属发送前检查（可选关键字）。
         # 每次发送（含重试）前由适配器调用；检查闭包只引用 job 标识并
         # 逐次重读样本/证据，不在共享实例上保存作业状态（并发安全）。
         evaluate_kwargs = await self._run_context_evaluate_kwargs(job, definition)
+        # T6：vision 作业把冻结必需图片标识作为作业级事实传给 Judge
+        # （发送前越权外发核对的冻结基准；派发凭据按调用 ID 绑定）。
+        if self._is_vision_image_job(definition, snapshot):
+            evaluate_kwargs = {
+                **evaluate_kwargs,
+                "vision_required_image_ids": self._snapshot_required_image_ids(
+                    snapshot
+                ),
+            }
         for call_no in range(max_calls):
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -1288,7 +1425,7 @@ class EvaluationWorker:
                     job, token, "deadline_exceeded",
                     definition=definition, snapshot=snapshot,
                 )
-                return None, None, None
+                return None, None, None, None
             call_timeout = min(float(definition.timeout_seconds), remaining)
             started_at = self._clock()
             error_type: str | None = None
@@ -1340,7 +1477,7 @@ class EvaluationWorker:
                 error_model=error_model,
             )
             if value is not None:
-                return value, judge_provenance, judge_detail_code
+                return value, judge_provenance, judge_detail_code, call_no
             assert error_type is not None
             # 类别互斥（spec 6.4"任一类用尽后另一类不得再调用"）：一旦任一
             # 类的重试额度已被消耗，另一类不得再触发重试——重试类别由首次
@@ -1366,14 +1503,14 @@ class EvaluationWorker:
                     job, token, "deadline_exceeded",
                     definition=definition, snapshot=snapshot,
                 )
-                return None, None, None
+                return None, None, None, None
             if backoff > 0:
                 await asyncio.sleep(backoff)
         await self._fail(
             job, token, error_type or "unknown",
             definition=definition, snapshot=snapshot,
         )
-        return None, None, None
+        return None, None, None, None
 
     # ------------------------------------------------------------------
     # run_context（visible.v1）策略作业的发送前检查（T7）
@@ -1848,6 +1985,7 @@ class EvaluationWorker:
         terminal_status: str,
         provenance: str,
         detail_code: str | None = None,
+        vision_dispatch: Mapping[str, Any] | None = None,
     ) -> bool:
         """result + 终态 job + 各 sink delivery（pending）单事务提交。
 
@@ -1859,6 +1997,11 @@ class EvaluationWorker:
         （DETAIL_CODES 词表成员；None = 无细分）。返回 True 表示结果已
         成功落库；False 表示提交被存储层拒绝（租约丢失/删除冲突，无任何
         行落库）。
+
+        T5/T6：结果行同步携带 score_revision 投影列（按样本目标服务+运行
+        读取修订绑定；_resolve_run_revision 冲突防护生产可达）。T6：vision
+        作业被采纳结果携带 vision_dispatch（派发凭据按调用 ID 与结果同
+        事务落库）。
 
         携带领取时的 lease token：租约丢失（被重新领取或取消）时存储层
         CAS 拒绝，本 worker 丢弃结果不重试（新持有者负责终态）。"""
@@ -1885,7 +2028,10 @@ class EvaluationWorker:
                 value.explanation, EXPLANATION_MAX_BYTES
             ),
             "evidence_hash": snapshot.content_sha256 if snapshot else "",
+            "score_revision": await self._score_revision_projection(job),
         }
+        if vision_dispatch is not None:
+            result["vision_dispatch"] = dict(vision_dispatch)
         # 评估 Trace 身份冻结（#12）：OTel 投影的 evaluation_trace 来源
         eval_trace_id, eval_span_id = self._evaluation_trace_identity()
         result["evaluation_trace_id"] = eval_trace_id
@@ -2072,6 +2218,7 @@ class EvaluationWorker:
                 f"job failed: {error_type}", EXPLANATION_MAX_BYTES
             ),
             "evidence_hash": snapshot.content_sha256 if snapshot else "",
+            "score_revision": await self._score_revision_projection(job),
         }
         # 评估 Trace 身份冻结（#12）：error 结果同样携带（若在作用域内）
         eval_trace_id, eval_span_id = self._evaluation_trace_identity()

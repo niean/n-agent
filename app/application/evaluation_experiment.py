@@ -15,16 +15,19 @@ EvaluationExperimentRunner 是离线实验的用例编排器，复用 Evaluation
   保留。
 - replay：只对现有 EvidenceSnapshot 重新评分，绝不调用业务目标；生成新的
   评分实验项（mode=replay 的 sample/job），经根 scope 的 links 关联原目标
-  真实身份；实验名称标 replay。replay 实验项 ID 固定为
-  ``replay:{source_sample_id}``：重评对象是既有 sample 行（execute 实验项
-  与线上样本皆可作源），原 case_id/replicate 无法从任意 sample 行无损还原
-  （线上样本无实验谱系），故以源 sample_id 为唯一稳定坐标；原目标
-  业务身份
-  保留在该项的 case_id（源 sample target subject_id）、evidence_targets 与
-  根 scope links 中。源 sample 业务目标类型到评分定义类型的映射固定为
+  真实身份；实验名称标 replay；每次 replay 使用独立 experiment_id。
+  v2 冻结接线（plan T2，spec 1）：首个 item 启动前预加载全部源 sample
+  确定 case 身份（原目标 subject_id，缺失回退源 sample_id）与适用指标
+  （按源类型映射的评分路径），经 freeze_manifest_v2 冻结完整 manifest
+  （含 item 映射与可解析的策略快照）并持久化规范摘要。item 标识统一
+  ``{case_id}#r{replicate}`` 格式、producer_event_id 统一
+  ``experiment:{experiment_id}:{item_id}:root`` 前缀（不再使用
+  ``replay:`` 前缀），归属靠持久化 item 映射不靠前缀解析。源 sample
+  业务目标类型到评分定义类型的映射固定为
   ``agent_run -> experiment_item``、``retrieval -> retrieval``
   （REPLAY_SOURCE_KIND_MAP）；session_feedback 源不接受（人评重修不是
-  自动重评，须走 feedback 修订通道），显式拒绝。
+  自动重评，须走 feedback 修订通道），冻结前显式拒绝。源加载失败按
+  单项隔离（error 结局），不中止运行。
 - 单项异常隔离：单实验项内非契约异常（存储故障、适配器意外崩溃等）
   记为该项 ``error`` 结局（failure_reason 记异常类型名，不携带载荷材料），
   运行继续、已完成项的报告保留；error 结局不豁免副作用清理——业务
@@ -94,7 +97,13 @@ from app.application.evaluation_service import (
     StartExperimentRequest,
     SubmitSampleRequest,
 )
-from app.domain.evaluation.errors import EvaluationNotFoundError
+from app.domain.evaluation.gate_contract import (
+    ContractError,
+    GateCase,
+    GateManifestV2,
+    canonical_digest,
+    canonical_json,
+)
 from app.domain.evaluation.models import (
     DatasetCase,
     DatasetManifest,
@@ -237,7 +246,11 @@ class ExperimentItemRecord:
 
 @dataclass(frozen=True)
 class ExperimentRunReport:
-    """实验运行报告（调用方 T14/T16 持久化与展示）。"""
+    """实验运行报告（调用方 T14/T16 持久化与展示）。
+
+    schema_version 为冻结 manifest 的契约版本：v2 冻结路径（execute 与
+    replay）显式产出 "2"；未带版本的历史/外部构造报告默认 "1"
+    （legacy 语义）。"""
 
     experiment_id: str
     mode: str
@@ -246,6 +259,7 @@ class ExperimentRunReport:
     metrics: tuple[str, ...]
     items: tuple[ExperimentItemRecord, ...]
     cleanup_failures: int = 0
+    schema_version: str = "1"
 
 
 @dataclass(frozen=True)
@@ -421,6 +435,47 @@ class EvaluationExperimentRunner:
         else:
             selected = tuple(dataset.cases)
         root_defs, retrieval_defs = self._split_definitions(definitions)
+        # 冻结接线（plan T2）：环境指纹单次求值，同一 env 进入策略快照
+        # （嵌入 manifest v2 持久化）与报告冻结快照，避免两次求值漂移
+        env = (
+            dict(self._environment_fingerprint() or {})
+            if self._environment_fingerprint is not None
+            else {}
+        )
+        policy = self._build_policy_content(
+            mode="execute",
+            definitions=definitions,
+            target_config=dict(request.target_config),
+            seed=request.seed,
+            replicates=request.replicates,
+            env=env,
+        )
+        manifest_json, manifest_digest = freeze_manifest_v2(
+            dataset_id=dataset.dataset_id,
+            dataset_version=dataset.dataset_version,
+            dataset_hash=dataset.dataset_hash,
+            target_kind=dataset.target_kind,
+            selected_cases=[
+                GateCase(
+                    id=case.case_id,
+                    slice=case.slice,
+                    applicable_metrics=tuple(
+                        metric
+                        for metric in metric_names
+                        if metric_applicable(case, metric)
+                    ),
+                )
+                for case in selected
+            ],
+            item_triples=[
+                (experiment_item_id(case.case_id, replicate), case.case_id, replicate)
+                for case in selected
+                for replicate in range(request.replicates)
+            ],
+            replicates=tuple(range(request.replicates)),
+            known_metrics=metric_names,
+            policy=policy,
+        )
         started = await self._service.start_experiment(
             StartExperimentRequest(
                 dataset_id=dataset.dataset_id,
@@ -430,7 +485,8 @@ class EvaluationExperimentRunner:
                 evaluator_set=evaluator_keys,
                 mode="execute",
                 baseline_id=request.baseline_id,
-                manifest_json=self._manifest_json(dataset),
+                manifest_json=manifest_json,
+                manifest_digest=manifest_digest,
             )
         )
         if on_started is not None:
@@ -443,6 +499,7 @@ class EvaluationExperimentRunner:
             definitions=definitions,
             seed=request.seed,
             replicates=request.replicates,
+            env=env,
         )
         logger.info(
             "evaluation experiment execute started: experiment_id=%s "
@@ -522,6 +579,7 @@ class EvaluationExperimentRunner:
             metrics=tuple(metric_names),
             items=tuple(items),
             cleanup_failures=cleanup_failures,
+            schema_version="2",
         )
 
     def _isolated_failure_record(
@@ -1413,7 +1471,13 @@ class EvaluationExperimentRunner:
     async def replay(
         self, request: ReplayExperimentRequest
     ) -> ExperimentRunReport:
-        """replay 模式：仅对现有 EvidenceSnapshot 重新评分，不调用业务目标。"""
+        """replay 模式：仅对现有 EvidenceSnapshot 重新评分，不调用业务目标。
+
+        v2 冻结接线（plan T2，spec 1）：首个 item 启动前预加载全部源
+        sample 确定 case 身份与适用指标，经 freeze_manifest_v2 冻结完整
+        manifest（含 item 映射与策略快照）并独立 experiment_id 落库；
+        item 标识统一 ``{case_id}#r{replicate}`` 格式、producer_event_id
+        统一 ``experiment:`` 前缀，归属靠持久化映射不靠前缀解析。"""
         if not request.source_sample_ids:
             raise EvaluationValidationError(
                 "replay 必须提供至少一个源 sample（仅重评现有证据）"
@@ -1425,6 +1489,80 @@ class EvaluationExperimentRunner:
         )
         evaluator_keys = self._definition_keys(definitions)
         name = replay_experiment_name(request.name)
+        env = (
+            dict(self._environment_fingerprint() or {})
+            if self._environment_fingerprint is not None
+            else {}
+        )
+        # 冻结契约前预加载源 sample：确定每个源的 case 身份（原目标
+        # subject_id，缺失回退源 sample_id）与适用指标（按源类型映射的
+        # 评分路径）。加载失败按单项隔离（error 结局），运行继续；
+        # 不支持自动重评的类型 fail-fast（与既有契约一致），不进入冻结。
+        prepared: dict[str, tuple[str, tuple[DefinitionKey, ...], Mapping[str, Any]]] = {}
+        failed_items: dict[str, ExperimentItemRecord] = {}
+        cases: list[GateCase] = []
+        item_triples: list[tuple[str, str, int]] = []
+        for source_sample_id in source_ids:
+            try:
+                source = await self._ledger.load_sample(source_sample_id)
+            except Exception as exc:  # noqa: BLE001 - 隔离后继续运行
+                failed_items[source_sample_id] = self._isolated_failure_record(
+                    experiment_item_id(source_sample_id, 0), "", 0, exc
+                )
+                continue
+            original_target = source.get("target") or {}
+            source_kind = str(original_target.get("kind") or "agent_run")
+            scoring_kind = REPLAY_SOURCE_KIND_MAP.get(source_kind)
+            if scoring_kind is None:
+                raise EvaluationValidationError(
+                    f"replay 源 sample 目标类型 {source_kind!r} 不支持自动"
+                    f"重评（session_feedback 修订走 feedback 通道）: "
+                    f"source_sample_id={source_sample_id}"
+                )
+            scoring_rows = tuple(
+                ((definition_id, version), row)
+                for (definition_id, version), row in definitions.items()
+                if scoring_kind in (row.get("target_kind") or ())
+            )
+            scoring_defs = tuple(
+                DefinitionKey(definition_id=tag[0], definition_version=tag[1])
+                for tag, _row in scoring_rows
+            )
+            scoring_metrics = {
+                str(row.get("metric_name") or tag[0])
+                for tag, row in scoring_rows
+            }
+            case_id = str(original_target.get("subject_id") or "") or source_sample_id
+            cases.append(
+                GateCase(
+                    id=case_id,
+                    applicable_metrics=tuple(
+                        metric for metric in metric_names if metric in scoring_metrics
+                    ),
+                    replicate_numbers=(0,),
+                )
+            )
+            item_triples.append((experiment_item_id(case_id, 0), case_id, 0))
+            prepared[source_sample_id] = (case_id, scoring_defs, source)
+        policy = self._build_policy_content(
+            mode="replay",
+            definitions=definitions,
+            target_config=dict(request.target_config),
+            seed=None,
+            replicates=1,
+            env=env,
+        )
+        manifest_json, manifest_digest = freeze_manifest_v2(
+            dataset_id=request.dataset_id,
+            dataset_version=request.dataset_version,
+            dataset_hash=request.dataset_hash,
+            target_kind="",
+            selected_cases=cases,
+            item_triples=item_triples,
+            replicates=(0,),
+            known_metrics=metric_names,
+            policy=policy,
+        )
         started = await self._service.start_experiment(
             StartExperimentRequest(
                 dataset_id=request.dataset_id,
@@ -1433,7 +1571,8 @@ class EvaluationExperimentRunner:
                 target_config=dict(request.target_config),
                 evaluator_set=evaluator_keys,
                 mode="replay",
-                manifest_json="",
+                manifest_json=manifest_json,
+                manifest_digest=manifest_digest,
             )
         )
         frozen = self._build_frozen_snapshot(
@@ -1444,6 +1583,7 @@ class EvaluationExperimentRunner:
             definitions=definitions,
             seed=None,
             replicates=1,
+            env=env,
         )
         logger.info(
             "evaluation experiment replay started: experiment_id=%s "
@@ -1454,24 +1594,28 @@ class EvaluationExperimentRunner:
         )
         items: list[ExperimentItemRecord] = []
         for source_sample_id in source_ids:
-            # 单项异常隔离：源缺失/存储故障记为该项 error，运行继续
+            if source_sample_id in failed_items:
+                item = failed_items[source_sample_id]
+                items.append(item)
+                continue
+            case_id, scoring_defs, source = prepared[source_sample_id]
+            item_id = experiment_item_id(case_id, 0)
+            # 单项异常隔离：快照缺失/存储故障记为该项 error，运行继续
             try:
                 item = await self._replay_item(
                     experiment_id=started.experiment_id,
                     name=name,
                     source_sample_id=source_sample_id,
+                    source=source,
                     dataset_id=request.dataset_id,
-                    definitions=definitions,
+                    item_id=item_id,
+                    case_id=case_id,
+                    scoring_defs=scoring_defs,
                 )
             except EvaluationValidationError:
                 raise
             except Exception as exc:  # noqa: BLE001 - 隔离后继续运行
-                item = self._isolated_failure_record(
-                    f"replay:{source_sample_id}",
-                    "",
-                    0,
-                    exc,
-                )
+                item = self._isolated_failure_record(item_id, case_id, 0, exc)
             items.append(item)
             logger.info(
                 "evaluation experiment replay item finished: "
@@ -1495,6 +1639,7 @@ class EvaluationExperimentRunner:
             metrics=tuple(metric_names),
             items=tuple(items),
             cleanup_failures=0,
+            schema_version="2",
         )
 
     async def _replay_item(
@@ -1503,32 +1648,18 @@ class EvaluationExperimentRunner:
         experiment_id: str,
         name: str,
         source_sample_id: str,
+        source: Mapping[str, Any],
         dataset_id: str,
-        definitions: Mapping[tuple[str, str], Mapping[str, Any]],
+        item_id: str,
+        case_id: str,
+        scoring_defs: tuple[DefinitionKey, ...],
     ) -> ExperimentItemRecord:
-        item_id = f"replay:{source_sample_id}"
-        # 源 sample 不存在（含拼写错误/已清理）按单项失败隔离，不中止运行
-        try:
-            source = await self._ledger.load_sample(source_sample_id)
-        except EvaluationNotFoundError:
-            return ExperimentItemRecord(
-                item_id=item_id,
-                case_id="",
-                replicate=0,
-                outcome="error",
-                analysis_available=False,
-                root_trace_id=None,
-                root_span_id=None,
-                sample_ids=(),
-                attempts=(),
-                cleanup_status="not_required",
-                failure_reason="EvaluationNotFoundError",
-            )
+        """单个源 sample 的重评：item 身份与评分路径已由冻结契约确定。"""
         snapshot_ref = source.get("snapshot_ref") or ""
         if not snapshot_ref:
             # 无证据可重评：明确跳过，不伪造评分、不调用业务目标
             return self._replay_skipped_record(
-                item_id, source, SkipReason.evidence_missing.value
+                item_id, case_id, SkipReason.evidence_missing.value
             )
         # 存在性检查（has_snapshot）替代整份 2MiB 快照加载
         checker = getattr(self._evidence, "has_snapshot", None)
@@ -1542,7 +1673,7 @@ class EvaluationExperimentRunner:
                 snapshot_exists = False
         if not snapshot_exists:
             return self._replay_skipped_record(
-                item_id, source, SkipReason.evidence_missing.value
+                item_id, case_id, SkipReason.evidence_missing.value
             )
         original_target = source.get("target") or {}
         links = self._original_links(original_target)
@@ -1553,24 +1684,12 @@ class EvaluationExperimentRunner:
             "item_id": item_id,
             "links": links,
         }) as root:
-            source_kind = str(original_target.get("kind") or "agent_run")
-            scoring_kind = REPLAY_SOURCE_KIND_MAP.get(source_kind)
-            if scoring_kind is None:
-                raise EvaluationValidationError(
-                    f"replay 源 sample 目标类型 {source_kind!r} 不支持自动"
-                    f"重评（session_feedback 修订走 feedback 通道）: "
-                    f"source_sample_id={source_sample_id}"
-                )
-            scoring_defs = tuple(
-                DefinitionKey(
-                    definition_id=definition_id, definition_version=version
-                )
-                for (definition_id, version), row in definitions.items()
-                if scoring_kind in (row.get("target_kind") or ())
-            )
             submitted = await self._service.submit_sample(
                 SubmitSampleRequest(
-                    producer_event_id=f"replay:{experiment_id}:{source_sample_id}",
+                    # v2 统一 item 前缀（plan T2）：与 execute 同一
+                    # experiment:{experiment_id}:{item_id}:root 形态，
+                    # 账本重建路径可识别；归属以冻结 item 映射为准
+                    producer_event_id=f"experiment:{experiment_id}:{item_id}:root",
                     service="n-agent",
                     target=EvaluationTarget(
                         service="n-agent",
@@ -1601,7 +1720,9 @@ class EvaluationExperimentRunner:
             )
             return ExperimentItemRecord(
                 item_id=item_id,
-                case_id=str(original_target.get("subject_id") or ""),
+                # case 身份以冻结契约为准（原目标 subject_id，缺失回退源
+                # sample_id），与 manifest cases/item 映射一致
+                case_id=case_id,
                 replicate=0,
                 outcome="replay_rescored",
                 analysis_available=bool(root.is_valid),
@@ -1615,12 +1736,12 @@ class EvaluationExperimentRunner:
     @staticmethod
     def _replay_skipped_record(
         item_id: str,
-        source: Mapping[str, Any],
+        case_id: str,
         skip_reason: str,
     ) -> ExperimentItemRecord:
         return ExperimentItemRecord(
             item_id=item_id,
-            case_id=str((source.get("target") or {}).get("subject_id") or ""),
+            case_id=case_id,
             replicate=0,
             outcome="evidence_missing",
             analysis_available=False,
@@ -1702,6 +1823,70 @@ class EvaluationExperimentRunner:
                 retrieval_defs.append(key)
         return tuple(root_defs), tuple(retrieval_defs)
 
+    def _build_policy_content(
+        self,
+        *,
+        mode: str,
+        definitions: Mapping[tuple[str, str], Mapping[str, Any]],
+        target_config: Mapping[str, Any],
+        seed: str | None,
+        replicates: int,
+        env: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """冻结策略快照（可解析的不可变内容，plan T2 S3）。
+
+        嵌入 manifest v2 一并持久化，摘要按其规范 JSON 计算——只存摘要
+        不存内容会导致 T8 防篡改核验无法重算。环境指纹校验与
+        _build_frozen_snapshot 同契约：非字符串值拒绝，缺失/空标
+        external_unpinned。"""
+        environment: dict[str, Any] = {}
+        for field_name in FROZEN_ENVIRONMENT_FIELDS:
+            value = env.get(field_name)
+            if value is not None and not isinstance(value, str):
+                raise EvaluationValidationError(
+                    f"环境指纹字段 {field_name} 必须为字符串或缺失，"
+                    f"得到 {type(value).__name__}；结构化值应先由基础设施"
+                    "指纹器折叠为哈希"
+                )
+            environment[field_name] = (
+                value if value not in (None, "") else EXTERNAL_UNPINNED
+            )
+        evaluator_entries = sorted(
+            (
+                {
+                    "definition_id": row.get("definition_id"),
+                    "version": row.get("version"),
+                    "definition_hash": row.get("definition_hash"),
+                    "metric_name": row.get("metric_name"),
+                }
+                for row in definitions.values()
+            ),
+            key=lambda entry: (entry["definition_id"], entry["version"]),
+        )
+        judge_entries = sorted(
+            (
+                {
+                    "definition_id": row.get("definition_id"),
+                    "version": row.get("version"),
+                    "judge_model": (row.get("definition") or {}).get("judge_model"),
+                    "judge_params": dict(
+                        (row.get("definition") or {}).get("judge_params") or {}
+                    ),
+                }
+                for row in definitions.values()
+            ),
+            key=lambda entry: (entry["definition_id"], entry["version"]),
+        )
+        return {
+            "mode": mode,
+            "seed": seed,
+            "replicate_count": replicates,
+            "target_config": dict(target_config),
+            "environment": environment,
+            "evaluator_definitions": evaluator_entries,
+            "judge_definitions": judge_entries,
+        }
+
     def _build_frozen_snapshot(
         self,
         *,
@@ -1712,6 +1897,7 @@ class EvaluationExperimentRunner:
         definitions: Mapping[tuple[str, str], Mapping[str, Any]],
         seed: str | None,
         replicates: int,
+        env: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """冻结快照（spec 9.1）：环境指纹缺失项标 external_unpinned。
 
@@ -1720,10 +1906,12 @@ class EvaluationExperimentRunner:
         结构化值的哈希折叠由基础设施指纹器负责（见
         target_runner.build_frozen_environment），不在本层伪造兼容。
         Judge 配置 hash 直接使用 ``_resolve_definitions`` 已解析的定义行，
-        不重复查询账本。"""
-        env: Mapping[str, Any] = {}
-        if self._environment_fingerprint is not None:
-            env = dict(self._environment_fingerprint() or {})
+        不重复查询账本。``env`` 由调用方传入冻结前已求值的指纹（plan T2：
+        与策略快照共用同一次求值），缺省时延迟求值。"""
+        if env is None:
+            env = {}
+            if self._environment_fingerprint is not None:
+                env = dict(self._environment_fingerprint() or {})
         snapshot: dict[str, Any] = {}
         for field_name in FROZEN_ENVIRONMENT_FIELDS:
             value = env.get(field_name)
@@ -1771,23 +1959,71 @@ class EvaluationExperimentRunner:
         )
         return snapshot
 
-    @staticmethod
-    def _manifest_json(dataset: DatasetManifest) -> str:
-        return canonical_json_bytes(
-            {
-                "schema_version": dataset.schema_version,
-                "dataset_id": dataset.dataset_id,
-                "dataset_version": dataset.dataset_version,
-                "dataset_hash": dataset.dataset_hash,
-                "target_kind": dataset.target_kind,
-                "case_ids": [case.case_id for case in dataset.cases],
-            }
-        ).decode("utf-8")
-
 
 # ---------------------------------------------------------------------------
 # 纯函数辅助（case 输入投影 / 质量口径）
 # ---------------------------------------------------------------------------
+
+
+def freeze_manifest_v2(
+    *,
+    dataset_id: str,
+    dataset_version: str,
+    dataset_hash: str,
+    target_kind: str,
+    selected_cases: Sequence[GateCase],
+    item_triples: Sequence[tuple[str, str, int]],
+    replicates: Sequence[int],
+    known_metrics: Sequence[str],
+    policy: Mapping[str, Any],
+) -> tuple[str, str]:
+    """冻结 manifest v2（plan T2 S3 / spec Data Model 第 1 条）。
+
+    execute 与 replay 共用的冻结入口：领域契约逐条校验（重复 case_id、
+    空/重复编号、重复/未定义指标，禁止静默去重）+ item 映射一一对应 +
+    可解析的不可变策略快照嵌入 payload 一并持久化（只存摘要不存内容会
+    导致 T8 防篡改核验无法重算）。返回 ``(manifest_json, manifest_digest)``：
+    manifest_json 为规范 JSON 持久化文本（v1 兼容字段 case_ids 保留），
+    manifest_digest 按其内容规范 JSON 计算 SHA-256（摘要字段自身不参与）。
+    契约违规（ContractError）统一转 EvaluationValidationError fail-fast。
+    """
+    try:
+        contract = GateManifestV2.freeze(
+            cases=selected_cases,
+            replicates=replicates,
+            known_metrics=known_metrics,
+            policy_digest_ref=canonical_digest(policy),
+        )
+        item_mapping = contract.build_item_mapping(item_triples)
+    except ContractError as exc:
+        raise EvaluationValidationError(f"manifest v2 冻结失败: {exc}") from exc
+    payload = {
+        "schema_version": "2",
+        "dataset_id": dataset_id,
+        "dataset_version": dataset_version,
+        "dataset_hash": dataset_hash,
+        "target_kind": target_kind,
+        "case_ids": [case.id for case in contract.cases],
+        "cases": [
+            {
+                "id": case.id,
+                "slice": case.slice,
+                "applicable_metrics": list(case.applicable_metrics),
+                "replicate_numbers": list(case.replicate_numbers or ()),
+            }
+            for case in contract.cases
+        ],
+        "item_mapping": {
+            item_id: [target_case, target_replicate]
+            for item_id, (target_case, target_replicate) in item_mapping.items()
+        },
+        "known_metrics": sorted(known_metrics),
+        "policy_digest_ref": contract.policy_digest_ref,
+        "policy": dict(policy),
+    }
+    manifest_json = canonical_json(payload)
+    manifest_digest = canonical_digest(payload)
+    return manifest_json, manifest_digest
 
 
 def normalize_definition_key(key: Any) -> tuple[str, str]:

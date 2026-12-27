@@ -77,10 +77,11 @@ import inspect
 import json
 import logging
 import math
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from io import BytesIO
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 import httpx
 from PIL import Image, ImageOps
@@ -642,6 +643,7 @@ class LLMJudgeEvaluator:
         *,
         authorize_read: Callable[[], Awaitable[bool]] | None = None,
         tool_path_allowed: Callable[[str, str], Any] | None = None,
+        vision_required_image_ids: Sequence[str] | None = None,
     ) -> Mapping[str, Any]:
         if definition.method != "llm_judge":
             raise JudgePermanentError(
@@ -849,8 +851,10 @@ class LLMJudgeEvaluator:
         # 供给（按次冻结，恰解析一次）→ 图像管线（归属/原摘要/真实
         # PNG/JPEG 格式/头部像素/解码转正/重编码/字节复检）。
         # ------------------------------------------------------------------
-        vision_images: list[tuple[int, str, bytes]] | None = None
+        vision_images: list[tuple[int, str, bytes, str]] | None = None
         vision_supply: JudgeVisionSupply | None = None
+        vision_required_ids: list[str] = []
+        vision_sent_ids: list[str] = []
         if (
             self.metric_name == "agent.answer_relevance"
             and judge_params.get("vision_policy")
@@ -861,6 +865,30 @@ class LLMJudgeEvaluator:
                 block_skip = self._vision_block_skip(images_block)
                 if block_skip is not None:
                     return _skip(block_skip[0], block_skip[2], block_skip[1])
+                # 冻结必需图片标识（plan-261222 T6）：作业级冻结事实优先
+                # （worker 自快照 images 块冻结传入），缺省回落快照派生
+                # （受控引用条目按位置序，多重集含重复）。两者都只来自
+                # 冻结快照，派发凭据据此逐调用核对。
+                if vision_required_image_ids is not None:
+                    vision_required_ids = [
+                        str(item) for item in vision_required_image_ids
+                    ]
+                else:
+                    # 回退派生基准与 worker._snapshot_required_image_ids
+                    # 过滤规则对齐（plan-261222 T6 M4）：排除 detail_code
+                    # 采集核验条目、要求 eimage: 受控前缀且排除
+                    # eimage:missing-* 哨兵，两侧冻结基准词表一致。
+                    vision_required_ids = [
+                        entry["ref"]
+                        for entry in sorted(
+                            images_block, key=self._vision_ordinal_key
+                        )
+                        if isinstance(entry, Mapping)
+                        and "detail_code" not in entry
+                        and isinstance(entry.get("ref"), str)
+                        and entry["ref"].startswith("eimage:")
+                        and not entry["ref"].startswith("eimage:missing-")
+                    ]
                 # 授权与供给单次解析（缺陷 5 修复）：门闭包返回冻结供给
                 # 三元组时授权与出站目标同源，不再二次解析（无漂移窗口）
                 gate_denial, vision_supply = (
@@ -895,6 +923,19 @@ class LLMJudgeEvaluator:
                 if pipeline_skip is not None:
                     return _skip(
                         pipeline_skip[0], pipeline_skip[2], pipeline_skip[1]
+                    )
+                # 越权外发阻断（plan-261222 T6，spec 第 4 节）：实际组装
+                # 出站的图片标识多重集超出冻结必需标识（额外图片）时，
+                # 发送前整轮拒绝——零 httpx 请求，绝不外发越权图片。
+                vision_sent_ids = [
+                    ref for (_ordinal, _mime, _data, ref) in vision_images
+                ]
+                if Counter(vision_sent_ids) - Counter(vision_required_ids):
+                    return _skip(
+                        SkipReason.evidence_missing,
+                        "出站图片超出冻结必需图片标识，拒绝越权外发"
+                        "（固定码: image_scope_mismatch）",
+                        "image_scope_mismatch",
                     )
         judge_temperature = definition.judge_params.get("temperature", 0)
         if (
@@ -989,6 +1030,9 @@ class LLMJudgeEvaluator:
                 temperature=float(judge_temperature),
                 base_url=call_base_url,
                 api_key=call_api_key,
+                sent_image_ids=(
+                    vision_sent_ids if vision_images is not None else None
+                ),
             )
         else:
             # 上下文参与：传输错误同样封口（消息可能携带 URL/网络细节），
@@ -1002,6 +1046,9 @@ class LLMJudgeEvaluator:
                     temperature=float(judge_temperature),
                     base_url=call_base_url,
                     api_key=call_api_key,
+                    sent_image_ids=(
+                        vision_sent_ids if vision_images is not None else None
+                    ),
                 )
             except JudgeTransientError as exc:
                 transport_error = JudgeTransientError(
@@ -1105,6 +1152,14 @@ class LLMJudgeEvaluator:
                     "model": vision_supply.model,
                     "preprocess_version": VISION_PREPROCESS_VERSION,
                     "vision_policy": VISION_POLICY_SAME_TURN_IMAGES_V1,
+                    # 派发凭据（plan-261222 T6）：冻结必需图片标识与本次
+                    # 实际组装出站请求的图片标识多重集，按调用绑定被采纳
+                    # 的 Judge 结果（worker 按调用 ID 持久化，重试间不可
+                    # 拼接）；出站图片未超出冻结必需标识已在发送前阻断
+                    "dispatch": {
+                        "required_image_ids": list(vision_required_ids),
+                        "sent_image_ids": list(vision_sent_ids),
+                    },
                 }
                 if vision_images is not None
                 else None
@@ -1429,16 +1484,20 @@ class LLMJudgeEvaluator:
         image_loader: Callable[[str, str], bytes | None],
         *,
         limits: _VisionImageLimits,
-    ) -> tuple[list[tuple[str, bytes]] | None, tuple[SkipReason, str, str] | None]:
+    ) -> tuple[
+        list[tuple[int, str, bytes, str]] | None,
+        tuple[SkipReason, str, str] | None,
+    ]:
         """发送前图像管线（plan T4）：经 EvaluationImageStore 注入的
         ``image_loader``（(copy_id, subject_digest) -> bytes | None）逐图
         预检——归属（subject 绑定）、原摘要（跨会话替换 spec A3）、真实
         PNG/JPEG 格式与头部尺寸（像素通过才全量解码）、Pillow
         ``ImageOps.exif_transpose`` 转正、重编码 PNG/JPEG（quality 经
         原始量化表保留）、``img.size`` 像素上限与字节上限复检。返回
-        ([(ordinal, mime, 重编码字节)], None) 或 (None, (SkipReason,
-        detail_code, explanation))——任一图非法即整轮拒绝，绝不静默丢图
-        或换图。
+        ([(ordinal, mime, 重编码字节, 受控引用)], None) 或 (None,
+        (SkipReason, detail_code, explanation))——任一图非法即整轮拒绝，
+        绝不静默丢图或换图。T6 起条目携带受控引用，供派发凭据记录实际
+        出站图片标识（以最后一次实际组装出站请求为准）。
 
         预处理版本 ``VISION_PREPROCESS_VERSION``：实现变化时递增，供给
         冻结约束依赖该版本随结果 provenance 可观测。"""
@@ -1457,7 +1516,7 @@ class LLMJudgeEvaluator:
             if isinstance(subject_id, str) and subject_id
             else None
         )
-        prepared: list[tuple[int, str, bytes]] = []
+        prepared: list[tuple[int, str, bytes, str]] = []
         total_bytes = 0
         for entry in sorted(
             (e for e in entries if isinstance(e, Mapping)),
@@ -1610,14 +1669,19 @@ class LLMJudgeEvaluator:
                 )
             total_bytes += len(reencoded)
             prepared.append(
-                (int(entry.get("ordinal", 0)), sniffed, reencoded)
+                (
+                    int(entry.get("ordinal", 0)),
+                    sniffed,
+                    reencoded,
+                    str(entry.get("ref")),
+                )
             )
         return prepared, None
 
     @staticmethod
     def _build_vision_user_content(
         user_text: str,
-        images: list[tuple[int, str, bytes]],
+        images: list[tuple[int, str, bytes, str]],
     ) -> list[dict[str, Any]]:
         """多模态 user content：脱敏文本证据槽 + 图片按原始位置序交错
         （每图前置受控文本标注其位置序；图片为规范重编码后的 data URL，
@@ -1627,7 +1691,7 @@ class LLMJudgeEvaluator:
         ]
         # 编号用快照条目的 ordinal（原始位置序），不用列表枚举序——
         # 稀疏 ordinal（缺图被剔除）下枚举序会给模型错误编号
-        for ordinal, mime, data in images:
+        for ordinal, mime, data, _ref in images:
             parts.append({
                 "type": "text",
                 "text": (
@@ -1659,6 +1723,7 @@ class LLMJudgeEvaluator:
         temperature: float = 0,
         base_url: str,
         api_key: str,
+        sent_image_ids: Sequence[str] | None = None,
     ) -> tuple[dict[str, Any] | None, str | None, dict[str, Any]]:
         """一次 Judge 调用。返回 (usage, 实际模型, {"content": 文本})；
         usage / 实际模型缺失时为 None（费用保守语义由 worker 结算处理）。
@@ -1666,7 +1731,10 @@ class LLMJudgeEvaluator:
         客户端以 ``async with`` 逐次构建、即用即关，不在实例上缓存。
         model/temperature 缺省回退适配器构造值（冻结定义优先由 evaluate
         传入）。user_content 缺省为文本；视觉路径传入多模态 parts 列表
-        （text / image_url 数据 URL）。
+        （text / image_url 数据 URL）。sent_image_ids（plan-261222 T6）：
+        视觉路径的派发凭据出站图片标识——发送前以最后一次实际组装出站
+        请求为准核对：实际载荷的图片部件数与凭据不一致（组装漂移，多图
+        或少图）时永久拒绝发送，凭据绝不偏离实际载荷。
         """
         request_payload = {
             "model": model or self._model,
@@ -1678,6 +1746,19 @@ class LLMJudgeEvaluator:
             "max_tokens": self._output_token_limit,
             "stream": False,
         }
+        if isinstance(user_content, list) and sent_image_ids is not None:
+            payload_image_count = sum(
+                1
+                for part in user_content
+                if isinstance(part, Mapping) and part.get("type") == "image_url"
+            )
+            if payload_image_count != len(list(sent_image_ids)):
+                raise JudgePermanentError(
+                    "出站请求实际图片数与派发凭据不一致，拒绝发送"
+                    f"（载荷 {payload_image_count} 张，凭据 "
+                    f"{len(list(sent_image_ids))} 张）",
+                    error_type="vision_dispatch_mismatch",
+                )
         # 逐次客户端：每次请求独立构建 httpx.AsyncClient（即用即关），
         # 不共享连接池与凭据状态；transport 优先取 transport_factory 的新
         # 实例（多请求/并发用例按请求注册），否则用构造注入的 transport

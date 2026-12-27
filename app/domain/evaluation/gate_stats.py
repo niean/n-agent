@@ -79,6 +79,7 @@ def paired_bootstrap_ci_lower(
     *,
     seed: int,
     replicates: int,
+    ordered_cases: Sequence[str] | None = None,
 ) -> float:
     """case 配对 bootstrap 的 95% 区间下界（spec 9.2）。
 
@@ -89,12 +90,32 @@ def paired_bootstrap_ci_lower(
     bootstrap 分布的 2.5% 分位（95% 区间下界，nearest-rank 约定见模块
     docstring）。``replicates`` 允许为 1（单轮重采样，区间下界即该轮
     统计量）；case_differences 为空或含空 case 时拒绝（ValueError）。
+
+    ``ordered_cases``（plan T8，spec 1 比较条目）：显式配对序列——调用方
+    按 case_id 的 UTF-8 字节序排列后传入，该顺序决定重采样池构造顺序
+    （随机流消费顺序），是实现"乱序输入下界一致"的承载语义入参；提供时
+    必须与 case_differences 的案例集完全一致（缺失/多余/重复 ->
+    ValueError），缺省保持向后兼容行为（内部按 ``sorted`` 排序——Python
+    字符串序与 UTF-8 字节序一致）。
     """
     if not case_differences:
         raise ValueError("case_differences 不能为空")
     bootstrap_lower_index(replicates)  # 复用入参校验（replicates >= 1）
+    if ordered_cases is None:
+        ordered_cases = sorted(case_differences)
+    else:
+        ordered_cases = list(ordered_cases)
+        if len(set(ordered_cases)) != len(ordered_cases):
+            raise ValueError(
+                f"ordered_cases 含重复 case_id: {ordered_cases!r}"
+            )
+        if set(ordered_cases) != set(case_differences):
+            raise ValueError(
+                "ordered_cases 与 case_differences 案例集不一致: "
+                f"{ordered_cases!r}"
+            )
     pool: list[tuple[float, ...]] = []
-    for case_id in sorted(case_differences):
+    for case_id in ordered_cases:
         diffs = case_differences[case_id]
         values = tuple(
             _require_finite_diff(diff, case_id) for diff in diffs

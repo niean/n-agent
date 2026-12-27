@@ -2544,6 +2544,43 @@
   // 以 badge--warning 飘黄底色徽标展示（对齐“跳过”等警示徽标样式）
   const COMPOSITE_SCORE_FULL = 1;
 
+  // 评分修订状态原因码 → 展示标签（plan-261222 T5）。仅详情只读展示，
+  // 前端不重新计分、不携带修订默认值。
+  // 注：'image_evidence_missing' 为 image dispatch 顶层 reason 码，T6 前瞻
+  // 预留——当前生产者缺证走分项 reason 文案，domain 层尚无该顶层码。
+  const SCORE_REASON_LABELS = new Map([
+    ['receipt_only', '纯受理回执：本轮仅为任务受理，不作为一次交付参与均值。'],
+    ['revision_conflict', '评分修订归属冲突：同运行出现不一致修订，请人工核查。'],
+    ['revision_unknown', '未知评分修订：需要升级服务后查看。'],
+    ['image_evidence_missing', '必需图片证据缺失：未实际向视觉评估提供所需图片。'],
+    ['image_dispatch_unauthorized', '图片越权外发风险：出站图片超出冻结必需标识。'],
+  ]);
+
+  // 评分修订详情：原因标签、修订版本与混合修订会话的分组详情。
+  // 仅详情路径（showNotices）与混合分组场景调用，列表保持精简。
+  function compositeRevisionDetail(score) {
+    const wrap = el('div');
+    if (!score || typeof score !== 'object') return wrap;
+    const reasonLabel = SCORE_REASON_LABELS.get(score.reason);
+    if (reasonLabel) wrap.appendChild(el('div', 'evaluations-note', reasonLabel));
+    if (score.revision) {
+      wrap.appendChild(el('div', 'evaluations-note', '评分修订：' + score.revision));
+    }
+    if (Array.isArray(score.revision_groups)) {
+      for (const group of score.revision_groups) {
+        const groupValue = (group.status === 'value' && Number.isFinite(group.value))
+          ? formatScoreValue(group.value)
+          : compositeStatusLabel(group.status);
+        const coverage = Number.isInteger(group.total_runs)
+          ? '已评分 ' + group.scored_runs + '/' + group.total_runs
+          : '覆盖率未知';
+        wrap.appendChild(el('div', 'evaluations-note',
+          '修订 ' + group.revision + '：' + groupValue + '（' + coverage + '）'));
+      }
+    }
+    return wrap;
+  }
+
   function compositeScoreCell(score, { isSession = false, showNotices = false } = {}) {
     const cell = el('div');
     if (score && score.status === 'value' && Number.isFinite(score.value)) {
@@ -2561,6 +2598,13 @@
         ? '已评分 ' + score.scored_runs + '/' + score.total_runs
         : '覆盖率未知';
       cell.appendChild(document.createTextNode('（' + coverage + '）'));
+      // 混合修订会话顶层不合并：分组详情是唯一内容，随单元格展示
+      if (Array.isArray(score.revision_groups)) {
+        cell.appendChild(compositeRevisionDetail(score));
+      }
+    }
+    if (showNotices && score) {
+      cell.appendChild(compositeRevisionDetail(score));
     }
     if (showNotices && score && Array.isArray(score.notices)) {
       for (const code of score.notices) {
@@ -2807,6 +2851,11 @@
       sessionTitles)));
     if (item.composite) {
       kv.appendChild(kvRow('综合分', compositeScoreCell(item.composite, { showNotices: true })));
+      // 评分修订与状态原因（plan-261222 T5）：详情只读展示，前端不重新计分
+      if (item.composite.revision || item.composite.reason
+          || Array.isArray(item.composite.revision_groups)) {
+        kv.appendChild(kvRow('评分修订', compositeRevisionDetail(item.composite)));
+      }
     }
     frame.form.appendChild(kv);
     const components = (item.composite && item.composite.components) || [];
@@ -2829,7 +2878,8 @@
         m.metric_name,
         formatScoreValue(m.typed_value),
         statusBadge(resultState(m)),
-        m.provenance,
+        // 校准中 Judge 的旧口径数值标记为诊断值，不用于正式质量门禁
+        m.provenance === 'calibration' ? '校准（诊断值）' : m.provenance,
         formatTime(m.created_at),
       ]),
     )));

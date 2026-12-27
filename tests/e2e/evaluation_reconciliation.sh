@@ -16,6 +16,16 @@ if [ "${1:-}" = "--cleanup-only" ]; then
 fi
 
 source "$SCRIPT_DIR/environment.sh"
+# 写前阻断门接线（2026-12-24 整改轮 Important-1）：本轮实际写操作按
+# SHARED_CONFIG_WRITE_KINDS 既有词汇声明——compose override 注入与重建=
+# compose_override；Runner 评估对账 C 类配置注入与恢复（apply/restore_
+# evaluation_config）=evaluation_config_restore。显式调用方旋钮优先
+# （:= 只补缺省）；声明写种类而端点未核对/为空时 guard 写入前阻断
+# （isolation_failure 非零退出）。
+: "${N_AGENT_E2E_WRITE_KINDS:=compose_override,evaluation_config_restore}"
+export N_AGENT_E2E_WRITE_KINDS
+# 只读隔离预检：早于评估 env 注入、重建与首个外部写请求
+e2e_isolation_preflight
 e2e_environment default "$0" "$@"
 
 # Langfuse 项目凭据（docker/langfuse/.env；值不回显）
@@ -37,6 +47,9 @@ EVAL_LEDGER_PATH="locals/evaluations.db"
 export N_AGENT_EVALUATION_LEDGER_PATH="$EVAL_LEDGER_PATH"
 # 通过 conversations.sh 的通用白名单透传机制把账本路径传给容器内 Runner。
 export N_AGENT_E2E_EXTRA_EXEC_ENV="${N_AGENT_E2E_EXTRA_EXEC_ENV:+$N_AGENT_E2E_EXTRA_EXEC_ENV }N_AGENT_EVALUATION_LEDGER_PATH"
+# T12 子报告绑定：本入口经 conversations.sh 执行 Runner，子清单/报告的套件
+# 身份必须是 evaluation_reconciliation（run.sh 绑定校验按登记套件名核对）。
+export N_AGENT_E2E_SUITE_NAME="evaluation_reconciliation"
 
 EVAL_OVERRIDE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/n-agent-eval-recon.XXXXXX")"
 EVAL_OVERRIDE="$EVAL_OVERRIDE_DIR/override.json"
@@ -72,7 +85,13 @@ restore_evaluation_env() {
   restored="${restored#"$EVAL_OVERRIDE":}"
   restored="${restored//:"$EVAL_OVERRIDE"/}"
   if [ "$restored" = "$EVAL_OVERRIDE" ]; then restored=""; fi
-  if ! (cd "$DOCKER_DIR" && COMPOSE_FILE="$restored" \
+  # 清理恢复前再验资源身份；漂移时不盲目 force-recreate，登记遗留资源
+  if e2e_isolation_manifest_ready && \
+     ! e2e_isolation_verify "$N_AGENT_E2E_ISOLATION_MANIFEST" \
+         "${N_AGENT_E2E_ISOLATION_MANIFEST%/*}/isolation-leftover.json"; then
+    echo "evaluation_reconciliation.sh: 资源身份与预检清单不一致，跳过评估 env 恢复重建（遗留见 isolation-leftover.json）" >&2
+    [ "$result" -ne 0 ] || result=1
+  elif ! (cd "$DOCKER_DIR" && COMPOSE_FILE="$restored" \
       docker compose up -d --force-recreate --no-deps --wait n-agent >/dev/null 2>&1); then
     echo "evaluation_reconciliation.sh: 评估 env 恢复失败（部署残留评估 override）" >&2
     [ "$result" -ne 0 ] || result=1
@@ -87,6 +106,12 @@ trap restore_evaluation_env EXIT
 if [ "${N_AGENT_E2E_REBUILT:-0}" = "1" ]; then
   (cd "$DOCKER_DIR" && docker compose up -d --force-recreate --no-deps --wait n-agent) \
     || { echo "evaluation_reconciliation.sh: 评估 env 注入 recreate 失败" >&2; exit 1; }
+  # 重建后复核资源身份一致才放行业务写入（预检清单由入口预检生成）
+  if ! e2e_isolation_verify "$N_AGENT_E2E_ISOLATION_MANIFEST" \
+      "${N_AGENT_E2E_ISOLATION_MANIFEST%/*}/isolation-reverify.json"; then
+    echo "evaluation_reconciliation.sh: 重建后资源身份与预检清单不一致，停止业务写入" >&2
+    exit 2
+  fi
 fi
 
 bash "$SCRIPT_DIR/conversations.sh" "$@"

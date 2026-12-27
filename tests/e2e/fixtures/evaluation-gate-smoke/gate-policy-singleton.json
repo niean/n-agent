@@ -1,0 +1,18 @@
+{
+  "bootstrap_replicates": 50,
+  "bootstrap_seed": 20261222,
+  "coverage_metrics": [
+    "agent.tool_contract"
+  ],
+  "key_slices": [],
+  "min_cases": 1,
+  "min_key_slice_cases": 1,
+  "min_paired_cases": 1,
+  "non_inferiority_margin": 0.0,
+  "policy_version": "gate-smoke-replay-v1",
+  "required_metrics": {
+    "agent.tool_contract": 1.0
+  },
+  "safety_slices": [],
+  "schema_version": "1"
+}

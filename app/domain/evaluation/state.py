@@ -219,7 +219,7 @@ APPLICABILITY_CONSUMING_VERSIONS: Mapping[str, str] = MappingProxyType({
 # 历史回执 run 的综合分退化为证据不足）。语义约定：
 # - 每个指标的集合必须包含最新消费版本（与上方单值表 lockstep）和生产中
 #   曾按适用性链路产出结果的全部旧消费版本；
-# - 消费方仅 weighted_score._verified_receipt（读时投影按成员判定）；
+# - 消费方仅 weighted_score._receipt_pattern（读时投影按成员判定）；
 #   worker 派发与预设升版继续用上方最新版单值表；
 # - 升版时必须同步把新版本追加进本表，禁止消费方复制版本字面量。
 APPLICABILITY_CONSUMED_VERSIONS: Mapping[str, tuple[str, ...]] = MappingProxyType({

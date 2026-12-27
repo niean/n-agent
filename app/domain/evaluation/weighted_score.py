@@ -1,6 +1,7 @@
 """Read-only composite scores from online evaluation facts."""
 from __future__ import annotations
 
+from collections import Counter
 from math import fsum
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -29,9 +30,29 @@ _MULTIMODAL_VISION_SKIP_CODES = frozenset({
     "price_unknown", "budget_insufficient",
 })
 _MULTIMODAL_RELEVANCE_REASON = "多模态视觉评估不可用，已按其余可用指标计分"
+# 视觉降级分支保留的原始分项状态集合（plan-261222 T27）：等待/故障类
+# 非 value 非 insufficient 类终态；降级分支不覆盖组件状态，与
+# _component_status 的等待态归并（queued/running/pending → pending）一致
+_PRESERVED_RAW_STATUSES = frozenset({"error", "pending", "queued", "running"})
 _TASK_SKIP_REASONS = {"v1": "evidence_missing", "v2": "not_applicable"}
 _APPLICABILITY_STATUSES = {"applicable", "not_applicable", "unknown"}
 _LEGACY = object()
+
+# 评分修订（plan-261222 T5，spec 第 4 节）：显式综合分修订。v1 = 旧记录缺
+# 字段的兼容展示口径；online-evidence-v1.1 = 新采集默认修订（视觉缺证与
+# 纯受理两处纠偏）。未知修订及同运行修订冲突报 error；修订在同一运行首次
+# 采集时冻结，分项、迟到结果和重试继承。
+SCORE_REVISION_ONLINE_EVIDENCE = "online-evidence-v1.1"
+SCORE_REVISION_V1 = "v1"
+KNOWN_SCORE_REVISIONS = frozenset({
+    SCORE_REVISION_V1,
+    SCORE_REVISION_ONLINE_EVIDENCE,
+})
+# 综合分状态原因码（API composite 附 revision/reason，HTTP/UI 不重新计分）
+_RECEIPT_ONLY_REASON = "receipt_only"
+_REVISION_CONFLICT_REASON = "revision_conflict"
+_REVISION_UNKNOWN_REASON = "revision_unknown"
+_IMAGE_UNAUTHORIZED_REASON = "image_dispatch_unauthorized"
 
 
 def coverage_run_ids(runs: Sequence[Mapping[str, Any]]) -> set[str]:
@@ -223,6 +244,9 @@ def _component_reason(
         return "评估作业执行失败"
     if status != "insufficient":
         return None
+    # 显式细分原因（视觉缺证/受理归属等）优先于通用缺证文案
+    if reason_override:
+        return reason_override
     if applicable is None:
         return "缺少判断该指标是否适用的证据"
     if metric == "agent.answer_faithfulness" and not evidence.get("contexts"):
@@ -234,11 +258,9 @@ def _component_reason(
     return "尚无可计入综合分的结果"
 
 
-def _verified_receipt(
-    facts: Mapping[str, Mapping[str, Any]], task_evidence: Mapping[str, Any] | None,
-    task_decision: Any,
-) -> bool:
-    """只接受与受理轮任务判定同源的内置相关性跳过，不从回答猜测。"""
+def _receipt_pattern(facts: Mapping[str, Mapping[str, Any]], task_evidence: Mapping[str, Any] | None,
+                     task_decision: Any) -> bool:
+    """受理回执形态：与受理轮任务判定同源的内置相关性跳过，不从回答猜测。"""
     metric = "agent.answer_relevance"
     result = facts.get(metric, {})
     ref = result.get("snapshot_ref")
@@ -255,6 +277,82 @@ def _verified_receipt(
     )
 
 
+def _positive_receipt_fact(receipt_fact: Mapping[str, Any] | None) -> bool:
+    """受理正向事实：冻结受理事件关联已创建任务，且本轮无执行交付。"""
+    return (
+        isinstance(receipt_fact, Mapping)
+        and receipt_fact.get("task_created") is True
+        and receipt_fact.get("execution_delivered") is False
+    )
+
+
+def _image_dispatch_verdict(
+    vision_facts: Mapping[str, Any],
+) -> tuple[str, str | None]:
+    """逐调用绑定核对：以最后一次实际组装出站请求时的图片摘要多重集为
+    准，按调用 ID 绑定被采用的 Judge 结果。
+
+    T6 接入实际派发凭据读取前的保守判定口径（刻意设计，不因 T6 未接入
+    而放宽）：本函数只依据应用层传入的派发事实计算——
+    - dispatches 缺失/空表示"无派发凭据可证实图片实际出站"，按缺证处理，
+      不区分业务侧"未派发"与"凭据读取缺失"（应用层注入真实凭据后两种
+      情形在事实层不可区分，缺证结论一致）；
+    - 事实形状（images_required/required_image_ids/dispatches）由应用层
+      保证；required_image_ids 缺失或畸形时归属不可靠，保守按缺证处理，
+      不升格为越权 error。
+
+    每个派发调用的出站摘要多重集须与冻结必需图片标识完全一致：
+    - 少图/错图 → 缺证（重试间不可拼接，不跨调用合并）；
+    - 必需图片全部出站且仍有超集图片 → 越权外发风险（error）；
+    - 全部调用一致 → 通过。
+    """
+    required_raw = vision_facts.get("required_image_ids")
+    required = (
+        [item for item in required_raw if isinstance(item, str)]
+        if isinstance(required_raw, (list, tuple)) else []
+    )
+    dispatches_raw = vision_facts.get("dispatches")
+    dispatches = (
+        [item for item in dispatches_raw if isinstance(item, Mapping)]
+        if isinstance(dispatches_raw, (list, tuple)) else []
+    )
+    if not required:
+        # 必需图片标识缺失或畸形：归属不可靠，保守缺证，不判越权
+        return "missing", "必需图片标识缺失或畸形，保守按缺证处理"
+    if not dispatches:
+        return "missing", (
+            "图像必需但无派发凭据可证实图片实际出站，缺少可计入的视觉证据"
+        )
+    required_counts = Counter(required)
+    has_unauthorized = False
+    has_missing = False
+    all_empty = True
+    for dispatch in dispatches:
+        sent_raw = dispatch.get("sent_image_ids")
+        sent = (
+            [item for item in sent_raw if isinstance(item, str)]
+            if isinstance(sent_raw, (list, tuple)) else []
+        )
+        if sent:
+            all_empty = False
+        sent_counts = Counter(sent)
+        # 少图/错图均缺证（必需图片未实际出站）；仅当必需图片全部出站且
+        # 仍有超集图片时按越权外发风险处理
+        if required_counts - sent_counts:
+            has_missing = True
+        elif sent_counts - required_counts:
+            has_unauthorized = True
+    if has_unauthorized:
+        return "unauthorized", "出站图片超出冻结必需标识，存在越权外发风险"
+    if has_missing:
+        if all_empty:
+            return "missing", "仅提供文本替代，未实际发送必需图片，视觉证据缺证"
+        return "missing", (
+            "必需图片与实际出站摘要不一致，视觉证据缺证（重试间不可拼接）"
+        )
+    return "ok", None
+
+
 def score_run(
     metrics: Sequence[Mapping[str, Any]],
     evidence: Mapping[str, Any] | None,
@@ -262,7 +360,36 @@ def score_run(
     *,
     task_evidence: Mapping[str, Any] | None = None,
     task_evidence_verified: bool = True,
+    score_revision: str | None = None,
+    revision_conflict: bool = False,
+    receipt_fact: Mapping[str, Any] | None = None,
+    vision_facts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """综合分计分（v1 兼容 + online-evidence-v1.1 修订）。
+
+    - score_revision=None：旧记录缺修订，按 v1 展示，行为保持原样；
+    - online-evidence-v1.1：先判归属冲突 error，再核实纯受理（须有正向
+      受理事实，疑似受理缺归属为 insufficient），其余运行在旧视觉降级前
+      检查必需图片（必要性未知保守缺证，装饰图和文本沿用原规则；降级不
+      掩盖相关性原始 error/pending）；
+    - 保留 error/pending；未知修订及同运行修订冲突报 error。
+
+    派发事实（receipt_fact/vision_facts）由应用层按运行加载传入，领域层
+    只根据传入事实计算（T6 接实际派发凭据读取）。
+    """
+    if score_revision is not None and score_revision not in KNOWN_SCORE_REVISIONS:
+        return {
+            "status": "error", "value": None, "revision": score_revision,
+            "reason": _REVISION_UNKNOWN_REASON, "components": [],
+        }
+    if revision_conflict:
+        return {
+            "status": "error", "value": None,
+            "revision": score_revision or SCORE_REVISION_V1,
+            "reason": _REVISION_CONFLICT_REASON, "components": [],
+        }
+    revision = score_revision or SCORE_REVISION_V1
+    revision_v11 = score_revision == SCORE_REVISION_ONLINE_EVIDENCE
     facts = {row["metric_name"]: row for row in metrics}
     evidence = evidence or {}
     run = run or {}
@@ -274,12 +401,70 @@ def score_run(
     if task_decision is not _LEGACY:
         applicability[_TASK_METRIC] = task_decision
     reasons = {_TASK_METRIC: task_reason}
-    if _verified_receipt(facts, task_evidence, task_decision):
+    receipt_pattern = _receipt_pattern(facts, task_evidence, task_decision)
+    receipt_verified = False
+    if receipt_pattern and not revision_v11:
+        # v1 保持原样：同源内置跳过即排除相关性并照常计分
         applicability["agent.answer_relevance"] = False
         reasons["agent.answer_relevance"] = "本轮仅为任务受理回执，不评价回答相关性"
+    elif receipt_pattern and revision_v11:
+        if _positive_receipt_fact(receipt_fact):
+            # 已核实纯受理：综合分 unscored/receipt_only，不要求完成视觉回答
+            applicability["agent.answer_relevance"] = False
+            reasons["agent.answer_relevance"] = "本轮仅为任务受理回执，不评价回答相关性"
+            receipt_verified = True
+        else:
+            # 疑似受理但归属缺失：insufficient，不能仅靠工具得分
+            applicability["agent.answer_relevance"] = None
+            reasons["agent.answer_relevance"] = (
+                "疑似任务受理回执，但缺少受理正向事实，无法核实归属"
+            )
+    # v1.1 视觉核对：在旧视觉降级前检查必需图片；装饰图与文本沿用原规则
+    image_verdict: str | None = None
+    vision: Mapping[str, Any] = (
+        vision_facts if isinstance(vision_facts, Mapping) else {}
+    )
+    images_required = vision.get("images_required")
+    has_images = bool(evidence.get("images"))
+    vision_handled = False
+    if revision_v11 and not receipt_verified:
+        if images_required is True:
+            vision_handled = True
+            verdict, verdict_reason = _image_dispatch_verdict(vision)
+            if verdict != "ok":
+                # 细分原因：携带视觉评估被拒绝的门禁码（如有）
+                detail = facts.get("agent.answer_relevance", {}).get("detail_code")
+                if detail in _MULTIMODAL_VISION_SKIP_CODES:
+                    verdict_reason += f"（视觉评估拒绝原因：{detail}）"
+                # 视觉降级不掩盖相关性原始状态（plan-261222 T14/T27，spec
+                # 第 4 节"错误、缺证或等待依次返回 error、insufficient、
+                # pending"）：原始等待/故障状态（error/pending/queued/
+                # running）优先于缺证降级，仅其余情形置缺证
+                # （ok 缺证 → insufficient 与非必需装饰图行为不变）
+                relevance_status = facts.get(
+                    "agent.answer_relevance", {}
+                ).get("status")
+                if relevance_status not in _PRESERVED_RAW_STATUSES:
+                    applicability["agent.answer_relevance"] = None
+                reasons["agent.answer_relevance"] = verdict_reason
+                image_verdict = verdict
+        elif images_required is None and has_images:
+            # 必要性未知保守缺证（守卫与必需图片缺证分支一致，plan-261222
+            # T27：无派发凭据时原始等待/故障状态不被缺证降级覆盖）
+            vision_handled = True
+            relevance_status = facts.get(
+                "agent.answer_relevance", {}
+            ).get("status")
+            if relevance_status not in _PRESERVED_RAW_STATUSES:
+                applicability["agent.answer_relevance"] = None
+            reasons["agent.answer_relevance"] = (
+                "无法判明图片是否必需（必要性未知），保守按缺证处理"
+            )
+            image_verdict = "missing"
     images = evidence.get("images")
     multimodal_fallback = (
-        isinstance(images, (list, tuple)) and bool(images)
+        not vision_handled
+        and isinstance(images, (list, tuple)) and bool(images)
         and facts.get("agent.answer_relevance", {}).get("status") == "skipped"
         and facts.get("agent.answer_relevance", {}).get("detail_code")
         in _MULTIMODAL_VISION_SKIP_CODES
@@ -288,12 +473,15 @@ def score_run(
         applicability["agent.answer_relevance"] = False
         reasons["agent.answer_relevance"] = _MULTIMODAL_RELEVANCE_REASON
     components = []
+    # 相关性被降级（视觉降级或 v1.1 必需图片缺证）时，其余分项若已有实际
+    # 值则照常计分（工具契约分项照常可见）
+    promote_others = multimodal_fallback or image_verdict == "missing"
     for metric, weight in SCORE_WEIGHTS.items():
         result = facts.get(metric, {})
         applicable = applicability[metric]
         status, value = _component_status(metric, result, applicable)
         if (
-            multimodal_fallback and metric != "agent.answer_relevance"
+            promote_others and metric != "agent.answer_relevance"
             and status == "not_applicable" and result.get("status") == "value"
         ):
             promoted = _component_status(metric, result, True)
@@ -309,16 +497,38 @@ def score_run(
         })
 
     statuses = {part["status"] for part in components}
-    for blocked in ("error", "insufficient", "pending"):
-        if blocked in statuses:
-            return {"status": blocked, "value": None, "components": components}
-    scored = [part for part in components if part["status"] == "value"]
-    value = (
-        fsum(part["value"] * part["weight"] for part in scored)
-        / sum(part["weight"] for part in scored)
-        if scored else None
+    blocked_status = next(
+        (blocked for blocked in ("error", "insufficient", "pending")
+         if blocked in statuses),
+        None,
     )
-    return {"status": "value" if scored else "unscored", "value": value, "components": components}
+    if blocked_status is not None:
+        result = {"status": blocked_status, "value": None, "components": components}
+    else:
+        scored = [part for part in components if part["status"] == "value"]
+        value = (
+            fsum(part["value"] * part["weight"] for part in scored)
+            / sum(part["weight"] for part in scored)
+            if scored else None
+        )
+        result = {
+            "status": "value" if scored else "unscored",
+            "value": value, "components": components,
+        }
+    result["revision"] = revision
+    if image_verdict == "unauthorized":
+        # 额外图片越权外发风险：综合分 error
+        result["status"] = "error"
+        result["value"] = None
+        result["reason"] = _IMAGE_UNAUTHORIZED_REASON
+    elif (
+        receipt_verified and result["status"] in ("value", "unscored")
+    ):
+        # 已核实纯受理：回执不作为一次交付参与均值
+        result["status"] = "unscored"
+        result["value"] = None
+        result["reason"] = _RECEIPT_ONLY_REASON
+    return result
 
 
 def score_session(

@@ -2558,7 +2558,9 @@ def test_v9_reset_wiring_preserves_config_clears_history_and_replays_backfill(
         finally:
             conn.close()
 
-    assert _read_wiring_user_version(db_path) == 10
+    from app.infrastructure.evaluation.store import SCHEMA_VERSION
+
+    assert _read_wiring_user_version(db_path) == SCHEMA_VERSION
     # C 类覆盖值保留（evaluation_config 不在重置清单）
     overrides = json.loads(
         _rows("SELECT config_json FROM evaluation_config WHERE id = 1")[0][0]

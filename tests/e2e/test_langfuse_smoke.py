@@ -232,6 +232,9 @@ def test_authenticated_requests_never_follow_redirects_or_environment_proxy(monk
         with pytest.raises(HTTPError) as error:
             m.request(f'http://127.0.0.1:{port}/redirect',headers={'Authorization':'Basic unit-secret'})
         assert error.value.code==302 and hits==['/redirect']
+        # HTTPError 持有未读完的响应 fp（socket）；显式关闭，否则 GC 时机
+        # 产生 unraisable ResourceWarning 归因漂移到后续用例（-W error）
+        error.value.close()
         hits.clear()
         monkeypatch.setenv('http_proxy',f'http://127.0.0.1:{port}')
         monkeypatch.setenv('HTTP_PROXY',f'http://127.0.0.1:{port}')
@@ -732,6 +735,11 @@ def run_fork(config_builder,payload,directory,need):
             sink.terminate()
             try: sink.wait(timeout=10)
             except subprocess.TimeoutExpired: sink.kill(); sink.wait(timeout=10)
+        # sink 的 PIPE 管道必须显式关闭：遗留到 GC 会产生 unraisable
+        # ResourceWarning（unclosed BufferedReader），-W error 下归因漂移
+        for stream in (sink.stdout, sink.stderr):
+            try: stream.close()
+            except (OSError, ValueError): pass
         try: subprocess.run(['docker','rm','-f',name],check=False,capture_output=True,timeout=15)
         except (subprocess.SubprocessError,OSError) as exc: errors.append(str(exc))
         try:

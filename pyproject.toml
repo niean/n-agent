@@ -64,6 +64,9 @@ dev = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# D143：显式声明 fixture 事件循环作用域，避免 pytest-asyncio 未配置时的
+# 收集期 INTERNALERROR（-W error 下）与隐性行为差异
+asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
 testpaths = ["tests"]
 filterwarnings = [

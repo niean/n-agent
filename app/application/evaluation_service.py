@@ -56,7 +56,9 @@ from app.domain.evaluation.errors import (
     EvaluationNotFoundError,
     EvaluationStaleSequenceError,
 )
+from app.domain.evaluation.gate_contract import DEFAULT_SLOT_RERUN_LIMIT
 from app.domain.evaluation.state import APPLICABILITY_CONSUMING_VERSIONS
+from app.domain.evaluation.weighted_score import KNOWN_SCORE_REVISIONS
 from app.domain.evaluation.models import (
     ANSWER_RELEVANCE_V3_RUBRIC,
     RUN_CONTEXT_POLICY_VISIBLE_V1,
@@ -328,6 +330,60 @@ class EvaluationLedgerStore(Protocol):
 
     async def save_experiment(self, experiment: Mapping[str, Any]) -> str: ...
 
+    async def record_slot_result(
+        self,
+        experiment_id: str,
+        case_id: str,
+        replicate: int,
+        metric: str,
+        content_digest: str,
+        result_ref: str,
+        *,
+        auth_request_id: str | None = None,
+    ) -> Mapping[str, Any]:
+        """落账侧槽位幂等判等（plan T5）：同摘要只生效一次，异摘要冲突。
+        见 SQLiteEvaluationStore.record_slot_result。"""
+
+    async def authorize_slot_rerun(
+        self,
+        experiment_id: str,
+        case_id: str,
+        replicate: int,
+        metric: str,
+        expected_revision: int,
+        auth_request_id: str,
+        *,
+        rerun_limit: int,
+    ) -> Mapping[str, Any]:
+        """授权冲突槽位重跑（plan T5）：条件 UPDATE 原子递增修订号与
+        重跑次数。见 SQLiteEvaluationStore.authorize_slot_rerun。"""
+
+    async def get_gate_slot_state(
+        self, experiment_id: str, case_id: str, replicate: int, metric: str,
+    ) -> Mapping[str, Any] | None:
+        """按槽位坐标读取状态行；不存在返回 None。"""
+
+    async def list_gate_slot_states(
+        self, experiment_id: str
+    ) -> list[Mapping[str, Any]]:
+        """读取实验全部槽位状态行（门禁装配槽位裁决依据）。"""
+
+    async def record_business_terminal(
+        self,
+        experiment_id: str,
+        item_id: str,
+        terminal_status: str,
+        basis_ref: str,
+        source: str,
+    ) -> Mapping[str, Any]:
+        """落账已核实业务判负终态（plan T6）：同实验+item 同内容幂等、
+        异内容冲突。见 SQLiteEvaluationStore.record_business_terminal。"""
+
+    async def list_business_terminals(
+        self, experiment_id: str
+    ) -> list[Mapping[str, Any]]:
+        """读取实验全部业务判负终态记录（门禁装配并入槽位计分的依据）。"""
+
     async def save_feedback(self, feedback: Mapping[str, Any]) -> str: ...
 
     async def save_feedback_with_result(
@@ -482,6 +538,10 @@ class SubmitSampleRequest:
     # experiment_id 为空，mode 分量由服务固定为 "online"
     mode: str = "execute"
     replicate: int = 0
+    # 显式评分修订（plan-261222 T5）：None 时由 store 按已提交绑定或当前
+    # 默认修订绑定（新增采集默认 online-evidence-v1.1）；显式值须为已知
+    # 修订，且与同运行已提交绑定一致，冲突拒绝
+    score_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -539,6 +599,9 @@ class StartExperimentRequest:
     mode: str = "execute"
     baseline_id: str | None = None
     manifest_json: str = ""
+    # manifest v2 规范 JSON SHA-256 摘要（plan T2）：与 manifest_json 同批
+    # 冻结持久化，供门禁/比较路径按内容重算比对（防篡改核验）
+    manifest_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -860,6 +923,7 @@ class EvaluationService:
         max_pending_jobs: int = DEFAULT_MAX_PENDING_JOBS,
         max_evidence_bytes: int = DEFAULT_MAX_EVIDENCE_BYTES,
         delivery_sink_specs: tuple[Mapping[str, Any], ...] = (),
+        slot_rerun_limit: int = DEFAULT_SLOT_RERUN_LIMIT,
     ) -> None:
         self._store = store
         self._enabled = enabled
@@ -875,6 +939,15 @@ class EvaluationService:
         self._delivery_sink_specs = tuple(
             dict(spec) for spec in delivery_sink_specs
         )
+        # 冲突槽位授权重跑上限（plan T5，spec 1：策略声明上限，默认
+        # DEFAULT_SLOT_RERUN_LIMIT=2；超限拒绝且不可放行）
+        if isinstance(slot_rerun_limit, bool) or not isinstance(
+            slot_rerun_limit, int
+        ) or slot_rerun_limit < 0:
+            raise ValueError(
+                f"slot_rerun_limit 必须为非负整数: {slot_rerun_limit!r}"
+            )
+        self._slot_rerun_limit = int(slot_rerun_limit)
 
     @property
     def delivery_sink_specs(self) -> tuple[Mapping[str, Any], ...]:
@@ -1522,6 +1595,13 @@ class EvaluationService:
                     f"{key.definition_id}@{key.definition_version}"
                 )
             seen.add(tag)
+        if (
+            request.score_revision is not None
+            and request.score_revision not in KNOWN_SCORE_REVISIONS
+        ):
+            raise EvaluationValidationError(
+                f"未知评分修订: {request.score_revision!r}"
+            )
 
     def _sample_payload(
         self,
@@ -1529,7 +1609,7 @@ class EvaluationService:
         event_coordinate: str,
         mode_component: str,
     ) -> dict[str, Any]:
-        return {
+        payload = {
             "producer_event_id": request.producer_event_id,
             "service": request.service,
             "target": target_to_mapping(request.target),
@@ -1562,6 +1642,14 @@ class EvaluationService:
                 "replicate": request.replicate,
             },
         }
+        # 显式评分修订（plan-261222 T5）：仅显式修订才写入 payload（幂等
+        # hash）。无条件序列化 None 会让 pre-T5 落库样本（hash 不含该键）
+        # 在升级后重放因 hash 差异冲突而非幂等受理（I-1 回归）；省略键
+        # 保持 pre-T5 hash 逐字节不变，未指定修订由 store 按已提交绑定或
+        # 当前默认修订绑定
+        if request.score_revision is not None:
+            payload["score_revision"] = request.score_revision
+        return payload
 
     # ------------------------------------------------------------------
     # producer-state（T17 producer 接收端：高水位幂等）
@@ -1953,6 +2041,7 @@ class EvaluationService:
             status="created",
             baseline_id=request.baseline_id,
             manifest_json=request.manifest_json,
+            manifest_digest=request.manifest_digest,
         )
         await self._store.save_experiment({
             "experiment_id": experiment.experiment_id,
@@ -1963,6 +2052,7 @@ class EvaluationService:
             "baseline_id": experiment.baseline_id,
             "evaluator_set_hash": experiment.evaluator_set_hash,
             "manifest_json": experiment.manifest_json,
+            "manifest_digest": experiment.manifest_digest,
             "mode": experiment.mode,
             "status": experiment.status,
         })
@@ -1971,6 +2061,61 @@ class EvaluationService:
             dataset_hash=experiment.dataset_hash,
             target_config_hash=target_config_hash,
             evaluator_set_hash=evaluator_set_hash,
+        )
+
+    # ------------------------------------------------------------------
+    # authorize_slot_rerun（plan T5，spec 1 冲突槽位授权重跑）
+    # ------------------------------------------------------------------
+
+    async def authorize_slot_rerun(
+        self,
+        experiment_id: str,
+        case_id: str,
+        replicate: int,
+        metric: str,
+        expected_revision: int,
+        auth_request_id: str,
+    ) -> Mapping[str, Any]:
+        """授权冲突槽位重跑（plan T5，spec 1）。
+
+        条件更新（``WHERE revision = expected_revision``）原子递增槽位
+        修订号与重跑次数并写授权请求 ID，授权绑定预期旧修订防止并发覆盖：
+        - 过期授权（旧修订已非 current）拒绝且不扣额度；
+        - 重跑超过策略声明上限（本服务经 ``slot_rerun_limit`` 构造注入，
+          默认 2）拒绝，原因码 slot_rerun_exhausted 单列且不可放行；
+        - 同一 auth_request_id 重放幂等返回首次授权结果，额度只扣一次；
+        - 授权成功后 current 结果引用清空：新修订未完成按缺失处理，
+          旧修订迟到不得恢复 current（落账侧经 store.record_slot_result
+          按 slot_content_digest 判等执行）。"""
+        self._ensure_enabled()
+        for key, value in (
+            ("experiment_id", experiment_id),
+            ("case_id", case_id),
+            ("metric", metric),
+            ("auth_request_id", auth_request_id),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise EvaluationValidationError(f"{key} 必须为非空字符串")
+        if isinstance(replicate, bool) or not isinstance(replicate, int) or (
+            replicate < 0
+        ):
+            raise EvaluationValidationError(
+                f"replicate 必须为非负整数: {replicate!r}"
+            )
+        if isinstance(expected_revision, bool) or not isinstance(
+            expected_revision, int
+        ) or expected_revision < 0:
+            raise EvaluationValidationError(
+                f"expected_revision 必须为非负整数: {expected_revision!r}"
+            )
+        return await self._store.authorize_slot_rerun(
+            experiment_id,
+            case_id,
+            int(replicate),
+            metric,
+            int(expected_revision),
+            auth_request_id,
+            rerun_limit=self._slot_rerun_limit,
         )
 
     # ------------------------------------------------------------------

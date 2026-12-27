@@ -16,6 +16,15 @@ def restore_telemetry_configuration(monkeypatch):
     # subsequent unit tests' operating mode after this integration fixture.
     monkeypatch.setattr(telemetry_details, "_config", telemetry_details._config)
     monkeypatch.setattr(telemetry_semantics, "_span_attr_sanitizer", telemetry_semantics._span_attr_sanitizer)
+    # build_application_services 经 _wire_log_sanitizer 发布全局 log
+    # sanitizer（obs._sanitizer/_content_max_bytes）与捕获限长；不恢复会
+    # 污染下游按"未装 sanitizer 事件模式"断言的观测契约测试（plan-261222
+    # 整改轮 T15 组合回归发现，D158）
+    from app.infrastructure.observability import http_capture
+    from app.infrastructure.observability import logging as obs
+    monkeypatch.setattr(obs, "_sanitizer", obs._sanitizer)
+    monkeypatch.setattr(obs, "_content_max_bytes", obs._content_max_bytes)
+    monkeypatch.setattr(http_capture, "_content_limit", http_capture._content_limit)
 
 
 class WaitingProvider:

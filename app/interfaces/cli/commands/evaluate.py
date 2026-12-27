@@ -35,6 +35,7 @@ from app.application.evaluation_gate import (
     collect_gate_data,
     gate_data_from_report,
     load_gate_policy,
+    metric_value_kinds_from_definitions,
 )
 from app.domain.evaluation.models import EvaluationValidationError
 from app.interfaces.cli.render import make_console, render_data, resolve_format
@@ -151,6 +152,7 @@ def _run_experiment(args) -> int:
         )
     policy = _load_policy(getattr(args, "policy", None))
     dataset = _load_dataset_manifest(args.dataset)
+    evaluator_keys = _parse_evaluator_set(args.evaluator)
     from app.application.evaluation_experiment import ExecuteExperimentRequest
 
     report = asyncio.run(
@@ -159,7 +161,7 @@ def _run_experiment(args) -> int:
                 dataset=dataset,
                 name=args.name,
                 target_config=_parse_target_config(args),
-                evaluator_set=_parse_evaluator_set(args.evaluator),
+                evaluator_set=evaluator_keys,
                 replicates=args.replicates,
                 seed=getattr(args, "seed", None),
                 baseline_id=getattr(args, "baseline_id", None),
@@ -180,7 +182,8 @@ def _run_experiment(args) -> int:
         )
     )
     return _finish_with_policy(
-        args, runtime, report=report, dataset=dataset, policy=policy
+        args, runtime, report=report, dataset=dataset, policy=policy,
+        evaluator_keys=evaluator_keys,
     )
 
 
@@ -236,6 +239,7 @@ def _replay_experiment(args) -> int:
             "无法执行 evaluate replay"
         )
     policy = _load_policy(getattr(args, "policy", None))
+    evaluator_keys = _parse_evaluator_set(args.evaluator)
     from app.application.evaluation_experiment import ReplayExperimentRequest
 
     report = asyncio.run(
@@ -247,7 +251,7 @@ def _replay_experiment(args) -> int:
                     for part in args.source_sample_ids.split(",")
                     if part.strip()
                 ),
-                evaluator_set=_parse_evaluator_set(args.evaluator),
+                evaluator_set=evaluator_keys,
                 dataset_id=args.dataset_id,
                 dataset_version=args.dataset_version,
                 dataset_hash=args.dataset_hash,
@@ -269,11 +273,14 @@ def _replay_experiment(args) -> int:
     )
     # replay 无 manifest 预声明可用：门禁分母以出现过的 case 近似
     return _finish_with_policy(
-        args, runtime, report=report, dataset=None, policy=policy
+        args, runtime, report=report, dataset=None, policy=policy,
+        evaluator_keys=evaluator_keys,
     )
 
 
-def _finish_with_policy(args, runtime, *, report, dataset, policy) -> int:
+def _finish_with_policy(
+    args, runtime, *, report, dataset, policy, evaluator_keys
+) -> int:
     if policy is None:
         render_data(
             {
@@ -291,6 +298,17 @@ def _finish_with_policy(args, runtime, *, report, dataset, policy) -> int:
     scores = asyncio.run(
         collect_experiment_scores(runtime.store, report.experiment_id)
     )
+    # T3 遗留接线（plan T4）：metric_value_kinds 生产侧从评估定义
+    # output_type 构建（定义缺失/读取失败时退回形态通用校验）
+    metric_value_kinds = asyncio.run(
+        metric_value_kinds_from_definitions(
+            runtime.store,
+            (
+                (key.definition_id, key.definition_version)
+                for key in evaluator_keys
+            ),
+        )
+    )
     # #23：显式 --baseline-id 时基线门禁数据参与当次配对比较（与 compare
     # 同一 collect_gate_data 形态）；加载失败按操作失败退 2（基线缺失
     # 不允许伪装成单边门禁）
@@ -299,7 +317,9 @@ def _finish_with_policy(args, runtime, *, report, dataset, policy) -> int:
     if policy is not None and baseline_id:
         baseline = asyncio.run(collect_gate_data(runtime.store, baseline_id))
     gate_request = GateEvaluationRequest(
-        candidate=gate_data_from_report(report, dataset, scores),
+        candidate=gate_data_from_report(
+            report, dataset, scores, metric_value_kinds=metric_value_kinds
+        ),
         policy=policy,
         delivery_status_counts=asyncio.run(
             _collect_delivery_status_counts(runtime.store, report.experiment_id)

@@ -4137,6 +4137,7 @@ class TestRunScoresRoute:
         session_page = session_response.json()
         assert session_page["items"][0]["composite"] == {
             "status": "value", "value": .9, "scored_runs": 1, "total_runs": 2,
+            "revision": "online-evidence-v1.1",
         }
         assert full.status_code == 200
         assert full.json()["items"] == []

@@ -7,8 +7,9 @@ EvaluationService / AnnotationService 并列，不改变其既有行为）：
   ``store.aggregate_metric_results``（服务端完成过滤后聚合，禁止依赖
   前端最近 50 条）+ Domain ``analytics.py`` 纯函数（时间窗归一、UTC+8
   日分桶）组装概览统计；
-- compare_experiments（spec 4.6 只读实验对比）：账本重建两次 +
-  正式可比性校验入口 + 可选 gate_policy 四态结论。
+- compare_experiments（spec 4.6 只读实验对比）：账本重建两次（经
+  ``assemble_gate_data`` 显式契约校验，plan T4）+ 正式可比性校验入口 +
+  可选 gate_policy 四态结论。
 
 DDD：Application 不 import Infrastructure；store 为账本端口形状（真实
 SQLiteEvaluationStore 在组合根注入，测试可用 fake/真实库）。
@@ -42,15 +43,12 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Mapping
 
 from app.application.evaluation_gate import (
     DEFAULT_BOOTSTRAP_REPLICATES,
     DEFAULT_BOOTSTRAP_SEED,
-    GATE_PASS,
-    INCONCLUSIVE,
     RESULTS_PAGE_LIMIT,
     EvaluationGate,
     GateConclusion,
@@ -79,10 +77,6 @@ COVERAGE_UNKNOWN_REASON = "缺少应评估目标总数"
 
 # compare 账本重建证据基准（spec 4.6：ExperimentComparison DTO 契约值）
 LEDGER_RECONSTRUCTION = "ledger_reconstruction"
-
-# 分析层账本证据保护 reason 前缀（--json reasons 机器可读契约；只追加
-# 在 analytics 层，EvaluationGate 原门禁算法与其 reason 前缀不动）
-REASON_PREFIX_LEDGER_EVIDENCE_INCOMPLETE = "ledger_evidence_incomplete"
 
 # 数据集身份可比性维度（可公开差异维度布尔映射的字段集，spec 9
 # incomparable_experiments 差异列表）
@@ -320,7 +314,8 @@ def _metric_case_values(
     data: GateExperimentData, metric_name: str
 ) -> dict[str, float]:
     """case -> 值（同 case 多 replicate 取均值；boolean 按 1/0 映射，
-    非有限数值不计入——与门禁 ``EvaluationGate._case_value`` 同口径；
+    非有限数值不计入——描述性对比口径；门禁侧槽位值校验与 case 聚合见
+    evaluation_gate 的槽位计分函数；
     描述性对比有意包含全部 provenance，不做 is_gate_eligible 过滤，
     与门禁 boolean 通过率口径并不完全等价）。"""
     per_case: dict[str, list[float]] = {}
@@ -424,55 +419,6 @@ def _paired_metric_rows(
             }
         )
     return rows
-
-
-def _ledger_evidence_incomplete_reason(
-    candidate: GateExperimentData,
-) -> str | None:
-    """账本重建证据完整性检查（analytics 层新增保护，spec 4.6）。
-
-    collect_gate_data 的 manifest 恢复只有 case_ids（逐指标适用性未
-    冻结，按"全部适用"保守放大分母）、分母退回 observed 近似、或无
-    观测 replicate 证据时返回原因；证据完整返回 None。
-
-    注意：expected_replicates 来自 collect_gate_data 的观测计数，
-    并非实验的预声明 replicate 计划——该检查是"预声明 replicate
-    完备证据"的近似语义（以观测计数近似证据完整性），措辞以实际
-    检查为准，不宣称更强的保证。"""
-    if candidate.denominator_basis != "pre_declared":
-        return "denominator_basis=observed（账本无预声明分母）"
-    universes = {
-        tuple(cases) for cases in candidate.applicable_cases.values()
-    }
-    if universes and len(universes) == 1:
-        # 账本路径所有指标共用同一 case 全集：manifest 仅恢复 case_ids，
-        # 逐指标适用性缺失（保守近似放大分母），不得宣称正式通过
-        return "manifest 仅恢复 case_ids，缺逐指标适用性"
-    if not candidate.expected_replicates:
-        # 近似语义：expected_replicates 是观测计数，非预声明计划
-        return "无观测 replicate 证据"
-    return None
-
-
-def _apply_ledger_evidence_protection(
-    conclusion: GateConclusion, candidate: GateExperimentData
-) -> GateConclusion:
-    """分析层新增保护（spec 4.6：不得为补页面放宽原门禁算法）。
-
-    仅当原结论 gate_pass 且账本重建证据不完整时降为 inconclusive 并
-    追加原因；gate_fail / infrastructure_error / inconclusive 原样保留
-    （原 gate_fail/infrastructure_error 算法不动）。"""
-    if conclusion.state != GATE_PASS:
-        return conclusion
-    reason = _ledger_evidence_incomplete_reason(candidate)
-    if reason is None:
-        return conclusion
-    return replace(
-        conclusion,
-        state=INCONCLUSIVE,
-        reasons=conclusion.reasons
-        + (f"{REASON_PREFIX_LEDGER_EVIDENCE_INCOMPLETE}:{reason}",),
-    )
 
 
 def _utc8_bucket_dates(window_from: datetime, window_to: datetime) -> list[str]:
@@ -651,9 +597,11 @@ class EvaluationAnalyticsService:
 
         流程：实验存在性（404）-> 数据集身份核验（IncomparableExperimentsError，
         422）-> 可选 gate_policy 解析（非法 -> EvaluationValidationError，422）
-        -> ``collect_gate_data`` 账本重建两次 -> 冻结配置与 DefinitionKey
+        -> ``collect_gate_data`` 账本重建两次（委托 ``assemble_gate_data``
+        显式契约校验：v2 摘要核验/结构校验/映射归属，legacy 标记由门禁
+        判 inconclusive legacy_manifest，plan T4）-> 冻结配置与 DefinitionKey
         正式只读校验入口 -> 配对指标/差值/既有置信区间 -> 有 policy 时
-        复用 EvaluationGate 四态结论并施加账本证据保护。
+        复用 EvaluationGate 四态结论。
 
         只读：不重跑目标、不启动 Judge、不改变实验状态；响应含
         ``evidence_basis="ledger_reconstruction"`` 与 ``denominator_basis``
@@ -718,9 +666,6 @@ class EvaluationAnalyticsService:
                 baseline=baseline_data,
                 delivery_status_counts=delivery_status_counts,
             )
-        )
-        conclusion = _apply_ledger_evidence_protection(
-            conclusion, candidate_data
         )
         # 策略指纹（gate_policy_content 规范 JSON 的 sha256）
         response["policy_fingerprint"] = hashlib.sha256(

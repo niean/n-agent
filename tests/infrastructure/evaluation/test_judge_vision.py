@@ -27,6 +27,7 @@ import base64
 import hashlib
 import json
 import logging
+from collections import Counter
 from decimal import Decimal
 from io import BytesIO
 from typing import Any, Mapping
@@ -56,9 +57,12 @@ from app.domain.evaluation.models import (
     material_digest,
 )
 from app.domain.evaluation.run_context import RunContext, RunContextItem
+from app.application.evaluation_scores import EvaluationScoreService
+from app.domain.evaluation.weighted_score import SCORE_REVISION_ONLINE_EVIDENCE
 from app.infrastructure.evaluation.judge_provider import (
     VISION_PREPROCESS_VERSION,
     JudgeVisionSupply,
+    JudgeTransientError,
     LLMJudgeEvaluator,
     _VisionImageLimits,
 )
@@ -966,7 +970,9 @@ def _make_worker(store, evaluator, *, evidence_store, **overrides) -> Evaluation
     )
 
 
-async def _create_job(store, service, definition, *, content, evidence) -> str:
+async def _create_job(store, service, definition, *, content, evidence,
+                      run_id: str | None = None,
+                      session_id: str | None = None) -> str:
     await service.register_definition(definition)
     snapshot = EvidenceSnapshot(
         content=dict(content), redaction_version="redaction.v1"
@@ -977,6 +983,8 @@ async def _create_job(store, service, definition, *, content, evidence) -> str:
         kind="agent_run",
         subject_id=f"subject-{uuid4().hex[:6]}",
         subject_revision="rev-1",
+        run_id=run_id,
+        session_id=session_id,
     )
     outcome = await service.submit_sample(
         SubmitSampleRequest(
@@ -1309,3 +1317,492 @@ class TestWorkerVisionBudget:
         result = await _result_for_job(ledger, job_id)
         assert result["status"] == "skipped"
         assert result["detail_code"] == "policy_denied"
+
+
+# ---------------------------------------------------------------------------
+# T6（AC19 三缺口写端）：派发凭据逐调用绑定 + 越权外发发送前阻断
+# + score_revision 投影（plan-261222 T6 S1）
+# ---------------------------------------------------------------------------
+
+
+class TestVisionDispatchCredential:
+    """Judge 侧派发凭据（写端源头）：
+
+    - (c) 冻结必需图片标识 vs 实际出站摘要多重集逐调用绑定：每次
+      evaluate 的 value 结果 provenance 携带 dispatch 凭据
+      （required_image_ids / sent_image_ids 多重集），按调用绑定，重试间
+      不可拼接；
+    - (a) 冻结必需标识之外夹带额外图片：发送前阻断，传输层计数桩断言
+      零 httpx 请求。
+    """
+
+    async def test_dispatch_credential_binds_adopted_call_sent_multiset(
+        self, tmp_path,
+    ):
+        """多图请求（2 张必需图片）全部出站：value 结果 provenance.vision
+        携带 dispatch 凭据，required 与 sent 多重集一致且等于快照受控
+        引用（T6 写端源头：worker 按调用 ID 持久化的凭据来源）。"""
+        recorder: list[httpx.Request] = []
+        store = _make_image_store(tmp_path)
+        entry_a = _save_copy(store, "subject-a", 0, _png_bytes())
+        entry_b = _save_copy(store, "subject-a", 1, _png_bytes(width=5, height=5))
+        judge = _make_judge(
+            recorder, lambda request: _chat_response(_score_payload(1)),
+            image_loader=store.load,
+            vision_supply_resolver=_VisionSupplyStub(_vision_supply()),
+            vision_authorized=_gate(None),
+        )
+        result = await judge.evaluate(
+            _v4_definition(),
+            _snapshot(_base_content(images=[entry_a, entry_b])),
+        )
+        assert result["status"] == "value"
+        # 实际出站请求恰好携带 2 张图（多重集 = 冻结必需标识）
+        assert len(recorder) == 1
+        body = json.loads(recorder[0].content)
+        image_parts = [
+            part for part in body["messages"][1]["content"]
+            if part["type"] == "image_url"
+        ]
+        assert len(image_parts) == 2
+        dispatch = result["provenance"]["vision"]["dispatch"]
+        assert Counter(dispatch["required_image_ids"]) == Counter(
+            [entry_a["ref"], entry_b["ref"]]
+        )
+        assert Counter(dispatch["sent_image_ids"]) == Counter(
+            dispatch["required_image_ids"]
+        )
+
+    async def test_each_call_credential_is_independent(self, tmp_path):
+        """两次独立调用各自绑定自己的出站多重集：凭据逐调用产生，不跨
+        调用合并（重试间不可拼接的写端基础）。"""
+        store = _make_image_store(tmp_path)
+        entry_a = _save_copy(store, "subject-a", 0, _png_bytes())
+        entry_b = _save_copy(store, "subject-a", 1, _png_bytes(width=5, height=5))
+        judge = _make_judge(
+            [], lambda request: _chat_response(_score_payload(1)),
+            image_loader=store.load,
+            vision_supply_resolver=_VisionSupplyStub(_vision_supply()),
+            vision_authorized=_gate(None),
+        )
+        first = await judge.evaluate(
+            _v4_definition(), _snapshot(_base_content(images=[entry_a]))
+        )
+        second = await judge.evaluate(
+            _v4_definition(),
+            _snapshot(_base_content(images=[entry_a, entry_b])),
+        )
+        assert first["status"] == "value"
+        assert second["status"] == "value"
+        first_dispatch = first["provenance"]["vision"]["dispatch"]
+        second_dispatch = second["provenance"]["vision"]["dispatch"]
+        assert Counter(first_dispatch["sent_image_ids"]) == Counter(
+            [entry_a["ref"]]
+        )
+        assert Counter(first_dispatch["required_image_ids"]) == Counter(
+            [entry_a["ref"]]
+        )
+        # 第二次调用的凭据不吸收第一次调用的出站（逐调用隔离）
+        assert Counter(second_dispatch["sent_image_ids"]) == Counter(
+            [entry_a["ref"], entry_b["ref"]]
+        )
+        assert Counter(second_dispatch["required_image_ids"]) == Counter(
+            [entry_a["ref"], entry_b["ref"]]
+        )
+
+    async def test_extra_image_beyond_frozen_required_blocked_pre_send(
+        self, tmp_path,
+    ):
+        """(a) 越权外发阻断：冻结必需图片标识只含 A，快照 images 块夹带
+        额外图片 B——发送前阻断（零 httpx 请求，传输层计数桩断言），
+        缺证 skip 落既有词表码（越权外发不发也不计分）。"""
+        recorder: list[httpx.Request] = []
+        store = _make_image_store(tmp_path)
+        entry_a = _save_copy(store, "subject-a", 0, _png_bytes())
+        entry_b = _save_copy(store, "subject-a", 1, _png_bytes(width=5, height=5))
+        judge = _make_judge(
+            recorder, lambda request: _chat_response(_score_payload(1)),
+            image_loader=store.load,
+            vision_supply_resolver=_VisionSupplyStub(_vision_supply()),
+            vision_authorized=_gate(None),
+        )
+        result = await judge.evaluate(
+            _v4_definition(),
+            _snapshot(_base_content(images=[entry_a, entry_b])),
+            vision_required_image_ids=[entry_a["ref"]],
+        )
+        assert result["status"] == "skipped"
+        assert result["detail_code"] == "image_scope_mismatch"
+        # 发送前阻断：零 httpx 请求（额外图片绝不外发）
+        assert recorder == []
+
+
+class TestWorkerVisionDispatchCredential:
+    """worker 写端：被采纳结果的派发凭据按调用 ID 持久化、结果行携带
+    score_revision 投影、重试间凭据不可拼接（T6 S1 缺口 b/c 写端）。"""
+
+    def _real_vision_judge(self, recorder, store) -> LLMJudgeEvaluator:
+        return _make_judge(
+            recorder, lambda request: _chat_response(_score_payload(1)),
+            image_loader=store.load,
+            vision_supply_resolver=_VisionSupplyStub(_vision_supply()),
+            vision_authorized=_gate(None),
+        )
+
+    async def test_worker_persists_adopted_credential_and_revision(
+        self, ledger, tmp_path,
+    ):
+        """真实 Judge 视觉作业成功：派发凭据按调用 ID 落库（required==
+        sent 多重集），结果行携带 score_revision 投影列。"""
+        recorder: list[httpx.Request] = []
+        image_store = _make_image_store(tmp_path)
+        entry_a = _save_copy(image_store, "subject-w", 0, _png_bytes())
+        entry_b = _save_copy(image_store, "subject-w", 1, _png_bytes(width=5, height=5))
+        evidence = _FakeEvidenceStore()
+        job_id = await _create_job(
+            ledger, EvaluationService(ledger, enabled=True), _v4_definition(),
+            content=_vision_job_content(images=[entry_a, entry_b]),
+            evidence=evidence, run_id="run-t6a", session_id="sess-t6a",
+        )
+        evaluator = self._real_vision_judge(recorder, image_store)
+        worker = _make_worker(
+            ledger, evaluator, evidence_store=evidence,
+            vision_price_provider=lambda: Decimal("1.00"),
+            vision_authorized=_gate(None),
+        )
+        await worker.run_once()
+        await _wait_terminal(ledger, job_id)
+        result = await _result_for_job(ledger, job_id)
+        assert result["status"] == "value"
+        # 结果行携带 score_revision 投影（T5 _resolve_run_revision 生产可达）
+        assert result["score_revision"] == SCORE_REVISION_ONLINE_EVIDENCE
+        facts = await ledger.load_vision_dispatch_facts("n-agent", "run-t6a")
+        assert facts is not None
+        assert facts["images_required"] is True
+        assert Counter(facts["required_image_ids"]) == Counter(
+            [entry_a["ref"], entry_b["ref"]]
+        )
+        assert len(facts["dispatches"]) == 1
+        adopted = facts["dispatches"][0]
+        assert Counter(adopted["sent_image_ids"]) == Counter(
+            [entry_a["ref"], entry_b["ref"]]
+        )
+
+    async def test_partial_credential_from_second_call_is_not_merged(
+        self, ledger, tmp_path,
+    ):
+        """(b) 两次尝试各缺不同图片：两次采纳派发凭据各自落库，评分链路
+        缺证判定维持——不可拼接为证据齐全（真实判定路径：账本 + 投影 +
+        领域计分，不 mock 最终判定）。"""
+
+        class _PartialCredentialEvaluator:
+            """模拟 Judge 适配器在受控端点少图情形下的凭据输出（T8 端点
+            注入的本地等价表示；最终判定由真实投影 + 领域计分完成）。"""
+
+            def __init__(self, sent_ids: list[str]):
+                self._sent_ids = sent_ids
+                self.calls = 0
+
+            async def evaluate(self, definition, snapshot, **kwargs):
+                self.calls += 1
+                return {
+                    "value": 0.8,
+                    "model": "judge-x",
+                    "usage": {
+                        "input_tokens": 10, "output_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                    "provenance": {
+                        "self_judge": False,
+                        "vision": {
+                            "dispatch": {
+                                "required_image_ids": [
+                                    "eimage:a", "eimage:b",
+                                ],
+                                "sent_image_ids": list(self._sent_ids),
+                            },
+                        },
+                    },
+                }
+
+        image_store = _make_image_store(tmp_path)
+        entry_a = _save_copy(image_store, "subject-w", 0, _png_bytes())
+        entry_b = _save_copy(image_store, "subject-w", 1, _png_bytes(width=5, height=5))
+        content = _vision_job_content(images=[entry_a, entry_b])
+        evidence = _FakeEvidenceStore()
+
+        async def _submit_and_run(sent_ids: list[str]) -> str:
+            job_id = await _create_job(
+                ledger, EvaluationService(ledger, enabled=True),
+                _v4_definition(), content=dict(content), evidence=evidence,
+                run_id="run-t6b", session_id="sess-t6b",
+            )
+            evaluator = _PartialCredentialEvaluator(sent_ids)
+            worker = _make_worker(
+                ledger, evaluator, evidence_store=evidence,
+                vision_price_provider=lambda: Decimal("1.00"),
+                vision_authorized=_gate(None),
+            )
+            await worker.run_once()
+            await _wait_terminal(ledger, job_id)
+            return job_id
+
+        await _submit_and_run(["eimage:a"])
+        await _submit_and_run(["eimage:b"])
+
+        facts = await ledger.load_vision_dispatch_facts("n-agent", "run-t6b")
+        assert facts is not None
+        assert Counter(facts["required_image_ids"]) == Counter(
+            ["eimage:a", "eimage:b"]
+        )
+        # 两次尝试的凭据逐调用在案，且均缺证——不存在合并为齐全的行
+        sent_multisets = sorted(
+            tuple(sorted(d["sent_image_ids"]))
+            for d in facts["dispatches"]
+        )
+        assert sent_multisets == [("eimage:a",), ("eimage:b",)]
+
+        # 真实投影 + 领域计分：缺证判定维持，不可拼接
+        service = EvaluationScoreService(
+            ledger, EvaluationService(ledger, enabled=True),
+            load_snapshot=evidence.load_snapshot,
+        )
+        page = await service.list_run_scores_page()
+        composites = [
+            item["composite"] for item in page["items"]
+            if item.get("run_id") == "run-t6b"
+        ]
+        assert composites, "run-t6b composite missing"
+        composite = composites[0]
+        assert composite["status"] == "insufficient"
+        relevance = next(
+            c for c in composite["components"]
+            if c["metric_name"] == "agent.answer_relevance"
+        )
+        assert relevance["status"] == "insufficient"
+        assert "不可拼接" in relevance["reason"]
+
+    async def test_retry_only_adopted_call_credential_persisted(
+        self, ledger, tmp_path,
+    ):
+        """(c) 重试间不可拼接：首次调用瞬态失败、重试成功——仅被采纳
+        调用的派发凭据按其调用 ID 落库，失败尝试不留下可拼接凭据。"""
+
+        class _RetryEvaluator:
+            def __init__(self):
+                self.calls = 0
+
+            async def evaluate(self, definition, snapshot, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    raise JudgeTransientError(
+                        "Judge 网络错误", error_type="network"
+                    )
+                return {
+                    "value": 0.8,
+                    "model": "judge-x",
+                    "usage": {
+                        "input_tokens": 10, "output_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                    "provenance": {
+                        "self_judge": False,
+                        "vision": {
+                            "dispatch": {
+                                "required_image_ids": [
+                                    "eimage:a", "eimage:b",
+                                ],
+                                "sent_image_ids": [
+                                    "eimage:a", "eimage:b",
+                                ],
+                            },
+                        },
+                    },
+                }
+
+        image_store = _make_image_store(tmp_path)
+        entry_a = _save_copy(image_store, "subject-w", 0, _png_bytes())
+        entry_b = _save_copy(image_store, "subject-w", 1, _png_bytes(width=5, height=5))
+        evidence = _FakeEvidenceStore()
+        job_id = await _create_job(
+            ledger, EvaluationService(ledger, enabled=True), _v4_definition(),
+            content=_vision_job_content(images=[entry_a, entry_b]),
+            evidence=evidence, run_id="run-t6c", session_id="sess-t6c",
+        )
+        evaluator = _RetryEvaluator()
+        worker = _make_worker(
+            ledger, evaluator, evidence_store=evidence,
+            vision_price_provider=lambda: Decimal("1.00"),
+            vision_authorized=_gate(None),
+        )
+        await worker.run_once()
+        await _wait_terminal(ledger, job_id)
+        assert evaluator.calls == 2
+        result = await _result_for_job(ledger, job_id)
+        assert result["status"] == "value"
+        assert result["score_revision"] == SCORE_REVISION_ONLINE_EVIDENCE
+        facts = await ledger.load_vision_dispatch_facts("n-agent", "run-t6c")
+        assert facts is not None
+        # 仅被采纳调用（第 2 次，call_id "1"）的凭据在案
+        assert len(facts["dispatches"]) == 1
+        adopted = facts["dispatches"][0]
+        assert adopted["call_id"] == "1"
+        assert Counter(adopted["sent_image_ids"]) == Counter(
+            ["eimage:a", "eimage:b"]
+        )
+
+    async def test_gate_skipped_result_row_carries_score_revision(
+        self, ledger, tmp_path,
+    ):
+        """视觉门拒绝（skipped 终态）结果行同样携带 score_revision 投影：
+        修订冲突防护对所有结果行生产可达。"""
+        image_store = _make_image_store(tmp_path)
+        entry = _save_copy(image_store, "subject-w", 0, _png_bytes())
+        evidence = _FakeEvidenceStore()
+        job_id = await _create_job(
+            ledger, EvaluationService(ledger, enabled=True), _v4_definition(),
+            content=_vision_job_content(images=[entry]),
+            evidence=evidence, run_id="run-t6d", session_id="sess-t6d",
+        )
+
+        async def _deny():
+            return (False, "capability_disabled", None)
+
+        worker = _make_worker(
+            ledger, _RecordingEvaluator(), evidence_store=evidence,
+            vision_authorized=_deny,
+        )
+        await worker.run_once()
+        await _wait_terminal(ledger, job_id)
+        result = await _result_for_job(ledger, job_id)
+        assert result["status"] == "skipped"
+        assert result["detail_code"] == "capability_disabled"
+        assert result["score_revision"] == SCORE_REVISION_ONLINE_EVIDENCE
+
+    async def test_deleted_run_dispatch_credentials_not_readable(
+        self, ledger, tmp_path,
+    ):
+        """已删运行凭据不可读：agent_run tombstone 命中的运行，公开读取
+        端口返回 None（与综合分读取链路的删除过滤同口径）。"""
+        image_store = _make_image_store(tmp_path)
+        entry_a = _save_copy(image_store, "subject-w", 0, _png_bytes())
+        entry_b = _save_copy(image_store, "subject-w", 1, _png_bytes(width=5, height=5))
+        evidence = _FakeEvidenceStore()
+        job_id = await _create_job(
+            ledger, EvaluationService(ledger, enabled=True), _v4_definition(),
+            content=_vision_job_content(images=[entry_a, entry_b]),
+            evidence=evidence, run_id="run-t6f", session_id="sess-t6f",
+        )
+
+        class _CredentialEvaluator:
+            async def evaluate(self, definition, snapshot, **kwargs):
+                return {
+                    "value": 0.8,
+                    "model": "judge-x",
+                    "usage": {
+                        "input_tokens": 10, "output_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                    "provenance": {
+                        "self_judge": False,
+                        "vision": {
+                            "dispatch": {
+                                "required_image_ids": [
+                                    entry_a["ref"], entry_b["ref"],
+                                ],
+                                "sent_image_ids": [
+                                    entry_a["ref"], entry_b["ref"],
+                                ],
+                            },
+                        },
+                    },
+                }
+
+        worker = _make_worker(
+            ledger, _CredentialEvaluator(), evidence_store=evidence,
+            vision_price_provider=lambda: Decimal("1.00"),
+            vision_authorized=_gate(None),
+        )
+        await worker.run_once()
+        await _wait_terminal(ledger, job_id)
+        facts = await ledger.load_vision_dispatch_facts("n-agent", "run-t6f")
+        assert facts is not None
+
+        await ledger.record_deletion_tombstone({
+            "subject_kind": "agent_run",
+            "subject_id": "run-t6f",
+            "reason": "test-deletion",
+        })
+        deleted = await ledger.load_vision_dispatch_facts("n-agent", "run-t6f")
+        assert deleted is None
+
+    async def test_dispatch_facts_default_wiring_reaches_scoring(
+        self, ledger, tmp_path,
+    ):
+        """T5 预留的 load_dispatch_facts 接口位按账本读取链路默认接线：
+        未显式注入事实加载器时，评分投影经账本派发凭据读取真实出站
+        （少图 → 缺证）。"""
+        image_store = _make_image_store(tmp_path)
+        entry_a = _save_copy(image_store, "subject-w", 0, _png_bytes())
+        entry_b = _save_copy(image_store, "subject-w", 1, _png_bytes(width=5, height=5))
+        content = _vision_job_content(images=[entry_a, entry_b])
+        evidence = _FakeEvidenceStore()
+        job_id = await _create_job(
+            ledger, EvaluationService(ledger, enabled=True), _v4_definition(),
+            content=dict(content), evidence=evidence,
+            run_id="run-t6e", session_id="sess-t6e",
+        )
+
+        class _MissingImageEvaluator:
+            async def evaluate(self, definition, snapshot, **kwargs):
+                return {
+                    "value": 0.8,
+                    "model": "judge-x",
+                    "usage": {
+                        "input_tokens": 10, "output_tokens": 5,
+                        "total_tokens": 15,
+                    },
+                    "provenance": {
+                        "self_judge": False,
+                        "vision": {
+                            "dispatch": {
+                                "required_image_ids": [
+                                    entry_a["ref"], entry_b["ref"],
+                                ],
+                                "sent_image_ids": [entry_a["ref"]],
+                            },
+                        },
+                    },
+                }
+
+        worker = _make_worker(
+            ledger, _MissingImageEvaluator(), evidence_store=evidence,
+            vision_price_provider=lambda: Decimal("1.00"),
+            vision_authorized=_gate(None),
+        )
+        await worker.run_once()
+        await _wait_terminal(ledger, job_id)
+
+        # 未显式注入 load_dispatch_facts：默认经账本读取链路供给评分
+        service = EvaluationScoreService(
+            ledger, EvaluationService(ledger, enabled=True),
+            load_snapshot=evidence.load_snapshot,
+        )
+        page = await service.list_run_scores_page()
+        composites = [
+            item["composite"] for item in page["items"]
+            if item.get("run_id") == "run-t6e"
+        ]
+        assert composites, "run-t6e composite missing"
+        composite = composites[0]
+        assert composite["status"] == "insufficient"
+        assert composite["revision"] == SCORE_REVISION_ONLINE_EVIDENCE
+        relevance = next(
+            c for c in composite["components"]
+            if c["metric_name"] == "agent.answer_relevance"
+        )
+        assert relevance["status"] == "insufficient"
+        # 缺证原因必须来自派发凭据核对分支（出站摘要与冻结必需标识不一致
+        # ——重试间不可拼接），而不是 T5 未接线时的“必要性未知”保守兜底
+        assert "不可拼接" in relevance["reason"]
+        assert "必要性未知" not in relevance["reason"]

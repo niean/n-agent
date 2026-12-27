@@ -170,7 +170,12 @@ from app.domain.evaluation.state import (
     transition_delivery_status,
     transition_job_status,
 )
-from app.domain.evaluation.weighted_score import SCORE_WEIGHTS
+from app.domain.evaluation.weighted_score import (
+    KNOWN_SCORE_REVISIONS,
+    SCORE_REVISION_ONLINE_EVIDENCE,
+    SCORE_REVISION_V1,
+    SCORE_WEIGHTS,
+)
 from app.infrastructure.sqlite_support import apply_journal_mode, open_sqlite
 
 # ---------------------------------------------------------------------------
@@ -197,19 +202,45 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION: int = 10
+SCHEMA_VERSION: int = 16
 
-# v10 schema 版本行名称（迁移日志）。v10 = 纯增量迁移（spec
-# spec-261216-online-evaluation-evidence 决策 8）：evaluation_results 增
-# detail_code TEXT 列（存量行保持 NULL）+ 新表 evaluation_task_links；
-# v9 账本在 _ensure_schema 事务内经 _upgrade_schema_v9_to_v10 增量升级，
-# 保留账本历史（旧结果行原样可读），不触发整体重置；更早版本（< 9）
-# 沿用整体重置路径，重建时按当前全量 DDL 直接获得 v10 形态。旧读者
-# 忽略新列。
-_SCHEMA_VERSION_NAME: str = "v10-detail-code-task-links"
+# v16 schema 版本行名称（迁移日志）。v16 = 纯增量迁移（plan-261222 T15）：
+# 新增 evaluation_execution_facts 表（执行交付事实记录：受理关联任务入账
+# 时同事务落库本轮执行交付事实——有无独立执行运行、任务终态状态）与
+# idx_task_links_parent_run 查询索引（受理事件按 parent_run_id 关联受理
+# 运行，评分投影经 load_receipt_fact 默认端口读取）。v15 账本在
+# _ensure_schema 事务内经 _upgrade_schema_v15_to_v16 幂等补建（CREATE
+# IF NOT EXISTS，与新库全量 DDL 同源），保留账本历史；v14 及更早账本沿
+# 各自增量分流（全量 DDL 直接含 v16 表）。
+_SCHEMA_VERSION_NAME: str = "v16-execution-facts"
 
-# v10 增量升级的起点版本：仅 user_version == 9 的账本走增量分流
-# （在 _reset_ledger_schema 之前拦截）；其余 legacy 版本仍整体重置。
+# v15 增量升级的起点版本：仅 user_version == 15 的账本走增量分流
+# （在 _reset_ledger_schema 之前拦截）。
+_V15_SCHEMA_VERSION: int = 15
+
+# v14 增量升级的起点版本：仅 user_version == 14 的账本走增量分流
+# （在 _reset_ledger_schema 之前拦截）。
+_V14_SCHEMA_VERSION: int = 14
+
+# v13 增量升级的起点版本：仅 user_version == 13 的账本走增量分流
+# （在 _reset_ledger_schema 之前拦截）。
+_V13_SCHEMA_VERSION: int = 13
+
+# v12 增量升级的起点版本：仅 user_version == 12 的账本走增量分流
+# （在 _reset_ledger_schema 之前拦截）；v11/v10/v9 仍走各自独立分流。
+_V12_SCHEMA_VERSION: int = 12
+
+# v11 增量升级历史（已被 v12/v13 取代为当前版本，分流保留）：仅
+# user_version == 11 的账本走增量分流；v10/v9 沿各自分流。
+_V11_SCHEMA_VERSION: int = 11
+
+# v11 增量升级历史（已被 v12 取代为当前版本，分流保留）：仅
+# user_version == 10 的账本走增量分流；v9 沿 v10 分流。
+_V10_SCHEMA_VERSION: int = 10
+
+# v10 增量升级历史（已被 v11 取代为当前版本，分流保留）：仅
+# user_version == 9 的账本走增量分流（在 _reset_ledger_schema 之前拦截）；
+# 其余 legacy 版本仍整体重置。
 _V9_SCHEMA_VERSION: int = 9
 
 # v9 迁移历史（已被 v10 取代为当前版本）：v9 = target_kind 多值化：定义专用列
@@ -287,6 +318,11 @@ _RESET_LEDGER_TABLES: tuple[str, ...] = (
     "evaluation_executions",
     "evaluation_scenario_resources",
     "evaluation_scenario_source_refs",
+    "evaluation_gate_slot_state",
+    "evaluation_business_terminal",
+    "evaluation_score_revisions",
+    "evaluation_vision_dispatches",
+    "evaluation_execution_facts",
 )
 
 # 重置时从共享迁移表清除的旧标记（按明确版本枚举删除，不整体清空共享
@@ -311,6 +347,9 @@ _JSON_EACH_PROBE_SQL: str = "SELECT value FROM json_each(?) LIMIT 1"
 # results 表 DDL 与索引/触发器由 SCHEMA_SQL 装配共用（v9 重置整表重建
 # 后由同一清单重立索引与触发器）。v10 增列 detail_code：低基数细分原因
 # （词表 DETAIL_CODES，state.py），纯增量迁移对 v9 旧库 ALTER TABLE ADD。
+# v14 增列 score_revision：综合分评分修订继承投影（权威归属在
+# evaluation_score_revisions 绑定表，plan-261222 T5），纯增量迁移对 v13
+# 旧库 ALTER TABLE ADD；历史结果不改写（保持 NULL，按 v1 展示）。
 _EVALUATION_RESULTS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS evaluation_results (
     result_id TEXT PRIMARY KEY,
@@ -323,6 +362,7 @@ CREATE TABLE IF NOT EXISTS evaluation_results (
     status TEXT NOT NULL,
     skip_reason TEXT,
     detail_code TEXT,
+    score_revision TEXT,
     typed_value_json TEXT,
     passed INTEGER,
     explanation TEXT,
@@ -399,6 +439,123 @@ _EVALUATION_TASK_LINKS_INDEX_DDL: str = (
 # 终态快照提交后经 close_task_link 离开 pending；禁止消费方自造状态）
 TASK_LINK_STATUSES: frozenset[str] = frozenset({"pending", "closed"})
 
+# 门禁槽位状态表（v12，plan T5，spec 1）：按实验 + 槽位坐标
+# (experiment_id, case_id, replicate, metric) 保存修订号、重跑次数、
+# 授权请求 ID 与权威 current 结果引用；content_digest 为槽位语义字段
+# （状态、类型化值、定义版本、来源资格、证据引用）的规范序列化摘要，
+# 是落账侧幂等判等（同摘要只生效一次、异摘要冲突）的持久依据。授权重跑
+# 经条件 UPDATE（WHERE revision=expected）原子递增修订号与重跑次数并
+# 清空 current（新修订未落前槽位按缺失，旧修订迟到不恢复 current）。
+# Additive table：v11 旧库经 _upgrade_schema_v11_to_v12 幂等补建，
+# 不重置历史。
+_EVALUATION_GATE_SLOT_STATE_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS evaluation_gate_slot_state ("
+    "experiment_id TEXT NOT NULL, "
+    "case_id TEXT NOT NULL, "
+    "replicate INTEGER NOT NULL, "
+    "metric TEXT NOT NULL, "
+    "revision INTEGER NOT NULL DEFAULT 0, "
+    "rerun_count INTEGER NOT NULL DEFAULT 0, "
+    "last_auth_request_id TEXT, "
+    "current_result_ref TEXT, "
+    "content_digest TEXT, "
+    "updated_at TEXT NOT NULL, "
+    "PRIMARY KEY (experiment_id, case_id, replicate, metric))"
+)
+_EVALUATION_GATE_SLOT_STATE_INDEX_DDL: str = (
+    "CREATE INDEX IF NOT EXISTS idx_gate_slot_state_experiment "
+    "ON evaluation_gate_slot_state(experiment_id)"
+)
+
+# 业务判负终态表（v13，plan T6，spec 1 有效值条目）：已核实业务失败按
+# 实验+item 持久化为独立记录——复用任务终态 reconciler
+# （evaluation_task_terminal 三态判定）的判定产物，任务终态（terminal_status）、
+# 依据引用（basis_ref，终态判定产物/证据引用）与来源（source）逐项留痕。
+# 判负终态是一次性权威记录：同 experiment+item 同内容幂等只生效一次、
+# 异内容冲突禁止覆盖（EvaluationConflictError）；业务判负在门禁装配时
+# 并入槽位计分（只替代 agent.task_success 缺值，不给其他指标补值）。
+# Additive table：v12 旧库经 _upgrade_schema_v12_to_v13 幂等补建，
+# 不重置历史。
+_EVALUATION_BUSINESS_TERMINAL_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS evaluation_business_terminal ("
+    "experiment_id TEXT NOT NULL, "
+    "item_id TEXT NOT NULL, "
+    "terminal_status TEXT NOT NULL, "
+    "basis_ref TEXT NOT NULL, "
+    "source TEXT NOT NULL, "
+    "created_at TEXT NOT NULL, "
+    "updated_at TEXT NOT NULL, "
+    "PRIMARY KEY (experiment_id, item_id))"
+)
+_EVALUATION_BUSINESS_TERMINAL_INDEX_DDL: str = (
+    "CREATE INDEX IF NOT EXISTS idx_business_terminal_experiment "
+    "ON evaluation_business_terminal(experiment_id)"
+)
+
+# 评分修订绑定表（v14，plan-261222 T5，spec 第 4 节）：同一运行首次采集
+# 时冻结一次综合分修订，按服务+运行唯一键绑定，覆盖未产生 job 的采集；
+# 所有分项、迟到结果和重试继承。并发首次采集以已提交绑定为准；显式冲突
+# 拒绝（EvaluationConflictError）；evaluation_results.score_revision 仅作
+# 继承投影，不在此表之外单独判版。Additive table：v13 旧库经
+# _upgrade_schema_v13_to_v14 幂等补建并按既存在线采集事实登记 v1。
+_EVALUATION_SCORE_REVISIONS_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS evaluation_score_revisions ("
+    "target_service TEXT NOT NULL, "
+    "run_id TEXT NOT NULL, "
+    "score_revision TEXT NOT NULL, "
+    "created_at TEXT NOT NULL, "
+    "PRIMARY KEY (target_service, run_id))"
+)
+
+# 视觉派发凭据表（v15，plan-261222 T6，spec 第 4 节）：被采纳 vision 结果
+# 按 (result_id, call_id) 记录冻结必需图片标识与实际出站图片标识多重集，
+# 与结果行同事务落库（逐调用绑定，重试间不可拼接）；评分读取链路按
+# 服务+运行装配派发事实（images_required/required_image_ids/dispatches）
+# 传入领域计分。Additive table：v14 旧库经 _upgrade_schema_v14_to_v15
+# 幂等补建。
+_EVALUATION_VISION_DISPATCHES_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS evaluation_vision_dispatches ("
+    "result_id TEXT NOT NULL, "
+    "job_id TEXT NOT NULL, "
+    "call_id TEXT NOT NULL, "
+    "required_image_ids_json TEXT NOT NULL, "
+    "sent_image_ids_json TEXT NOT NULL, "
+    "created_at TEXT NOT NULL, "
+    "PRIMARY KEY (result_id, call_id))"
+)
+# T12 登记：idx_vision_dispatches_job（job_id 索引）移除——评分读取链路仅按
+# (result_id, call_id) 主键装配派发事实（load_vision_dispatch_facts），无任何
+# 消费方按 job_id 查询该表，保留冗余索引只会拖慢写入。
+
+# 执行交付事实记录表（v16，plan-261222 T15，spec 第 4 节）：受理关联任务
+# 入账时同事务落库本轮执行交付事实——有无独立执行运行（受理时刻任务刚
+# 创建，恒 0；执行交付经独立运行计分展示，不改写受理事实）与任务终态状态
+# （受理时刻 pending）。按 task_id 唯一、INSERT OR IGNORE 幂等：重复入账
+# 不重复写、冻结首次事实。评分投影经存储端口 load_receipt_fact 读取（对齐
+# load_vision_dispatch_facts 默认端口模式）：受理事件关联已创建任务
+# （evaluation_task_links.parent_run_id）且事实记录本轮无独立执行运行 →
+# 纯受理正向事实 {"task_created": True, "execution_delivered": False}；
+# 事实记录缺失返回 None（评分侧维持保守 insufficient，不推测）。
+# Additive table：v15 旧库经 _upgrade_schema_v15_to_v16 幂等补建。
+_EVALUATION_EXECUTION_FACTS_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS evaluation_execution_facts ("
+    "task_id TEXT PRIMARY KEY, "
+    "service TEXT NOT NULL DEFAULT '', "
+    "parent_run_id TEXT, "
+    "has_execution_run INTEGER NOT NULL DEFAULT 0, "
+    "terminal_status TEXT, "
+    "created_at TEXT NOT NULL, "
+    "updated_at TEXT NOT NULL)"
+)
+
+# 受理关联 parent_run 查询索引（v16 同批新增）：load_receipt_fact 按
+# (service, parent_run_id) 定位受理轮关联的任务（join 事实表按 task_id
+# 主键），索引即该读取链路的消费方。
+_EVALUATION_TASK_LINKS_PARENT_RUN_INDEX_DDL: str = (
+    "CREATE INDEX IF NOT EXISTS idx_task_links_parent_run "
+    "ON evaluation_task_links(service, parent_run_id)"
+)
+
 # T10 窗口快照的目标 trace 身份 GLOB 模式（32 位 / 16 位小写 hex）；
 # 与 EvaluationTarget 的 hex 校验同一判定，用于 unlinked 计数。
 _TRACE_ID_GLOB: str = "[0-9a-f]" * 32
@@ -464,6 +621,8 @@ CREATE TABLE IF NOT EXISTS evaluation_experiments (
     baseline_id TEXT,
     evaluator_set_hash TEXT NOT NULL,
     manifest_json TEXT NOT NULL DEFAULT '',
+    -- v11（plan T2）：manifest v2 规范 JSON SHA-256 摘要（存量行默认空串）
+    manifest_digest TEXT NOT NULL DEFAULT '',
     mode TEXT NOT NULL DEFAULT 'execute',
     status TEXT NOT NULL,
     gate_report_ref TEXT,
@@ -758,6 +917,22 @@ SCHEMA_SQL = (
     + _EVALUATION_TASK_LINKS_TABLE_SQL
     + ";\n"
     + _EVALUATION_TASK_LINKS_INDEX_DDL
+    + ";\n"
+    + _EVALUATION_GATE_SLOT_STATE_TABLE_SQL
+    + ";\n"
+    + _EVALUATION_GATE_SLOT_STATE_INDEX_DDL
+    + ";\n"
+    + _EVALUATION_BUSINESS_TERMINAL_TABLE_SQL
+    + ";\n"
+    + _EVALUATION_BUSINESS_TERMINAL_INDEX_DDL
+    + ";\n"
+    + _EVALUATION_SCORE_REVISIONS_TABLE_SQL
+    + ";\n"
+    + _EVALUATION_VISION_DISPATCHES_TABLE_SQL
+    + ";\n"
+    + _EVALUATION_EXECUTION_FACTS_TABLE_SQL
+    + ";\n"
+    + _EVALUATION_TASK_LINKS_PARENT_RUN_INDEX_DDL
     + ";\n"
 )
 
@@ -1133,9 +1308,20 @@ class SQLiteEvaluationStore:
     BUSY_TIMEOUT_MS = 5000
     SCHEMA_VERSION = SCHEMA_VERSION
 
-    def __init__(self, db_path: str, *, read_only: bool = False):
+    def __init__(
+        self, db_path: str, *, read_only: bool = False,
+        default_score_revision: str = SCORE_REVISION_ONLINE_EVIDENCE,
+    ):
         self.path = Path(db_path)
         self.read_only = read_only
+        # 新采集默认评分修订（plan T5：新增采集默认 v1.1，关闭仅影响新
+        # 运行——组合根按开关以 "v1" 构造）；已绑定运行的迟到采集继承
+        # 已提交绑定。未知默认值启动即拒绝。
+        if default_score_revision not in KNOWN_SCORE_REVISIONS:
+            raise EvaluationValidationError(
+                f"未知评分修订: {default_score_revision!r}"
+            )
+        self._default_score_revision = default_score_revision
         # 降级索引诊断 once 标记：首次 list_current_feedback 探测后不再
         # 重复执行 sqlite_master 探测与全表 GROUP BY 计数
         self._feedback_degraded_diag_checked = False
@@ -1210,15 +1396,24 @@ class SQLiteEvaluationStore:
         return conn
 
     def _ensure_schema(self) -> None:
-        """Schema 初始化与版本判定（v10）。
+        """Schema 初始化与版本判定（v13）。
 
         库状态以 ``PRAGMA user_version`` + 实际旧账本表存在性区分，不以
         数据行或共享迁移表最大版本号判版（子适配器 1002/1003 等标记不
         参与 schema 版本比较）：
         - 空库（user_version=0 且无账本表）：直接初始化；
+        - v12 账本（user_version == 12）：在单个写事务内纯增量升级
+          （evaluation_business_terminal 表补建），保留账本历史，不整体
+          重置；
+        - v11 账本（user_version == 11）：在单个写事务内纯增量升级
+          （evaluation_gate_slot_state 表补建），保留账本历史，不整体
+          重置；
+        - v10 账本（user_version == 10）：在单个写事务内纯增量升级
+          （experiments.manifest_digest 列 + 槽位状态表补建），保留账本
+          历史，不整体重置；
         - v9 账本（user_version == 9）：在单个写事务内纯增量升级
-          （detail_code 列 + evaluation_task_links 表），保留账本历史，
-          不整体重置（决策 8：旧结果保持可读）；
+          （detail_code 列 + evaluation_task_links 表；全量 DDL 已含
+          v11 列、v12 表与 v13 表），保留账本历史，不整体重置；
         - 其余旧账本（user_version < 9，含无版本标记但有历史表的未打标
           库）：在单个写事务内整体原子重置（历史清空重建，evaluation_config
           与同库非账本数据保留），全部成功才提交当前 schema 版本；
@@ -1246,11 +1441,57 @@ class SQLiteEvaluationStore:
                 if state == "current":
                     self._apply_schema_statements(conn)
                     self._record_version_row(conn)
+                elif state == "legacy" and old_version == _V15_SCHEMA_VERSION:
+                    # v15 -> v16 独立增量分流（在 _reset_ledger_schema 之前
+                    # 拦截）：纯增量迁移保留账本历史，不整体重置
+                    self._apply_schema_statements(conn)
+                    self._upgrade_schema_v15_to_v16(conn)
+                    self._record_version_row(conn)
+                    upgraded_incrementally = True
+                elif state == "legacy" and old_version == _V14_SCHEMA_VERSION:
+                    # v14 -> v15 独立增量分流（在 _reset_ledger_schema 之前
+                    # 拦截）：纯增量迁移保留账本历史，不整体重置
+                    self._apply_schema_statements(conn)
+                    self._upgrade_schema_v14_to_v15(conn)
+                    self._record_version_row(conn)
+                    upgraded_incrementally = True
+                elif state == "legacy" and old_version == _V13_SCHEMA_VERSION:
+                    # v13 -> v14 独立增量分流（在 _reset_ledger_schema 之前
+                    # 拦截）：纯增量迁移保留账本历史，不整体重置
+                    self._apply_schema_statements(conn)
+                    self._upgrade_schema_v13_to_v14(conn)
+                    self._record_version_row(conn)
+                    upgraded_incrementally = True
+                elif state == "legacy" and old_version == _V12_SCHEMA_VERSION:
+                    # v12 -> v13 独立增量分流（在 _reset_ledger_schema 之前
+                    # 拦截）：纯增量迁移保留账本历史，不整体重置
+                    self._apply_schema_statements(conn)
+                    self._upgrade_schema_v12_to_v13(conn)
+                    self._register_legacy_score_revisions(conn)
+                    self._record_version_row(conn)
+                    upgraded_incrementally = True
+                elif state == "legacy" and old_version == _V11_SCHEMA_VERSION:
+                    # v11 -> v12 独立增量分流（在 _reset_ledger_schema 之前
+                    # 拦截）：纯增量迁移保留账本历史，不整体重置
+                    self._apply_schema_statements(conn)
+                    self._upgrade_schema_v11_to_v12(conn)
+                    self._register_legacy_score_revisions(conn)
+                    self._record_version_row(conn)
+                    upgraded_incrementally = True
+                elif state == "legacy" and old_version == _V10_SCHEMA_VERSION:
+                    # v10 -> v11 独立增量分流（在 _reset_ledger_schema 之前
+                    # 拦截）：纯增量迁移保留账本历史，不整体重置
+                    self._apply_schema_statements(conn)
+                    self._upgrade_schema_v10_to_v11(conn)
+                    self._register_legacy_score_revisions(conn)
+                    self._record_version_row(conn)
+                    upgraded_incrementally = True
                 elif state == "legacy" and old_version == _V9_SCHEMA_VERSION:
-                    # v9 -> v10 独立增量分流（在 _reset_ledger_schema 之前
+                    # v9 -> 当前版本独立增量分流（在 _reset_ledger_schema 之前
                     # 拦截）：纯增量迁移保留账本历史，不整体重置
                     self._apply_schema_statements(conn)
                     self._upgrade_schema_v9_to_v10(conn)
+                    self._register_legacy_score_revisions(conn)
                     self._record_version_row(conn)
                     upgraded_incrementally = True
                 else:
@@ -1270,8 +1511,8 @@ class SQLiteEvaluationStore:
             )
         elif upgraded_incrementally:
             logger.info(
-                "评估账本 schema 增量升级完成：v9 -> %s（detail_code 列 + "
-                "任务关联表），账本历史保留",
+                "评估账本 schema 增量升级完成：v%s -> %s（账本历史保留）",
+                old_version,
                 _SCHEMA_VERSION_NAME,
             )
         elif state == "empty":
@@ -1309,9 +1550,10 @@ class SQLiteEvaluationStore:
         """在写锁内判定库状态，返回 (state, user_version)。
 
         state ∈ empty / legacy / current / future：空库与"仅配置库"（有
-        evaluation_config 但无账本表）都归 empty；user_version < 10 且存在
-        任一账本表（含未打标的 user_version=0 旧库）归 legacy；v9（== 9）
-        由 _ensure_schema 独立分流为增量升级，其余 legacy 整体重置。"""
+        evaluation_config 但无账本表）都归 empty；user_version 低于当前
+        版本且存在任一账本表（含未打标的 user_version=0 旧库）归 legacy；
+        v10（== 10）与 v9（== 9）由 _ensure_schema 独立分流为增量升级，
+        其余 legacy 整体重置。"""
         row = conn.execute("PRAGMA user_version").fetchone()
         user_version = int(row[0])
         if user_version > SCHEMA_VERSION:
@@ -1374,6 +1616,116 @@ class SQLiteEvaluationStore:
                 "ALTER TABLE evaluation_results ADD COLUMN detail_code TEXT"
             )
         conn.execute(_EVALUATION_TASK_LINKS_TABLE_SQL)
+
+    @staticmethod
+    def _upgrade_schema_v11_to_v12(conn: sqlite3.Connection) -> None:
+        """v11 -> v12 纯增量升级（plan T5，不重置账本历史）。
+
+        幂等补建 evaluation_gate_slot_state 表与实验维度索引（CREATE
+        IF NOT EXISTS，与新库全量 DDL 同源）；新表无存量数据，不涉及
+        ALTER。任一步失败由调用方整体回滚，v11 库原样保留。"""
+        conn.execute(_EVALUATION_GATE_SLOT_STATE_TABLE_SQL)
+        conn.execute(_EVALUATION_GATE_SLOT_STATE_INDEX_DDL)
+
+    @staticmethod
+    def _upgrade_schema_v12_to_v13(conn: sqlite3.Connection) -> None:
+        """v12 -> v13 纯增量升级（plan T6，不重置账本历史）。
+
+        幂等补建 evaluation_business_terminal 表与实验维度索引（CREATE
+        IF NOT EXISTS，与新库全量 DDL 同源）；新表无存量数据，不涉及
+        ALTER。任一步失败由调用方整体回滚，v12 库原样保留。"""
+        conn.execute(_EVALUATION_BUSINESS_TERMINAL_TABLE_SQL)
+        conn.execute(_EVALUATION_BUSINESS_TERMINAL_INDEX_DDL)
+
+    @staticmethod
+    def _upgrade_schema_v15_to_v16(conn: sqlite3.Connection) -> None:
+        """v15 -> v16 纯增量升级（plan-261222 T15，不重置账本历史）。
+
+        幂等补建 evaluation_execution_facts 执行交付事实表与
+        idx_task_links_parent_run 受理关联查询索引（CREATE IF NOT EXISTS，
+        与新库全量 DDL 同源）；新表无存量数据，不涉及 ALTER。任一步失败
+        由调用方整体回滚，v15 库原样保留。"""
+        conn.execute(_EVALUATION_EXECUTION_FACTS_TABLE_SQL)
+        conn.execute(_EVALUATION_TASK_LINKS_PARENT_RUN_INDEX_DDL)
+
+    @staticmethod
+    def _upgrade_schema_v14_to_v15(conn: sqlite3.Connection) -> None:
+        """v14 -> v15 纯增量升级（plan-261222 T6，不重置账本历史）。
+
+        幂等补建 evaluation_vision_dispatches 派发凭据表（CREATE
+        IF NOT EXISTS，与新库全量 DDL 同源）；新表无存量数据，不涉及
+        ALTER。任一步失败由调用方整体回滚，v14 库原样保留。"""
+        conn.execute(_EVALUATION_VISION_DISPATCHES_TABLE_SQL)
+
+    @staticmethod
+    def _upgrade_schema_v13_to_v14(conn: sqlite3.Connection) -> None:
+        """v13 -> v14 纯增量升级（plan-261222 T5，不重置账本历史）。
+
+        - evaluation_results 增 score_revision TEXT 列：先 PRAGMA
+          table_info 探测（幂等），缺列才 ALTER TABLE ADD；存量行保持
+          NULL（历史结果不改写，读取方按 v1 展示）；
+        - 幂等补建 evaluation_score_revisions 绑定表（与新库全量 DDL
+          同源）；
+        - 仅以既存在线采集事实登记 v1 绑定（_register_legacy_score_
+          revisions 共用：v9..v13 各增量分流均须登记，历史样本才不会在
+          投影期落入归属不全）。
+
+        任一步失败由调用方整体回滚，v13 库原样保留。"""
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(evaluation_results)")
+        }
+        # columns 为空说明 results 表尚不存在：_apply_schema_statements
+        # 已按当前全量 DDL 建表（自带 score_revision），无需 ALTER
+        if columns and "score_revision" not in columns:
+            conn.execute(
+                "ALTER TABLE evaluation_results ADD COLUMN score_revision TEXT"
+            )
+        conn.execute(_EVALUATION_SCORE_REVISIONS_TABLE_SQL)
+        SQLiteEvaluationStore._register_legacy_score_revisions(conn)
+
+    @staticmethod
+    def _register_legacy_score_revisions(conn: sqlite3.Connection) -> None:
+        """仅以既存在线采集事实登记 v1 评分修订绑定（v9..v13 增量升级共用）。
+
+        迁移前的 agent_run 采集样本（target_json run_id，含身份恢复旁表
+        补齐）按 (service, run_id) 插入 OR IGNORE 绑定行；历史结果不改写
+        （score_revision 保持 NULL，读取方按 v1 展示）；新采集此后按写入
+        路径默认绑定当前默认修订。"""
+        conn.execute(
+            "INSERT OR IGNORE INTO evaluation_score_revisions "
+            "(target_service, run_id, score_revision, created_at) "
+            "SELECT s.service, COALESCE("
+            "  NULLIF(json_extract(s.target_json, '$.run_id'), ''),"
+            "  si.run_id), ?, ? "
+            "FROM evaluation_samples s "
+            "LEFT JOIN evaluation_sample_identities si USING (sample_id) "
+            "WHERE json_extract(s.target_json, '$.kind') = 'agent_run' "
+            "AND COALESCE(NULLIF(json_extract(s.target_json, '$.run_id'), ''),"
+            "  si.run_id) IS NOT NULL",
+            (SCORE_REVISION_V1, _iso()),
+        )
+
+    @staticmethod
+    def _upgrade_schema_v10_to_v11(conn: sqlite3.Connection) -> None:
+        """v10 -> v11 纯增量升级（plan T2，不重置账本历史）。
+
+        evaluation_experiments 增 manifest_digest TEXT 列：先 PRAGMA
+        table_info 探测（幂等），缺列才 ALTER TABLE ADD；存量行保持
+        默认空串（旧实验无 v2 摘要，读取方按 legacy 处理）。
+
+        任一步失败由调用方整体回滚，v10 库原样保留。"""
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(evaluation_experiments)")
+        }
+        # columns 为空说明 experiments 表尚不存在：_apply_schema_statements
+        # 已按当前全量 DDL 建表（自带 manifest_digest），无需 ALTER
+        if columns and "manifest_digest" not in columns:
+            conn.execute(
+                "ALTER TABLE evaluation_experiments "
+                "ADD COLUMN manifest_digest TEXT NOT NULL DEFAULT ''"
+            )
 
     @staticmethod
     def _reset_ledger_schema(conn: sqlite3.Connection) -> None:
@@ -1508,8 +1860,62 @@ class SQLiteEvaluationStore:
                         now,
                     ),
                 )
+            self._bind_score_revision(conn, service, sample, now)
             conn.commit()
             return sample_id
+
+    def _bind_score_revision(
+        self, conn: sqlite3.Connection, service: str,
+        sample: Mapping[str, Any], now: str,
+    ) -> None:
+        """同一事务按服务+运行唯一键绑定评分修订（plan-261222 T5）。
+
+        - 首次采集：绑定显式修订；未携带时绑定当前默认修订（新增采集
+          默认 v1.1；关闭仅影响新运行——组合根以 default_score_revision
+          构造），覆盖未产生 job 的采集；
+        - 已绑定运行：以已提交绑定为准（并发首次与跨开关迟到采集继承）；
+          显式修订与绑定不一致为冲突，拒绝且不改写；
+        - 无 run_id 的采集（如 retrieval 目标）不绑定。
+        """
+        target = sample.get("target")
+        run_id = (
+            target.get("run_id")
+            if isinstance(target, Mapping) else None
+        )
+        if not isinstance(run_id, str) or not run_id:
+            return
+        requested = sample.get("score_revision")
+        if requested is not None:
+            if requested not in KNOWN_SCORE_REVISIONS:
+                raise EvaluationValidationError(
+                    f"未知评分修订: {requested!r}"
+                )
+            requested = str(requested)
+        row = conn.execute(
+            "SELECT score_revision FROM evaluation_score_revisions "
+            "WHERE target_service = ? AND run_id = ?",
+            (service, run_id),
+        ).fetchone()
+        if row is not None:
+            bound = row["score_revision"]
+            if requested is not None and requested != bound:
+                raise EvaluationConflictError(
+                    "评分修订绑定冲突: "
+                    f"service={service!r} run_id={run_id!r} "
+                    f"已绑定 {bound!r}，采集显式请求 {requested!r}"
+                )
+            return
+        conn.execute(
+            "INSERT INTO evaluation_score_revisions "
+            "(target_service, run_id, score_revision, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                service,
+                run_id,
+                requested or self._default_score_revision,
+                now,
+            ),
+        )
 
     async def load_sample(self, sample_id: str) -> Mapping[str, Any]:
         return await asyncio.to_thread(self._load_sample_sync, sample_id)
@@ -2504,9 +2910,9 @@ class SQLiteEvaluationStore:
             conn.execute(
                 "INSERT INTO evaluation_experiments (experiment_id, dataset_id, "
                 "dataset_version, dataset_hash, target_config_hash, baseline_id, "
-                "evaluator_set_hash, manifest_json, mode, status, "
+                "evaluator_set_hash, manifest_json, manifest_digest, mode, status, "
                 "gate_report_ref, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     experiment_id,
                     experiment["dataset_id"],
@@ -2516,6 +2922,7 @@ class SQLiteEvaluationStore:
                     experiment.get("baseline_id"),
                     experiment["evaluator_set_hash"],
                     experiment.get("manifest_json") or "",
+                    experiment.get("manifest_digest") or "",
                     experiment.get("mode") or "execute",
                     experiment["status"],
                     experiment.get("gate_report_ref"),
@@ -2893,11 +3300,11 @@ class SQLiteEvaluationStore:
         conn.execute(
             "INSERT INTO evaluation_results (result_id, job_id, feedback_id, "
             "provenance, metric_name, metric_version, status, skip_reason, "
-            "detail_code, typed_value_json, passed, explanation, "
-            "explanation_ref, evidence_hash, evaluation_trace_id, "
-            "evaluation_span_id, evaluated_at, supersedes_result_id, "
-            "created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "detail_code, score_revision, typed_value_json, passed, "
+            "explanation, explanation_ref, evidence_hash, "
+            "evaluation_trace_id, evaluation_span_id, evaluated_at, "
+            "supersedes_result_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 result_id,
                 result.get("job_id"),
@@ -2909,6 +3316,8 @@ class SQLiteEvaluationStore:
                 result.get("skip_reason"),
                 # v10 detail_code 透传（未携带时为 NULL，None 安全）
                 result.get("detail_code"),
+                # v14 score_revision 透传（结果列仅作继承投影，None 安全）
+                result.get("score_revision"),
                 (
                     _json_dumps(typed_value)
                     if typed_value is not None
@@ -2936,6 +3345,190 @@ class SQLiteEvaluationStore:
         passed = result.get("passed")
         result["passed"] = None if passed is None else bool(passed)
         return result
+
+    @staticmethod
+    def _insert_vision_dispatch(
+        conn: sqlite3.Connection,
+        result_id: str,
+        job_id: Any,
+        dispatch: Mapping[str, Any],
+        now: str,
+    ) -> None:
+        """派发凭据行落库（与结果行同事务，plan-261222 T6）：按调用 ID
+        记录冻结必需图片标识与实际出站图片标识多重集。形状非法（call_id
+        非字符串、标识列表含非字符串项等）抛 EvaluationValidationError
+        整体回滚——凭据绝不以畸形形状落库。"""
+        call_id = dispatch.get("call_id")
+        if not isinstance(call_id, str) or not call_id:
+            raise EvaluationValidationError(
+                "vision_dispatch.call_id 必须是非空字符串"
+            )
+        if not isinstance(job_id, str) or not job_id:
+            raise EvaluationValidationError(
+                "vision_dispatch 落库需要非空字符串 job_id（与结果行同源）"
+            )
+        required = dispatch.get("required_image_ids")
+        sent = dispatch.get("sent_image_ids")
+        for name, value in (("required_image_ids", required), ("sent_image_ids", sent)):
+            if (
+                not isinstance(value, (list, tuple))
+                or not all(isinstance(item, str) and item for item in value)
+            ):
+                raise EvaluationValidationError(
+                    f"vision_dispatch.{name} 必须是非空字符串列表"
+                )
+        conn.execute(
+            "INSERT INTO evaluation_vision_dispatches (result_id, job_id, "
+            "call_id, required_image_ids_json, sent_image_ids_json, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                result_id,
+                job_id,
+                call_id,
+                _json_dumps([str(item) for item in required]),
+                _json_dumps([str(item) for item in sent]),
+                now,
+            ),
+        )
+
+    async def load_vision_dispatch_facts(
+        self, service: str, run_id: str
+    ) -> Mapping[str, Any] | None:
+        """按服务+运行装配视觉派发事实（plan-261222 T6，spec 第 4 节）。
+
+        读取该运行全部被采纳 vision 结果的派发凭据行（逐调用绑定，含
+        重试），返回评分读取链路的派发事实形状：
+        {"images_required": True, "required_image_ids": [...],
+         "dispatches": [{"call_id": ..., "sent_image_ids": [...]}]}；
+        required_image_ids 取最近一次凭据行冻结的必需标识（同一运行的
+        冻结快照一致）。无凭据行返回 None（图像必需性无法证实，评分侧
+        按既有保守口径处理）。删除传播在查询本地成立：与
+        _COMPOSITE_ONLINE_SAMPLES_SQL 同口径的 NOT EXISTS tombstone 过滤
+        （sample / agent_run / session 三层），已删运行的凭据不可读
+        （凭据行本身仅含标识列表，不含内容）。"""
+        return await asyncio.to_thread(
+            self._load_vision_dispatch_facts_sync, service, run_id
+        )
+
+    def _load_vision_dispatch_facts_sync(
+        self, service: str, run_id: str
+    ) -> Mapping[str, Any] | None:
+        rows = self._run_vision_dispatch_rows(service, run_id)
+        if not rows:
+            return None
+        dispatches = [
+            {
+                "call_id": row["call_id"],
+                "sent_image_ids": _json_loads(
+                    row["sent_image_ids_json"], []
+                ),
+            }
+            for row in rows
+        ]
+        return {
+            "images_required": True,
+            "required_image_ids": _json_loads(
+                rows[-1]["required_image_ids_json"], []
+            ),
+            "dispatches": dispatches,
+        }
+
+    def _run_vision_dispatch_rows(
+        self, service: str, run_id: str
+    ) -> list[sqlite3.Row]:
+        with self._connect() as conn:
+            return conn.execute(
+                "WITH dispatch_samples AS ("
+                " SELECT s.sample_id, s.service,"
+                " COALESCE(NULLIF(json_extract(s.target_json, '$.run_id'), ''),"
+                "  si.run_id) AS run_id,"
+                " COALESCE(NULLIF(json_extract(s.target_json, '$.session_id'), ''),"
+                "  si.session_id) AS session_id"
+                " FROM evaluation_samples s"
+                " LEFT JOIN evaluation_sample_identities si USING (sample_id)"
+                ") "
+                "SELECT d.call_id, d.required_image_ids_json, "
+                "d.sent_image_ids_json FROM evaluation_vision_dispatches d "
+                "JOIN evaluation_results r ON r.result_id = d.result_id "
+                "JOIN evaluation_jobs j ON j.job_id = r.job_id "
+                "JOIN dispatch_samples s ON s.sample_id = j.sample_id "
+                "WHERE s.service = ? AND s.run_id = ? "
+                "AND NOT EXISTS (SELECT 1 FROM evaluation_deletion_tombstones t"
+                " WHERE (t.subject_kind = 'sample'"
+                "   AND t.subject_id = s.sample_id)"
+                " OR (t.subject_kind = 'agent_run'"
+                "   AND t.subject_id = s.run_id)"
+                " OR (t.subject_kind = 'session'"
+                "   AND t.subject_id = s.session_id)) "
+                "ORDER BY d.created_at, d.rowid",
+                (service, run_id),
+            ).fetchall()
+
+    async def load_receipt_fact(
+        self, service: str, run_id: str
+    ) -> Mapping[str, Any] | None:
+        """按服务+受理运行装配纯受理正向事实（v16，plan-261222 T15，spec
+        第 4 节）。
+
+        受理事件关联已创建任务（evaluation_task_links 以 parent_run_id
+        关联受理运行）且执行交付事实记录存在时，返回评分读取链路的受理
+        事实形状：本轮尚无任何关联任务的独立执行运行 →
+        {"task_created": True, "execution_delivered": False}；任一关联任务
+        已有独立执行运行 → execution_delivered=True。无关联任务或事实记录
+        缺失（如 v15 期入账的历史关联）返回 None——评分侧维持保守
+        insufficient，不推测、不降级为满分。
+
+        事实语义（既定保守口径，plan-261222 T15/T21）：has_execution_run
+        在受理关联入账时刻冻结（INSERT OR IGNORE，新建关联恒写 0，v15 期
+        UPDATE 分支不补写），因此 store 读取路径 execution_delivered 恒为
+        False；True 分支当前仅注入式事实（测试注入 load_receipt_fact）可
+        达。如需 True 经 store 可达，须补执行运行发生时的事实更新路径
+        （当前未实现）；事实缺失维持保守 insufficient，不推测。"""
+        return await asyncio.to_thread(
+            self._load_receipt_fact_sync, service, run_id
+        )
+
+    def _load_receipt_fact_sync(
+        self, service: str, run_id: str
+    ) -> Mapping[str, Any] | None:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT f.has_execution_run "
+                "FROM evaluation_task_links l "
+                "JOIN evaluation_execution_facts f "
+                "ON f.task_id = l.task_id "
+                "WHERE l.service = ? AND l.parent_run_id = ? "
+                "ORDER BY f.created_at, l.task_id",
+                (service, run_id),
+            ).fetchall()
+        if not rows:
+            return None
+        return {
+            "task_created": True,
+            "execution_delivered": any(
+                bool(row["has_execution_run"]) for row in rows
+            ),
+        }
+
+    async def load_score_revision_binding(
+        self, service: str, run_id: str
+    ) -> str | None:
+        """读取运行的评分修订绑定（plan-261222 T5/T6）：结果写入侧投影
+        列权威来源；无绑定（无 run_id 的采集）返回 None。"""
+        return await asyncio.to_thread(
+            self._load_score_revision_binding_sync, service, run_id
+        )
+
+    def _load_score_revision_binding_sync(
+        self, service: str, run_id: str
+    ) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT score_revision FROM evaluation_score_revisions "
+                "WHERE target_service = ? AND run_id = ?",
+                (service, run_id),
+            ).fetchone()
+        return row["score_revision"] if row is not None else None
 
     async def load_result(self, result_id: str) -> Mapping[str, Any]:
         return await asyncio.to_thread(self._load_result_sync, result_id)
@@ -3037,6 +3630,11 @@ class SQLiteEvaluationStore:
                             (new_status, now_str, job_id, lease_token),
                         )
                 result_id = self._insert_result(conn, result, now_str)
+                dispatch = result.get("vision_dispatch")
+                if isinstance(dispatch, Mapping):
+                    self._insert_vision_dispatch(
+                        conn, result_id, result.get("job_id"), dispatch, now_str
+                    )
                 for delivery in deliveries:
                     self._insert_delivery(conn, delivery, result_id, now_str)
                 conn.commit()
@@ -3140,6 +3738,11 @@ class SQLiteEvaluationStore:
                         + ", ?, ?)",
                         (task_id, *(values[c] for c in columns), now, now),
                     )
+                    # 受理关联任务入账时同事务落库执行交付事实（v16，
+                    # plan-261222 T15）；UPDATE 分支为既有关联（其入账
+                    # 发生在事实源建立前），不补写——事实缺失时评分侧
+                    # 维持保守 insufficient
+                    self._record_execution_fact(conn, task_id, values, now)
                 else:
                     conn.execute(
                         "UPDATE evaluation_task_links SET "
@@ -3185,11 +3788,42 @@ class SQLiteEvaluationStore:
                     "ON CONFLICT(task_id) DO NOTHING",
                     (task_id, *(values[c] for c in columns), now, now),
                 )
+                if cursor.rowcount > 0:
+                    # 受理关联任务入账时同事务落库执行交付事实（v16，
+                    # plan-261222 T15）：仅新建关联时写，竞态败者不重复写
+                    self._record_execution_fact(conn, task_id, values, now)
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
         return cursor.rowcount > 0
+
+    @staticmethod
+    def _record_execution_fact(
+        conn: sqlite3.Connection,
+        task_id: str,
+        values: Mapping[str, Any],
+        now: str,
+    ) -> None:
+        """受理关联任务入账时同事务落库本轮执行交付事实（v16，plan-261222
+        T15，spec 第 4 节）。
+
+        受理时刻任务刚创建：本轮尚无独立执行运行（has_execution_run=0）、
+        任务终态未决（terminal_status='pending'）。INSERT OR IGNORE 按
+        task_id 幂等：重复入账/重放不重复写、不覆盖首次冻结事实（受理
+        事实冻结语义——后续执行交付经独立运行计分展示，不改写受理事实）。"""
+        conn.execute(
+            "INSERT OR IGNORE INTO evaluation_execution_facts (task_id, "
+            "service, parent_run_id, has_execution_run, terminal_status, "
+            "created_at, updated_at) VALUES (?, ?, ?, 0, 'pending', ?, ?)",
+            (
+                task_id,
+                str(values.get("service") or ""),
+                values.get("parent_run_id") or None,
+                now,
+                now,
+            ),
+        )
 
     async def get_task_link(self, task_id: str) -> Mapping[str, Any]:
         """按 task_id 读取任务关联；缺失抛 EvaluationNotFoundError。"""
@@ -3319,6 +3953,485 @@ class SQLiteEvaluationStore:
                 conn.rollback()
                 raise
         return cursor.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Gate slot state (v12, plan T5, spec 1: 幂等判等与授权重跑)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _gate_slot_key_params(
+        experiment_id: str, case_id: str, replicate: int, metric: str,
+    ) -> tuple[str, str, int, str]:
+        """槽位坐标入参校验与归一（experiment + case + replicate + metric）。
+
+        replicate 允许 0 与正整数（实验重复编号从 0 起），bool 拒绝。"""
+        for key, value in (
+            ("experiment_id", experiment_id),
+            ("case_id", case_id),
+            ("metric", metric),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"槽位坐标 {key} 必须为非空字符串")
+        if isinstance(replicate, bool) or not isinstance(replicate, int) or (
+            replicate < 0
+        ):
+            raise ValueError(f"槽位坐标 replicate 必须为非负整数: {replicate!r}")
+        return experiment_id, case_id, int(replicate), metric
+
+    async def record_slot_result(
+        self,
+        experiment_id: str,
+        case_id: str,
+        replicate: int,
+        metric: str,
+        content_digest: str,
+        result_ref: str,
+        *,
+        auth_request_id: str | None = None,
+    ) -> Mapping[str, Any]:
+        """落账侧槽位幂等判等（plan T5，spec 1）。
+
+        - 无状态行：落账为该槽位首个 current（revision=0）；
+        - 同槽位同摘要：幂等只生效一次（保留首个 current_result_ref，
+          不改写既有行）；
+        - 授权重跑待落（current 为空）：仅授权请求 ID 匹配的新修订投递
+          成为新 current；旧修订/未授权投递一律忽略（不恢复 current）；
+        - 同槽位异摘要（无待落授权）：EvaluationConflictError（冲突槽位，
+          授权重跑前禁止覆盖）。
+
+        content_digest 由调用方经 ``slot_content_digest`` 计算（语义字段
+        规范序列化摘要，忽略传输标识与投递时间）。"""
+        return await asyncio.to_thread(
+            self._record_slot_result_sync,
+            experiment_id,
+            case_id,
+            replicate,
+            metric,
+            content_digest,
+            result_ref,
+            auth_request_id,
+        )
+
+    def _record_slot_result_sync(
+        self,
+        experiment_id: str,
+        case_id: str,
+        replicate: int,
+        metric: str,
+        content_digest: str,
+        result_ref: str,
+        auth_request_id: str | None,
+    ) -> Mapping[str, Any]:
+        self._gate_slot_key_params(experiment_id, case_id, replicate, metric)
+        if not isinstance(content_digest, str) or not content_digest.strip():
+            raise ValueError("content_digest 必须为非空摘要字符串")
+        if not isinstance(result_ref, str) or not result_ref.strip():
+            raise ValueError("result_ref 必须为非空结果引用")
+        key = (experiment_id, case_id, int(replicate), metric)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT revision, rerun_count, last_auth_request_id, "
+                    "current_result_ref, content_digest "
+                    "FROM evaluation_gate_slot_state "
+                    "WHERE experiment_id = ? AND case_id = ? "
+                    "AND replicate = ? AND metric = ?",
+                    key,
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO evaluation_gate_slot_state ("
+                        "experiment_id, case_id, replicate, metric, "
+                        "revision, rerun_count, last_auth_request_id, "
+                        "current_result_ref, content_digest, updated_at) "
+                        "VALUES (?, ?, ?, ?, 0, 0, NULL, ?, ?, ?)",
+                        (
+                            experiment_id, case_id, int(replicate), metric,
+                            result_ref, content_digest, _iso(),
+                        ),
+                    )
+                    conn.commit()
+                    return {
+                        "state": "recorded",
+                        "revision": 0,
+                        "rerun_count": 0,
+                        "idempotent": False,
+                    }
+                if (
+                    row["content_digest"] is not None
+                    and row["content_digest"] == content_digest
+                ):
+                    # 同摘要：幂等，只生效一次，保留首个 current
+                    conn.commit()
+                    return {
+                        "state": "idempotent",
+                        "revision": int(row["revision"]),
+                        "rerun_count": int(row["rerun_count"]),
+                        "idempotent": True,
+                        "current_result_ref": row["current_result_ref"],
+                    }
+                if row["current_result_ref"] is None:
+                    # 授权重跑待落：仅授权请求匹配的新修订投递成为新 current；
+                    # 旧修订/未授权投递不得恢复 current
+                    if (
+                        auth_request_id is not None
+                        and auth_request_id == row["last_auth_request_id"]
+                    ):
+                        conn.execute(
+                            "UPDATE evaluation_gate_slot_state SET "
+                            "current_result_ref = ?, content_digest = ?, "
+                            "updated_at = ? WHERE experiment_id = ? "
+                            "AND case_id = ? AND replicate = ? AND metric = ?",
+                            (
+                                result_ref, content_digest, _iso(),
+                                *key,
+                            ),
+                        )
+                        conn.commit()
+                        return {
+                            "state": "recorded",
+                            "revision": int(row["revision"]),
+                            "rerun_count": int(row["rerun_count"]),
+                            "idempotent": False,
+                        }
+                    conn.commit()
+                    return {
+                        "state": "superseded_ignored",
+                        "revision": int(row["revision"]),
+                        "rerun_count": int(row["rerun_count"]),
+                        "idempotent": True,
+                    }
+                conn.rollback()
+                raise EvaluationConflictError(
+                    "槽位内容冲突（同槽位异内容投递，授权重跑前禁止覆盖）: "
+                    f"experiment={experiment_id!r} case={case_id!r} "
+                    f"replicate={int(replicate)} metric={metric!r} "
+                    f"current_ref={row['current_result_ref']!r} "
+                    f"current_digest={row['content_digest']!r} "
+                    f"incoming_digest={content_digest!r}"
+                )
+            except Exception:
+                conn.rollback()
+                raise
+
+    async def authorize_slot_rerun(
+        self,
+        experiment_id: str,
+        case_id: str,
+        replicate: int,
+        metric: str,
+        expected_revision: int,
+        auth_request_id: str,
+        *,
+        rerun_limit: int,
+    ) -> Mapping[str, Any]:
+        """授权冲突槽位重跑（plan T5，spec 1）。
+
+        条件 UPDATE（``WHERE revision = expected_revision AND
+        rerun_count < rerun_limit``）在单写事务内原子递增修订号与重跑
+        次数、写授权请求 ID 并清空 current（新修订未落前槽位按缺失）：
+
+        - 同一 auth_request_id 重放：幂等返回首次授权结果，不再扣额度；
+        - 重跑超限：EvaluationConflictError，原因码 slot_rerun_exhausted
+          单列，额度不变；
+        - 过期授权（预期旧修订已非 current）或并发落败：拒绝且不扣额度。
+        """
+        return await asyncio.to_thread(
+            self._authorize_slot_rerun_sync,
+            experiment_id,
+            case_id,
+            replicate,
+            metric,
+            expected_revision,
+            auth_request_id,
+            rerun_limit,
+        )
+
+    def _authorize_slot_rerun_sync(
+        self,
+        experiment_id: str,
+        case_id: str,
+        replicate: int,
+        metric: str,
+        expected_revision: int,
+        auth_request_id: str,
+        rerun_limit: int,
+    ) -> Mapping[str, Any]:
+        self._gate_slot_key_params(experiment_id, case_id, replicate, metric)
+        if isinstance(expected_revision, bool) or not isinstance(
+            expected_revision, int
+        ) or expected_revision < 0:
+            raise ValueError(
+                f"expected_revision 必须为非负整数: {expected_revision!r}"
+            )
+        if not isinstance(auth_request_id, str) or not auth_request_id.strip():
+            raise ValueError("auth_request_id 必须为非空字符串")
+        if isinstance(rerun_limit, bool) or not isinstance(rerun_limit, int) or (
+            rerun_limit < 0
+        ):
+            raise ValueError(f"rerun_limit 必须为非负整数: {rerun_limit!r}")
+        key = (experiment_id, case_id, int(replicate), metric)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT revision, rerun_count, last_auth_request_id, "
+                    "current_result_ref FROM evaluation_gate_slot_state "
+                    "WHERE experiment_id = ? AND case_id = ? "
+                    "AND replicate = ? AND metric = ?",
+                    key,
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise EvaluationNotFoundError(
+                        "槽位状态不存在（无可授权重跑的冲突槽位）: "
+                        f"experiment={experiment_id!r} case={case_id!r} "
+                        f"replicate={int(replicate)} metric={metric!r}"
+                    )
+                if (
+                    row["last_auth_request_id"] is not None
+                    and row["last_auth_request_id"] == auth_request_id
+                ):
+                    # 同一授权请求重放：幂等返回首次结果，不再扣额度
+                    conn.commit()
+                    return {
+                        "authorized": True,
+                        "idempotent": True,
+                        "auth_request_id": auth_request_id,
+                        "revision": int(row["revision"]),
+                        "rerun_count": int(row["rerun_count"]),
+                        "current_result_ref": row["current_result_ref"],
+                    }
+                if int(row["rerun_count"]) >= rerun_limit:
+                    conn.rollback()
+                    raise EvaluationConflictError(
+                        "slot_rerun_exhausted: 槽位重跑已达策略上限，"
+                        "拒绝再次授权且不可放行 "
+                        f"experiment={experiment_id!r} case={case_id!r} "
+                        f"replicate={int(replicate)} metric={metric!r} "
+                        f"rerun_count={int(row['rerun_count'])} "
+                        f"limit={rerun_limit}"
+                    )
+                if int(row["revision"]) != int(expected_revision):
+                    conn.rollback()
+                    raise EvaluationConflictError(
+                        "槽位授权过期（预期旧修订已非 current），拒绝且"
+                        f"不扣额度: experiment={experiment_id!r} "
+                        f"case={case_id!r} replicate={int(replicate)} "
+                        f"metric={metric!r} expected={int(expected_revision)} "
+                        f"current={int(row['revision'])}"
+                    )
+                cursor = conn.execute(
+                    "UPDATE evaluation_gate_slot_state SET "
+                    "revision = revision + 1, rerun_count = rerun_count + 1, "
+                    "last_auth_request_id = ?, current_result_ref = NULL, "
+                    "content_digest = NULL, updated_at = ? "
+                    "WHERE experiment_id = ? AND case_id = ? "
+                    "AND replicate = ? AND metric = ? "
+                    "AND revision = ? AND rerun_count < ?",
+                    (
+                        auth_request_id, _iso(), *key,
+                        int(expected_revision), rerun_limit,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    raise EvaluationConflictError(
+                        "槽位授权条件更新落败（并发竞争）: "
+                        f"experiment={experiment_id!r} case={case_id!r} "
+                        f"replicate={int(replicate)} metric={metric!r} "
+                        f"expected={int(expected_revision)}"
+                    )
+                conn.commit()
+                return {
+                    "authorized": True,
+                    "idempotent": False,
+                    "auth_request_id": auth_request_id,
+                    "revision": int(row["revision"]) + 1,
+                    "rerun_count": int(row["rerun_count"]) + 1,
+                    "current_result_ref": None,
+                }
+            except Exception:
+                conn.rollback()
+                raise
+
+    async def get_gate_slot_state(
+        self, experiment_id: str, case_id: str, replicate: int, metric: str,
+    ) -> Mapping[str, Any] | None:
+        """按槽位坐标读取状态行；不存在返回 None。"""
+        return await asyncio.to_thread(
+            self._get_gate_slot_state_sync,
+            experiment_id,
+            case_id,
+            replicate,
+            metric,
+        )
+
+    def _get_gate_slot_state_sync(
+        self, experiment_id: str, case_id: str, replicate: int, metric: str,
+    ) -> Mapping[str, Any] | None:
+        self._gate_slot_key_params(experiment_id, case_id, replicate, metric)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT experiment_id, case_id, replicate, metric, revision, "
+                "rerun_count, last_auth_request_id, current_result_ref, "
+                "content_digest, updated_at "
+                "FROM evaluation_gate_slot_state "
+                "WHERE experiment_id = ? AND case_id = ? "
+                "AND replicate = ? AND metric = ?",
+                (experiment_id, case_id, int(replicate), metric),
+            ).fetchone()
+        return _row_to_dict(row) if row is not None else None
+
+    async def list_gate_slot_states(
+        self, experiment_id: str
+    ) -> list[Mapping[str, Any]]:
+        """读取实验全部槽位状态行（门禁装配的槽位裁决依据）。"""
+        if not isinstance(experiment_id, str) or not experiment_id.strip():
+            raise ValueError("experiment_id 必须为非空字符串")
+        return await asyncio.to_thread(
+            self._list_gate_slot_states_sync, experiment_id
+        )
+
+    def _list_gate_slot_states_sync(
+        self, experiment_id: str
+    ) -> list[Mapping[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT experiment_id, case_id, replicate, metric, revision, "
+                "rerun_count, last_auth_request_id, current_result_ref, "
+                "content_digest, updated_at "
+                "FROM evaluation_gate_slot_state "
+                "WHERE experiment_id = ? "
+                "ORDER BY case_id, replicate, metric",
+                (experiment_id,),
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # Business failure terminal records (plan T6, spec 1)
+    # ------------------------------------------------------------------
+
+    async def record_business_terminal(
+        self,
+        experiment_id: str,
+        item_id: str,
+        terminal_status: str,
+        basis_ref: str,
+        source: str,
+    ) -> Mapping[str, Any]:
+        """落账已核实业务判负终态（plan T6，spec 1）。
+
+        复用任务终态 reconciler（evaluation_task_terminal 三态判定）的
+        判定产物：terminal_status 为判定所依据的任务终态，basis_ref 为
+        终态判定产物/证据引用，source 为判定来源（如 task_terminal）。
+
+        - 无记录：落账为该实验+item 的首个判负终态；
+        - 同 experiment+item 同内容（终态/依据引用/来源全等）：幂等，
+          保留既有记录，不改写；
+        - 任一字段不同：EvaluationConflictError（判负终态是一次性权威
+          记录，冲突禁止覆盖）。
+        """
+        return await asyncio.to_thread(
+            self._record_business_terminal_sync,
+            experiment_id,
+            item_id,
+            terminal_status,
+            basis_ref,
+            source,
+        )
+
+    def _record_business_terminal_sync(
+        self,
+        experiment_id: str,
+        item_id: str,
+        terminal_status: str,
+        basis_ref: str,
+        source: str,
+    ) -> Mapping[str, Any]:
+        for key, value in (
+            ("experiment_id", experiment_id),
+            ("item_id", item_id),
+            ("terminal_status", terminal_status),
+            ("basis_ref", basis_ref),
+            ("source", source),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"业务判负终态 {key} 必须为非空字符串")
+        key = (experiment_id, item_id)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT terminal_status, basis_ref, source "
+                    "FROM evaluation_business_terminal "
+                    "WHERE experiment_id = ? AND item_id = ?",
+                    key,
+                ).fetchone()
+                if row is not None:
+                    same = (
+                        row["terminal_status"] == terminal_status
+                        and row["basis_ref"] == basis_ref
+                        and row["source"] == source
+                    )
+                    if same:
+                        conn.commit()
+                        return {
+                            "state": "idempotent",
+                            "idempotent": True,
+                        }
+                    conn.rollback()
+                    raise EvaluationConflictError(
+                        "业务判负终态冲突（同实验+item 异内容，判负终态是"
+                        "一次性权威记录，禁止覆盖）: "
+                        f"experiment={experiment_id!r} item={item_id!r} "
+                        f"current=(terminal_status={row['terminal_status']!r}, "
+                        f"basis_ref={row['basis_ref']!r}, "
+                        f"source={row['source']!r}) "
+                        f"incoming=(terminal_status={terminal_status!r}, "
+                        f"basis_ref={basis_ref!r}, source={source!r})"
+                    )
+                now = _iso()
+                conn.execute(
+                    "INSERT INTO evaluation_business_terminal ("
+                    "experiment_id, item_id, terminal_status, basis_ref, "
+                    "source, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        experiment_id, item_id, terminal_status, basis_ref,
+                        source, now, now,
+                    ),
+                )
+                conn.commit()
+                return {"state": "recorded", "idempotent": False}
+            except Exception:
+                conn.rollback()
+                raise
+
+    async def list_business_terminals(
+        self, experiment_id: str
+    ) -> list[Mapping[str, Any]]:
+        """读取实验全部业务判负终态记录（门禁装配并入槽位计分的依据）。"""
+        if not isinstance(experiment_id, str) or not experiment_id.strip():
+            raise ValueError("experiment_id 必须为非空字符串")
+        return await asyncio.to_thread(
+            self._list_business_terminals_sync, experiment_id
+        )
+
+    def _list_business_terminals_sync(
+        self, experiment_id: str
+    ) -> list[Mapping[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT experiment_id, item_id, terminal_status, basis_ref, "
+                "source, created_at, updated_at "
+                "FROM evaluation_business_terminal "
+                "WHERE experiment_id = ? "
+                "ORDER BY item_id",
+                (experiment_id,),
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
 
     # ------------------------------------------------------------------
     # Calibration reports (plan T8, spec 10)
@@ -5437,10 +6550,13 @@ class SQLiteEvaluationStore:
             " PARTITION BY target_service, run_id"
             " ORDER BY created_at DESC, sample_id DESC) AS rank"
             " FROM run_samples s),"
-            " run_groups AS (SELECT target_service, run_id,"
-            " COUNT(DISTINCT NULLIF(session_id, '')) AS session_count,"
-            " MAX(NULLIF(session_id, '')) AS session_id FROM run_samples"
-            " GROUP BY target_service, run_id),"
+            " run_groups AS (SELECT s.target_service, s.run_id,"
+            " COUNT(DISTINCT NULLIF(s.session_id, '')) AS session_count,"
+            " MAX(NULLIF(s.session_id, '')) AS session_id,"
+            " MAX(b.score_revision) AS score_revision FROM run_samples s"
+            " LEFT JOIN evaluation_score_revisions b ON"
+            " b.target_service = s.target_service AND b.run_id = s.run_id"
+            " GROUP BY s.target_service, s.run_id),"
             " ranked_metrics AS (SELECT s.target_service, s.run_id,"
             " COALESCE(r.metric_name, d.metric_name) AS metric_name,"
             " COALESCE(r.status, CASE"
@@ -5449,6 +6565,7 @@ class SQLiteEvaluationStore:
             " WHEN j.status IN ('queued', 'running', 'error', 'cancelled')"
             " THEN j.status ELSE 'unavailable' END) AS status,"
             " r.typed_value_json, r.skip_reason, r.detail_code, r.provenance,"
+            " r.score_revision AS result_revision,"
             " s.snapshot_ref AS snapshot_ref,"
             " j.definition_id AS definition_id,"
             " j.definition_version AS definition_version,"
@@ -5467,8 +6584,10 @@ class SQLiteEvaluationStore:
             " AND j.created_at < (SELECT snap FROM score_cutoff))"
             " SELECT g.target_service, g.run_id,"
             " CASE WHEN g.session_count = 1 THEN g.session_id END AS session_id,"
+            " g.score_revision,"
             " s.snapshot_ref, m.metric_name, m.status, m.typed_value_json,"
             " m.skip_reason, m.detail_code, m.provenance,"
+            " m.result_revision AS result_revision,"
             " m.snapshot_ref AS metric_snapshot_ref,"
             " m.definition_id, m.definition_version"
             " FROM run_groups g JOIN sample_ranks s USING (target_service, run_id)"
@@ -5489,6 +6608,9 @@ class SQLiteEvaluationStore:
                 "run_id": key[1],
                 "session_id": row["session_id"],
                 "snapshot_ref": row["snapshot_ref"],
+                # 评分修订绑定（v14）：权威归属随运行行返回；结果行修订仅
+                # 作继承投影（metric.score_revision）
+                "score_revision": row["score_revision"],
                 "metrics": [],
             })
             if row["metric_name"]:
@@ -5502,6 +6624,7 @@ class SQLiteEvaluationStore:
                     "snapshot_ref": row["metric_snapshot_ref"],
                     "definition_id": row["definition_id"],
                     "definition_version": row["definition_version"],
+                    "score_revision": row["result_revision"],
                 })
         return list(runs.values())
 

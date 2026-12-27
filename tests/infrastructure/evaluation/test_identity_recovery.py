@@ -221,7 +221,10 @@ def test_v9_plan_reports_unreadable_incompatible_schema(tmp_path):
         conn.execute("CREATE TABLE agent_runs(id TEXT, session_id TEXT)")
     future = tmp_path / "future.db"
     with sqlite3.connect(future) as conn:
-        conn.execute("PRAGMA user_version = 11")
+        # 超前版本：高于当前 SCHEMA_VERSION（v13）的库拒绝读取
+        from app.infrastructure.evaluation.store import SCHEMA_VERSION
+
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
     with pytest.raises(ValueError, match="版本超前"):
         plan_recovery(future, business, snapshots)
     empty = tmp_path / "uninitialized.db"

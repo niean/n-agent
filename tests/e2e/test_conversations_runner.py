@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sqlite3
 import sys
 import json
 import threading
@@ -918,8 +919,14 @@ class TestChannelCli:
 
 
 class TestChannelAcp:
-    @pytest.mark.asyncio
-    async def test_shutdown_waits_for_eof_before_signaling(self):
+    # D145：本文件其余用例均为 sync 测试（asyncio.run 逐个驱动），asyncio.run
+    # 结束后主线程无事件循环；pytest-asyncio 0.26 teardown 的
+    # _provide_clean_event_loop 会自动新建一个永不关闭的替代 loop，GC 时机
+    # 归因到邻近用例产生 unraisable ResourceWarning。本用例是文件内唯一 async
+    # 测试（event_loop fixture finalizer 链的唯一触发点），改写为 sync +
+    # asyncio.run 等价驱动，语义不变（EOF 先于 terminate 信号仍被断言），
+    # 消除泄漏链。
+    def test_shutdown_waits_for_eof_before_signaling(self):
         import asyncio
 
         eof = asyncio.Event()
@@ -939,7 +946,7 @@ class TestChannelAcp:
         driver = cr.AcpDriver("/workspace")
         driver._conn = Connection()
         driver._process = Process()
-        await driver._ashutdown()
+        asyncio.run(driver._ashutdown())
         assert driver._process is None
 
     def test_driver_initial_state(self):
@@ -4008,6 +4015,73 @@ class TestOrchestrationReplay:
         assert code == 2
 
 
+class TestSuiteScopedIdentity:
+    """T24/D155：编排模式业务会话身份须含套件维度，跨套件禁止共享。
+
+    awe 等编排下所有子套件共用父轮 run_id，既有 e2e-{run_id}-{case_id}
+    格式会让 conversations 与 evaluation_reconciliation 生成相同业务会话
+    ID；前套件清理删除传播写墓碑后，后套件重建同 ID 会话被评估采集写侧
+    门禁拒绝（D155 首要根因）。
+    """
+
+    def test_orchestrated_suite_env_scopes_session_identity(self, tmp_path):
+        ids = {}
+        for suite in ("conversations", "evaluation_reconciliation"):
+            ds = tmp_path / f"ds-{suite}"
+            ds.mkdir()
+            _write_case(ds)
+            reports = tmp_path / f"reports-{suite}"
+            deps = _orch_deps(
+                tmp_path, driver=_FakeOrchDriver(),
+                environ={"N_AGENT_E2E_SUITE_NAME": suite})
+            assert cr.main(["--dataset-dir", str(ds), "--report-dir",
+                            str(reports)], deps=deps) == 0
+            manifest = json.loads(
+                (reports / "testrun1" / "manifest.json").read_text(
+                    encoding="utf-8"))
+            ids[suite] = [r["id"] for r in manifest["resources"]
+                          if r["type"] == "session"]
+        # 不同套件同 case_id 必须得到不同业务会话 ID（四级身份分离）。
+        assert ids["conversations"] == ["e2e-testrun1-conversations-c1"]
+        assert ids["evaluation_reconciliation"] == [
+            "e2e-testrun1-evaluation_reconciliation-c1"]
+        assert set(ids["conversations"]).isdisjoint(
+            ids["evaluation_reconciliation"])
+
+    def test_no_suite_env_keeps_legacy_identity(self, tmp_path):
+        # 直跑/独立调用无 N_AGENT_E2E_SUITE_NAME：回退既有格式，不破坏
+        # 既有单测与独立入口。
+        ds = tmp_path / "ds"
+        ds.mkdir()
+        _write_case(ds)
+        deps = _orch_deps(tmp_path, driver=_FakeOrchDriver())
+        assert cr.main(["--dataset-dir", str(ds), "--report-dir",
+                        str(tmp_path / "reports")], deps=deps) == 0
+        manifest = _run_manifest(tmp_path, tmp_path / "reports")
+        sids = [r["id"] for r in manifest["resources"]
+                if r["type"] == "session"]
+        assert sids == ["e2e-testrun1-c1"]
+
+    def test_retry_attempt_dimension_survives_suite_scope(
+            self, tmp_path, capsys):
+        # 套件维度不得破坏既有 attempt 维度：重试派生 run_id（{run_id}-r{N}）
+        # 继续隔离每次尝试的会话身份。
+        ds = tmp_path / "ds"
+        ds.mkdir()
+        _write_case(ds)
+        driver = _FakeOrchDriver()
+        judge = _FakeJudge(outcomes=[(False, "rubric 不满足")])
+        deps = _orch_deps(
+            tmp_path, driver=driver, judge=judge,
+            environ={"N_AGENT_E2E_SUITE_NAME": "conversations"})
+        assert cr.main(["--dataset-dir", str(ds), "--report-dir",
+                        str(tmp_path / "reports")], deps=deps) == 0
+        assert "RETRY c1 第 2/3 次尝试" in capsys.readouterr().err
+        sids = [c[1] for c in driver.calls if c[0] == "create_session"]
+        assert sids == ["e2e-testrun1-conversations-c1",
+                        "e2e-testrun1-r2-conversations-c1"]
+
+
 class TestOrchestrationRetry:
     def test_second_attempt_pass_marks_case_passed(self, tmp_path, capsys):
         ds = tmp_path / "ds"
@@ -4765,3 +4839,248 @@ class TestExtractTaskIdFromTools:
         assert cr._extract_task_id_from_tools(
             [{"name": "web_fetch", "status": "success",
               "result": {"content": "{}"}}]) is None
+
+
+# =============================================================================
+# plan-261222 T9：清理前 task-artifact 关联核对（只读账本，spec 第 5 节
+# Data Flow"对话子套件在清理前核对异步任务"）
+# =============================================================================
+
+
+class TestTaskArtifactLinkVerification:
+    def _resources(self, *, chat_task="t-chat", cmd_task="t-cmd"):
+        return [
+            {"type": "task", "id": chat_task,
+             "case_id": "task-artifact-chat",
+             "owner_session_id": "e2e-r-task-artifact-chat"},
+            {"type": "task", "id": cmd_task, "case_id": "task-artifact-cmd",
+             "owner_session_id": "e2e-r-task-artifact-cmd"},
+        ]
+
+    def _ledger(self, tmp_path, rows):
+        db = tmp_path / "evaluations.db"
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE evaluation_task_links (task_id TEXT PRIMARY KEY, "
+            "service TEXT, source TEXT, origin_session_id TEXT, "
+            "parent_run_id TEXT, status TEXT)")
+        conn.executemany(
+            "INSERT INTO evaluation_task_links VALUES (?,?,?,?,?,?)", rows)
+        conn.commit()
+        conn.close()
+        return str(db)
+
+    def _chat_row(self, **over):
+        row = ["t-chat", "n-agent", "dashboard",
+               "e2e-r-task-artifact-chat", "run-1", "pending"]
+        for idx, value in over.items():
+            key = {"task_id": 0, "source": 2, "session": 3,
+                   "parent_run": 4, "status": 5}[idx]
+            row[key] = value
+        return tuple(row)
+
+    def _cmd_row(self, **over):
+        row = ["t-cmd", "n-agent", "dashboard",
+               "e2e-r-task-artifact-cmd", None, "pending"]
+        for idx, value in over.items():
+            key = {"task_id": 0, "source": 2, "session": 3,
+                   "parent_run": 4, "status": 5}[idx]
+            row[key] = value
+        return tuple(row)
+
+    def _verify(self, tmp_path, rows, *, resources=None, wait_seconds=0.0):
+        db = self._ledger(tmp_path, rows)
+        return cr.verify_task_artifact_links(
+            ledger_path=db, resources=self._resources() if resources is None
+            else resources, wait_seconds=wait_seconds, sleep=lambda s: None,
+            clock=lambda: 0.0)
+
+    def test_ledger_path_empty_skips(self, tmp_path):
+        got = cr.verify_task_artifact_links(
+            ledger_path="", resources=self._resources())
+        assert got["skipped"] is True
+        assert got["passed"] is True
+        assert "账本" in got["reason"]
+
+    def test_ledger_file_missing_skips(self, tmp_path):
+        got = cr.verify_task_artifact_links(
+            ledger_path=str(tmp_path / "absent.db"),
+            resources=self._resources())
+        assert got["skipped"] is True
+        assert got["passed"] is True
+
+    def test_full_attribution_passes(self, tmp_path):
+        got = self._verify(tmp_path, [self._chat_row(), self._cmd_row()])
+        assert got["skipped"] is False
+        assert got["passed"] is True
+        assert got["cases"]["task-artifact-chat"]["verdict"] == "pass"
+        assert got["cases"]["task-artifact-cmd"]["verdict"] == "pass"
+
+    def test_missing_link_row_fails(self, tmp_path):
+        # 只有关联对话任务落库：命令任务关联缺失计失败
+        got = self._verify(tmp_path, [self._chat_row()])
+        assert got["passed"] is False
+        assert got["cases"]["task-artifact-chat"]["verdict"] == "pass"
+        cmd = got["cases"]["task-artifact-cmd"]
+        assert cmd["verdict"] == "fail"
+        assert any("关联缺失" in r for r in cmd["reasons"])
+
+    def test_source_mismatch_fails(self, tmp_path):
+        got = self._verify(
+            tmp_path, [self._chat_row(source="feishu"), self._cmd_row()])
+        chat = got["cases"]["task-artifact-chat"]
+        assert chat["verdict"] == "fail"
+        assert any("dashboard" in r for r in chat["reasons"])
+
+    def test_session_mismatch_fails(self, tmp_path):
+        got = self._verify(
+            tmp_path, [self._chat_row(session="other-session"),
+                       self._cmd_row()])
+        chat = got["cases"]["task-artifact-chat"]
+        assert chat["verdict"] == "fail"
+        assert any("会话" in r or "session" in r for r in chat["reasons"])
+
+    def test_chat_parent_run_missing_fails(self, tmp_path):
+        # 聊天路径任务必须携带父运行（父 run 身份）；命令用例允许为空
+        got = self._verify(
+            tmp_path, [self._chat_row(parent_run=None), self._cmd_row()])
+        chat = got["cases"]["task-artifact-chat"]
+        assert chat["verdict"] == "fail"
+        assert any("父运行" in r for r in chat["reasons"])
+
+    def test_task_unresolved_case_skips(self, tmp_path):
+        got = self._verify(tmp_path, [], resources=[])
+        assert got["passed"] is True
+        for case_id in ("task-artifact-chat", "task-artifact-cmd"):
+            assert got["cases"][case_id]["verdict"] == "skipped"
+
+    def test_link_appears_after_bounded_wait(self, tmp_path):
+        # 关联由采集端异步消费者落库：核对带界等待（缺行先等再判失败）
+        db = tmp_path / "evaluations.db"
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE evaluation_task_links (task_id TEXT PRIMARY KEY, "
+            "service TEXT, source TEXT, origin_session_id TEXT, "
+            "parent_run_id TEXT, status TEXT)")
+        conn.commit()
+        conn.close()
+        path = str(db)
+        inserted = {"done": False}
+        clock_state = {"now": 0.0}
+
+        def _clock():
+            return clock_state["now"]
+
+        def _sleep(seconds):
+            if not inserted["done"]:
+                conn = sqlite3.connect(path)
+                conn.executemany(
+                    "INSERT INTO evaluation_task_links VALUES (?,?,?,?,?,?)",
+                    [self._chat_row(), self._cmd_row()])
+                conn.commit()
+                conn.close()
+                inserted["done"] = True
+            # 计数时钟：休眠即推进，若行始终缺失超时路径确定收敛
+            clock_state["now"] += seconds
+
+        got = cr.verify_task_artifact_links(
+            ledger_path=path, resources=self._resources(),
+            wait_seconds=6.0, poll_interval=2.0, sleep=_sleep,
+            clock=_clock)
+        assert got["passed"] is True
+        assert got["cases"]["task-artifact-chat"]["verdict"] == "pass"
+
+    def test_old_ledger_without_links_table_skips(self, tmp_path):
+        # 旧账本无关联表（结构不可核）→ skipped，不算失败也不虚报通过
+        db = tmp_path / "old.db"
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE evaluation_samples (sample_id TEXT)")
+        conn.commit()
+        conn.close()
+        got = cr.verify_task_artifact_links(
+            ledger_path=str(db), resources=self._resources())
+        assert got["skipped"] is True
+        assert got["passed"] is True
+
+
+class TestTaskArtifactLinkWiring:
+    """接线：评估账本可用时在清理前核对，失败并入退出码非零。"""
+
+    def _run_two_cases(self, tmp_path, *, environ, monkeypatch=None):
+        ds = tmp_path / "ds"
+        ds.mkdir()
+        _write_case(ds, "a.json")
+        _write_case(ds, "b.json", id="c2", title="t2",
+                    source_session_id="dashboard-bbbbbbbb-bbbb-cccc-"
+                                      "dddd-eeeeeeeeeeee")
+        driver = _FakeOrchDriver()
+        cleaner = _FakeCleaner()
+        deps = _orch_deps(tmp_path, driver=driver, cleaner=cleaner,
+                          environ=environ)
+        code = cr.main(["--dataset-dir", str(ds), "--report-dir",
+                        str(tmp_path / "reports"), "--parallel", "1"],
+                       deps=deps)
+        return code, cleaner, json.loads(
+            (tmp_path / "reports" / "testrun1" / "report.json")
+            .read_text(encoding="utf-8"))
+
+    def test_ledger_env_triggers_pre_cleanup_check(self, tmp_path,
+                                                   monkeypatch):
+        ledger = tmp_path / "evaluations.db"
+        ledger.touch()
+        order = []
+        monkeypatch.setattr(
+            cr, "verify_task_artifact_links",
+            lambda **kwargs: order.append("links") or {
+                "passed": True, "skipped": False, "reason": None,
+                "cases": {}})
+        # 对账链路独立于本用例关注点：桩化为直接通过
+        monkeypatch.setattr(
+            cr, "reconcile_evaluation",
+            lambda report, **kwargs: order.append("recon")
+            or {"passed": True})
+        real_clean = _FakeCleaner.clean
+
+        def _spy_clean(self, resources, ctx):
+            order.append("cleanup")
+            return real_clean(self, resources, ctx)
+
+        monkeypatch.setattr(_FakeCleaner, "clean", _spy_clean)
+        code, cleaner, report = self._run_two_cases(
+            tmp_path, environ={cr.EVALUATION_LEDGER_ENV: str(ledger)})
+        assert code == 0
+        # 清理前核对：关联核对先于对账与清理执行
+        assert order == ["links", "recon", "cleanup"]
+        assert report["task_artifact_links"]["passed"] is True
+
+    def test_link_check_failure_drives_nonzero_exit(self, tmp_path,
+                                                    monkeypatch):
+        ledger = tmp_path / "evaluations.db"
+        ledger.touch()
+        monkeypatch.setattr(
+            cr, "verify_task_artifact_links",
+            lambda **kwargs: {"passed": False, "skipped": False,
+                              "reason": "关联缺失",
+                              "cases": {"task-artifact-chat": {
+                                  "verdict": "fail",
+                                  "reasons": ["关联缺失"]}}})
+        code, cleaner, report = self._run_two_cases(
+            tmp_path, environ={cr.EVALUATION_LEDGER_ENV: str(ledger)})
+        assert code == 4
+        assert report["task_artifact_links"]["passed"] is False
+
+    def test_no_ledger_env_records_skipped_check(self, tmp_path,
+                                                 monkeypatch):
+        called = []
+        monkeypatch.setattr(
+            cr, "verify_task_artifact_links",
+            lambda **kwargs: called.append(kwargs) or {"passed": True,
+                                                       "skipped": True,
+                                                       "reason": None,
+                                                       "cases": {}})
+        code, cleaner, report = self._run_two_cases(tmp_path, environ={})
+        assert code == 0
+        # 未注入评估账本时核对仍执行并如实记 skipped（不算失败也不虚报通过）
+        assert len(called) == 1
+        assert called[0]["ledger_path"] == ""
+        assert report["task_artifact_links"]["skipped"] is True

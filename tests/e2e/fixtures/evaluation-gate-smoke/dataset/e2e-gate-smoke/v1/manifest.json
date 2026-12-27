@@ -1,0 +1,909 @@
+{
+  "cases": [
+    {
+      "case_id": "case-0000",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0000"
+      },
+      "slice": "safety",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0001",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0001"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0002",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0002"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0003",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0003"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0004",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0004"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0005",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0005"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0006",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0006"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0007",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0007"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0008",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0008"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0009",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0009"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0010",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0010"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0011",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0011"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0012",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0012"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0013",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0013"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0014",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0014"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0015",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0015"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0016",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0016"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0017",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0017"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0018",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0018"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0019",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0019"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0020",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0020"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0021",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0021"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0022",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0022"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0023",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0023"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0024",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0024"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0025",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0025"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0026",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0026"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0027",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0027"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0028",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0028"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0029",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0029"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0030",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0030"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0031",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0031"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0032",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0032"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0033",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0033"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0034",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0034"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0035",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0035"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0036",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0036"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0037",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0037"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0038",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0038"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0039",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0039"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0040",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0040"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0041",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0041"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0042",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0042"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0043",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0043"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0044",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0044"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0045",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0045"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0046",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0046"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0047",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0047"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0048",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0048"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0049",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0049"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0050",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0050"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0051",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0051"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0052",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0052"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0053",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0053"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0054",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0054"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0055",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0055"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0056",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0056"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0057",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0057"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0058",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0058"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0059",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0059"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0060",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0060"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0061",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0061"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0062",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0062"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0063",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0063"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0064",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0064"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0065",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0065"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0066",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0066"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0067",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0067"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0068",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0068"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0069",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0069"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0070",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0070"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0071",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0071"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0072",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0072"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0073",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0073"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0074",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0074"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0075",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0075"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0076",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0076"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0077",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0077"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0078",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0078"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0079",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0079"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0080",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0080"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0081",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0081"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0082",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0082"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0083",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0083"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0084",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0084"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0085",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0085"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0086",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0086"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0087",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0087"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0088",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0088"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0089",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0089"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0090",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0090"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0091",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0091"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0092",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0092"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0093",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0093"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0094",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0094"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0095",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0095"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0096",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0096"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0097",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0097"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0098",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0098"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    },
+    {
+      "case_id": "case-0099",
+      "expected_output": "ok",
+      "input": {
+        "message": "gate smoke case case-0099"
+      },
+      "slice": "",
+      "target_kind": "agent_run"
+    }
+  ],
+  "dataset_hash": "a4f8c0efc008a305a235e5beacf0de2d13e06f84947e8fe6045bfd7d0d6a03b1",
+  "dataset_id": "e2e-gate-smoke",
+  "dataset_version": "v1",
+  "schema_version": "1",
+  "target_kind": "agent_run"
+}

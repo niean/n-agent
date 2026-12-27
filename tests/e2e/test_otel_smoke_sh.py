@@ -94,7 +94,13 @@ class TestSmokeGating:
             "Profile 分支必须按自身开关启用"
         )
 
-    def test_disabled_path_asserts_disabled_and_exits_zero(self, smoke):
+    def test_disabled_path_asserts_disabled_and_exits_blocked(self, smoke):
+        """disabled 路径缺观测栈属缺必需依赖：退出码 3（BLOCKED 契约）。
+
+        T12 收口退出码契约 0=PASS、3=BLOCKED、2=FAIL；三个必跑探针用例在
+        disabled 分支均按预期跳过，清单判定为 BLOCKED，脚本不得以 0 退出。
+        断言锚定 disabled 分发点本身，避免全文 "exit 0" 空洞匹配。
+        """
         disabled = re.search(
             r"run_disabled_checks\(\) \{(.+?)^\}", smoke, re.S | re.M
         )
@@ -102,7 +108,13 @@ class TestSmokeGating:
         body = disabled.group(1)
         assert '"disabled"' in body, "disabled 分支必须断言 status=disabled"
         assert "delivery" in body, "disabled 分支必须断言各信号 delivery"
-        assert "exit 0" in smoke, "disabled 路径必须以 0 退出（自门控）"
+        dispatch = re.search(
+            r"run_disabled_checks\s*\n(?:\s*#[^\n]*\n)*\s*(exit \d+)", smoke
+        )
+        assert dispatch, "缺少 disabled 分支的 run_disabled_checks 调用与退出码"
+        assert dispatch.group(1) == "exit 3", (
+            "disabled 路径必须以 3 退出（BLOCKED 契约，缺观测栈属缺必需依赖）"
+        )
 
     def test_no_host_side_service_start(self, smoke):
         """宿主仅编排；禁止在宿主启动业务服务或观测栈。"""

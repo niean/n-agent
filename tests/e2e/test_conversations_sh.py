@@ -45,14 +45,21 @@ if not argv:
     sys.exit(2)
 
 if argv[0] == "inspect":
-    record("inspect")
-    fixture = os.environ.get("DOCKER_STUB_INSPECT", "")
-    data = json.loads(pathlib.Path(fixture).read_text(encoding="utf-8"))
-    fmt = argv[-1] if len(argv) > 1 else ""
-    if "{{json .Mounts}}" in fmt:
-        print(json.dumps(data["Mounts"]))
+    if "--format" in argv:
+        record("inspect")
+        fixture = os.environ.get("DOCKER_STUB_INSPECT", "")
+        data = json.loads(pathlib.Path(fixture).read_text(encoding="utf-8"))
+        fmt = argv[argv.index("--format") + 1]
+        if "{{json .Mounts}}" in fmt:
+            print(json.dumps(data["Mounts"]))
+        else:
+            print(data["Name"])
     else:
-        print(data["Name"])
+        # 隔离预检/身份复核的整体 inspect（无 --format）：输出 JSON 数组
+        record("guard-inspect")
+        mounts = json.loads(os.environ.get("DOCKER_STUB_GUARD_MOUNTS", "[]"))
+        print(json.dumps(
+            [{"Name": name, "Mounts": mounts} for name in argv[1:]]))
     sys.exit(0)
 
 if argv[0] == "exec":
@@ -72,11 +79,39 @@ if argv[0] == "exec":
         sys.exit(int(os.environ.get("DOCKER_STUB_EXEC_RC", "0")))
     if command and command[0] == "test" and len(command) == 3:
         checks = json.loads(os.environ.get("DOCKER_STUB_CHECKS", "{}"))
-        ok = checks.get(command[2], {}).get(command[1], False)
+        flag, path = command[1], command[2]
+        ok = checks.get(path, {}).get(flag, False)
+        if not ok:
+            # 目录内新建路径（如预检生成的运行报告目录）：宿主 mkdir -p 已
+            # 真实创建，桩按"已登记可写目录的前缀包含"放行。
+            for base, flags in checks.items():
+                if (flags.get("-d") and flags.get("-w")
+                        and path.startswith(base.rstrip("/") + "/")):
+                    ok = True
+                    break
         sys.exit(0 if ok else 1)
     sys.exit(2)
 
 if argv[0] == "compose":
+    if len(argv) > 1 and argv[1] == "-p":
+        # 隔离预检/身份复核的钉定只读命令：单独记录，不进套件 compose 记录
+        record("guard-compose " + json.dumps({"argv": argv[1:]}))
+        if "config" in argv:
+            print(json.dumps({"name":
+                              os.environ.get("DOCKER_STUB_GUARD_PROJECT",
+                                             "n-agent")}))
+        elif "ps" in argv:
+            guard_project = os.environ.get("DOCKER_STUB_GUARD_PROJECT", "n-agent")
+            guard_containers = json.loads(
+                os.environ.get("DOCKER_STUB_GUARD_CONTAINERS", "[]"))
+            print(json.dumps([
+                {"Name": name,
+                 "Labels": {"com.docker.compose.project": guard_project},
+                 "Publishers": [{"PublishedPort": port}
+                                for port in ([ports] if isinstance(ports, int)
+                                             else ports)]}
+                for name, ports in guard_containers]))
+        sys.exit(0)
     record("compose " + json.dumps({"argv": argv[1:],
                                     "compose_file":
                                     os.environ.get("COMPOSE_FILE", "")}))
@@ -87,6 +122,9 @@ if argv[0] == "compose":
             if override.exists():
                 record("compose-override "
                        + override.read_text(encoding="utf-8"))
+    if "--environment" in argv:
+        print(("COMPOSE_FILE=" + os.environ.get("COMPOSE_FILE", ""))
+              if os.environ.get("COMPOSE_FILE") else "OTHER=value")
     sys.exit(0)
 
 sys.exit(2)
@@ -130,6 +168,11 @@ class Sandbox:
         shutil.copy2(SCRIPT_SOURCE.with_name("environment.sh"), repo / "tests" / "e2e" / "environment.sh")
         shutil.copy2(SCRIPT_SOURCE.with_name("evaluation_reconciliation.sh"),
                      repo / "tests" / "e2e" / "evaluation_reconciliation.sh")
+        # T2 预检接线：预检 helper 依赖同目录的 e2e_isolation.py 与 new_run_id.sh
+        shutil.copy2(SCRIPT_SOURCE.with_name("e2e_isolation.py"),
+                     repo / "tests" / "e2e" / "e2e_isolation.py")
+        shutil.copy2(SCRIPT_SOURCE.with_name("new_run_id.sh"),
+                     repo / "tests" / "e2e" / "new_run_id.sh")
         (repo / "docker").mkdir(parents=True)
         _write_executable(repo / "docker" / "restart.sh", RESTART_STUB)
         return repo
@@ -151,6 +194,14 @@ class Sandbox:
             "DOCKER_STUB_INSPECT": str(inspect_file),
             "DOCKER_STUB_CHECKS": json.dumps(checks or {}),
             "DOCKER_STUB_EXEC_RC": exec_rc,
+            # T2 预检接线：入口在业务前必须通过只读隔离预检
+            # （专用目标声明 + docker 桩返回匹配的容器/端口）
+            "N_AGENT_E2E_COMPOSE_PROJECT": "n-agent-e2e-test",
+            "N_AGENT_E2E_BASE_URL": BASE_URL_DEFAULT,
+            "DOCKER_STUB_GUARD_PROJECT": "n-agent-e2e-test",
+            "DOCKER_STUB_GUARD_CONTAINERS": json.dumps(
+                [["n-agent-e2e-test-n-agent-1", 8201]]),
+            "DOCKER_STUB_GUARD_MOUNTS": "[]",
         }
         if rebuilt is not None:
             env["N_AGENT_E2E_REBUILT"] = rebuilt
@@ -176,6 +227,14 @@ class Sandbox:
         """最终 Runner 调用（argv[0]==python），过滤容器内 test 核验。"""
         return [r for r in self.exec_records()
                 if r["argv"] and r["argv"][0] == "python"]
+
+
+def _host_run_id(repo: Path) -> str:
+    """直跑预检生成的运行报告目录名（run_id）。"""
+    manifests = sorted((repo / "locals" / "e2e-reports").glob(
+        "*/isolation-manifest.json"))
+    assert manifests, "预检必须已生成资源清单"
+    return manifests[0].parent.name
 
 
 def _writable_checks(*container_paths):
@@ -213,7 +272,8 @@ class TestContainerPathResolution:
         assert argv[1] == f"{container_repo}/tests/e2e/conversations_runner.py"
         assert argv[2:] == [
             "--dataset-dir", f"{container_repo}/tests/e2e/conversations",
-            "--report-dir", f"{container_repo}/locals/e2e-reports",
+            "--report-dir",
+            f"{container_repo}/locals/e2e-reports/{_host_run_id(repo)}",
             "--base-url", BASE_URL_DEFAULT,
         ]
         assert execs[0]["env"] == []
@@ -285,8 +345,10 @@ class TestContainerPathResolution:
         assert result.returncode == 0, result.stderr
         argv = sandbox.runner_execs()[0]["argv"]
         assert argv[1] == f"{container_repo}/tests/e2e/conversations_runner.py"
-        # 报告目录必须走嵌套挂载（最长匹配），不能默认 <container_repo>/locals
-        assert argv[argv.index("--report-dir") + 1] == "/app-repo-locals/e2e-reports"
+        # 报告目录必须走嵌套挂载（最长匹配）下的运行目录，
+        # 不能默认 <container_repo>/locals
+        assert argv[argv.index("--report-dir") + 1] == \
+            f"/app-repo-locals/e2e-reports/{_host_run_id(repo)}"
 
     def test_orchestrated_run_dir_nests_runner_report(self, sandbox, tmp_path):
         code_root = tmp_path / "code root"
@@ -368,6 +430,67 @@ class TestContainerPathResolution:
         assert (repo / "locals" / "e2e-reports").is_dir()
 
 
+class TestOrchestrationSuitePassthrough:
+    """T24/D155：编排模式必须向容器内 Runner 透传套件名。
+
+    Runner 把套件名编入业务会话 ID（e2e-{run_id}-{suite}-{case_id}），
+    不同子套件共用父轮 run_id 时不再共享业务会话身份；直跑不透传。
+    """
+
+    def _orch_repo(self, sandbox, tmp_path):
+        code_root = tmp_path / "code root"
+        repo = sandbox.make_repo(code_root / "my repo")
+        # 编排收口依赖 e2e_verdicts.py（freeze/evaluate），拷入沙箱仓库
+        shutil.copy2(REPO_ROOT / "tests" / "e2e" / "e2e_verdicts.py",
+                     repo / "tests" / "e2e" / "e2e_verdicts.py")
+        run_id = "20261218-235617-d4aceb"
+        run_dir = repo / "locals" / "e2e-reports" / run_id
+        # Runner exec rc=0（桩不产生报告）：预置最小 report.json 供收口判定
+        #（reconciliation.passed 供对账套件收口判定）。
+        run_dir.mkdir(parents=True)
+        (run_dir / "report.json").write_text(json.dumps({
+            "run_id": run_id, "cases": [], "cleanup": {"failed": []},
+            "reconciliation": {"passed": True}}), encoding="utf-8")
+        inspect_file = sandbox.inspect_fixture(
+            [_mount(code_root, "/workspace-code")])
+        container_repo = "/workspace-code/my repo"
+        checks = _writable_checks(
+            container_repo,
+            f"{container_repo}/locals/e2e-reports",
+            f"{container_repo}/locals/e2e-reports/{run_id}")
+        return repo, inspect_file, checks, run_id, run_dir
+
+    def test_orchestrated_run_passes_default_suite_name(
+            self, sandbox, tmp_path):
+        repo, inspect_file, checks, run_id, run_dir = self._orch_repo(
+            sandbox, tmp_path)
+        result = sandbox.run(
+            repo, [], inspect_file=inspect_file, checks=checks,
+            extra_env={"N_AGENT_E2E_EXPECTED_REPORT_DIR": str(run_dir),
+                       "N_AGENT_E2E_RUN_ID": run_id})
+        assert result.returncode == 0, result.stderr
+        execs = sandbox.runner_execs()
+        assert execs
+        # 宿主未导出 N_AGENT_E2E_SUITE_NAME 时按缺省套件名 conversations
+        # 显式传值（编排模式必须带套件维度，不依赖宿主导出）。
+        assert "N_AGENT_E2E_SUITE_NAME=conversations" in execs[0]["env"]
+
+    def test_orchestrated_recon_suite_name_forwarded(
+            self, sandbox, tmp_path):
+        repo, inspect_file, checks, run_id, run_dir = self._orch_repo(
+            sandbox, tmp_path)
+        result = sandbox.run(
+            repo, [], inspect_file=inspect_file, checks=checks,
+            extra_env={"N_AGENT_E2E_EXPECTED_REPORT_DIR": str(run_dir),
+                       "N_AGENT_E2E_RUN_ID": run_id,
+                       "N_AGENT_E2E_SUITE_NAME": "evaluation_reconciliation"})
+        assert result.returncode == 0, result.stderr
+        execs = sandbox.runner_execs()
+        assert execs
+        assert ("N_AGENT_E2E_SUITE_NAME=evaluation_reconciliation"
+                in execs[0]["env"])
+
+
 class TestShellArguments:
     """参数解析、互斥、restart 时序、密钥注入与退出码透传。"""
 
@@ -393,14 +516,15 @@ class TestShellArguments:
         assert result.returncode == 0, result.stderr
         argv = sandbox.runner_execs()[0]["argv"]
         # 精确断言：基础参数之后按出现顺序透传
+        report_value = f"{container_repo}/locals/e2e-reports/{_host_run_id(repo)}"
         assert argv[:7] == [
             "python",
             f"{container_repo}/tests/e2e/conversations_runner.py",
             "--dataset-dir", f"{container_repo}/tests/e2e/conversations",
-            "--report-dir", f"{container_repo}/locals/e2e-reports",
+            "--report-dir", report_value,
             "--base-url",
         ]
-        tail = argv[argv.index(f"{container_repo}/locals/e2e-reports") + 1:]
+        tail = argv[argv.index(report_value) + 1:]
         assert tail == [
             "--base-url", "http://127.0.0.1:9999",
             "--only", "cli-weather-chat,task-artifact-chat",
@@ -526,9 +650,12 @@ class TestShellArguments:
 
         assert result.returncode == 0, result.stderr
         lines = sandbox.log_lines()
-        assert lines[0] == "restart"
-        assert lines[1] == "inspect"
-        assert any(line.startswith("exec ") for line in lines[2:])
+        restart_idx = lines.index("restart")
+        inspect_idx = lines.index("inspect", restart_idx)
+        assert any(line.startswith("exec ") for line in lines[inspect_idx:])
+        # T2 预检接线：guard/verify 只读命令全部发生在重建之前
+        assert restart_idx > 0
+        assert all(line.startswith("guard-") for line in lines[:restart_idx])
 
     def test_restart_skipped_when_rebuilt(self, sandbox, tmp_path):
         repo, inspect_file, checks, _ = self._ok_repo(sandbox, tmp_path)

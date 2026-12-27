@@ -165,7 +165,8 @@ async def test_session_score_reads_an_entire_session_and_counts_finished_unsampl
 
     service = EvaluationScoreService(Ledger(), None, load_snapshot=snapshot, list_session_runs=registry)
     session, human = (await service.list_session_scores_page())["items"]
-    assert session["composite"] == {"status": "value", "value": .75, "scored_runs": 2, "total_runs": 3}
+    assert session["composite"] == {"status": "value", "value": .75, "scored_runs": 2,
+                                    "total_runs": 3, "revision": "v1"}
     assert human["human_feedback"] == [{"result_id": "fb"}]
     assert human["composite"]["status"] == "unscored"
 
@@ -220,9 +221,11 @@ async def test_session_scores_page_forwards_session_filter_and_scopes_inputs():
     nagent, other = page["items"]
     # 同名会话跨服务综合分与人评不串行：n-agent 有本地 registry 证据可计值，
     # other 无 registry 证据不计分；人评随各自 item 透传
-    assert nagent["composite"] == {"status": "value", "value": .9, "scored_runs": 1, "total_runs": 1}
+    assert nagent["composite"] == {"status": "value", "value": .9, "scored_runs": 1,
+                                   "total_runs": 1, "revision": "v1"}
     assert nagent["human_feedback"] == []
-    assert other["composite"] == {"status": "unscored", "value": None, "scored_runs": 0, "total_runs": None}
+    assert other["composite"] == {"status": "unscored", "value": None, "scored_runs": 0,
+                                  "total_runs": None, "revision": "v1"}
     assert other["human_feedback"] == [{"result_id": "fb"}]
 
 
@@ -422,6 +425,7 @@ async def test_session_scores_use_task_snapshot_same_as_run_scores():
     item = (await service.list_session_scores_page())["items"][0]
     assert item["composite"] == {
         "status": "value", "value": .925, "scored_runs": 1, "total_runs": 1,
+        "revision": "v1",
     }
     assert loads == ["run-ref", "task-ref"]
 
@@ -637,3 +641,137 @@ async def test_session_scores_page_score_filter():
     assert all(item["session_id"] != "s3" for item in full["items"] + not_full["items"])
     with pytest.raises(EvaluationValidationError):
         await service.list_session_scores_page(score_filter="bogus")
+
+
+# ---------------------------------------------------------------------------
+# 纯受理生产接线（plan-261222 T15）：默认账本端口读取执行交付事实
+# ---------------------------------------------------------------------------
+
+_RECEIPT_METRICS_SEED = (
+    ("agent.answer_relevance", "v6", "skipped", None),
+    ("agent.task_success", "v2", "skipped", None),
+    ("agent.tool_contract", "v1", "value", True),
+)
+
+
+def _receipt_evidence_snapshot():
+    # 受理形态要求任务指标显式适用性同源快照：双跳过 applicability 块
+    return {
+        "answer": "answer", "contexts": [],
+        "tool_calls": [{"tool": "create_task"}],
+        "capture_completeness": {
+            "tool_trace_count": 1, "retrieval_count": 0, "evidence_drops": 0,
+        },
+        "applicability": {
+            "agent.answer_relevance": "not_applicable",
+            "agent.task_success": "not_applicable",
+        },
+    }
+
+
+async def _seed_receipt_run(store, run_id="run-a", session_id="conversation"):
+    """种子真实账本的纯受理运行：agent_run 样本（默认绑定 v1.1 修订）+
+    相关性/任务双内置跳过 + 工具契约计值，全部共用同一样本快照引用。"""
+    from tests.infrastructure.evaluation.test_evaluation_store import (
+        _auto_result_payload,
+        _definition_payload,
+        _job_payload,
+        _sample_payload,
+    )
+
+    sample_id = await store.save_sample(_sample_payload(
+        producer_event_id=f"evt-{run_id}",
+        target={
+            "service": "n-agent", "kind": "agent_run",
+            "subject_id": run_id, "subject_revision": "rev-1",
+            "run_id": run_id, "session_id": session_id,
+        },
+        snapshot_ref="snap-ref",
+    ))
+    for metric, version, status, value in _RECEIPT_METRICS_SEED:
+        await store.save_definition(_definition_payload(
+            definition_id=metric, version=version, metric_name=metric,
+        ))
+        job_id = await store.save_job(_job_payload(
+            sample_id, definition_id=metric, definition_version=version,
+            idempotency_key=f"idem-{metric}-{run_id}",
+        ))
+        await store.save_result(_auto_result_payload(
+            job_id, metric_name=metric, metric_version=version,
+            status=status, typed_value=value,
+            passed=None if status == "skipped" else True,
+            skip_reason="not_applicable" if status == "skipped" else None,
+        ))
+    return sample_id
+
+
+class _ReceiptEvaluations:
+    async def list_run_scores_page(self, **filters):
+        return {"items": [{"target_service": "n-agent", "run_id": "run-a"}],
+                "snapshot_at": "evaluation-snapshot"}
+
+
+async def _receipt_snapshot(_):
+    return SimpleNamespace(content=_receipt_evidence_snapshot())
+
+
+def _receipt_score_service(store):
+    async def lookup(run_id):
+        return _run(run_id, session_id="conversation")
+
+    # 生产构造：不显式注入 load_receipt_fact——默认经账本端口读取
+    return EvaluationScoreService(
+        store, _ReceiptEvaluations(),
+        load_snapshot=_receipt_snapshot, lookup_run=lookup,
+    )
+
+
+@pytest.mark.asyncio
+async def test_receipt_only_via_default_ledger_port(tmp_path):
+    """生产构造（默认接线）下，受理关联任务入账落库执行交付事实后，
+    纯受理 + 本轮无执行交付 + 任务已创建 → receipt_only（plan-261222
+    T15，2026-12-23 用户裁决解除 T12 显式冻结）。"""
+    from app.infrastructure.evaluation.store import SQLiteEvaluationStore
+
+    db_path = tmp_path / "evaluations.db"
+    store = SQLiteEvaluationStore(str(db_path))
+    await _seed_receipt_run(store)
+    await store.upsert_task_link({
+        "task_id": "t-receipt", "service": "n-agent", "selected": True,
+        "source": "dashboard", "origin_session_id": "conversation",
+        "parent_run_id": "run-a", "status": "pending",
+    })
+
+    composite = (await _receipt_score_service(store).list_run_scores_page())[
+        "items"
+    ][0]["composite"]
+    assert composite["status"] == "unscored"
+    assert composite["reason"] == "receipt_only"
+    assert composite["value"] is None
+
+
+@pytest.mark.asyncio
+async def test_receipt_fact_missing_stays_insufficient(tmp_path):
+    """账本无执行交付事实记录（如 v15 期入账的历史关联）：维持保守
+    insufficient，不推测（spec 第 4 节：事实记录缺失时维持 insufficient）。"""
+    import sqlite3
+
+    from app.infrastructure.evaluation.store import SQLiteEvaluationStore
+
+    db_path = tmp_path / "evaluations.db"
+    store = SQLiteEvaluationStore(str(db_path))
+    await _seed_receipt_run(store)
+    await store.upsert_task_link({
+        "task_id": "t-receipt", "service": "n-agent", "selected": True,
+        "source": "dashboard", "origin_session_id": "conversation",
+        "parent_run_id": "run-a", "status": "pending",
+    })
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("DELETE FROM evaluation_execution_facts")
+        conn.commit()
+
+    composite = (await _receipt_score_service(store).list_run_scores_page())[
+        "items"
+    ][0]["composite"]
+    assert composite["status"] == "insufficient"
+    assert composite.get("reason") != "receipt_only"

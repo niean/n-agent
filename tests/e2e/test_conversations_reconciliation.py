@@ -881,6 +881,183 @@ class TestA1Baseline:
 
 
 # =============================================================================
+# AC14 轮次身份注入：多轮、跨来源、同名旧样本、乱序落账按本轮身份核对
+# =============================================================================
+
+# 现代时钟锚点：2026-12-17T00:00:00Z（与夹具 captured_at 同日）。AC14 注入
+# 场景用真实墙钟刻度验证"样本捕获晚于回合开始"的因果地板（start_ns 为
+# 纳秒纪元，captured_at 为 ISO 墙钟，两者经同机时钟可比）。
+AC14_START_NS = 1797465600_000_000_000 - 60_000_000_000  # 会话开始前 60s
+
+
+def _with_modern_clock(base):
+    """把 case-01 事件的 start_ns 换成现代纪元（其余夹具保持基线刻度）。
+
+    captured_at（2026-12-17）晚于该会话地板（锚点前 60s），基线样本不被
+    排除；注入的旧轮样本捕获时间早于地板，被本轮身份核对排除。
+    """
+    out = json.loads(json.dumps(base))
+    for e in out["events"]:
+        if e.get("session_id") == "e2e-run-case-01":
+            e["start_ns"] = AC14_START_NS
+            e["end_ns"] = AC14_START_NS + 1_000_000_000
+    return out
+
+
+class TestAC14RoundIdentityInjections:
+    """AC14 注入用例：多轮、跨来源、同名旧样本、乱序落账均按本轮身份核对，
+    注入不改变基线归属或均值（对齐 test_injections_do_not_change_attribution_
+    or_means 的 clean vs dirty 对比模式）。"""
+
+    def test_multi_turn_injection_keeps_per_turn_attribution(self):
+        # 多轮注入：同会话第二回合携带自身样本/作业/结果（序数归属）。基线
+        # 回合行逐字段不变（归属不串位），第二回合落自身样本身份；基线
+        # 回合的汇总均值不变。
+        base = build_a1_baseline()
+        clean = json.loads(json.dumps(base))
+        dirty = json.loads(json.dumps(base))
+        session = "e2e-run-case-01"
+        dirty["events"].append(event(case="case-01", message="m2",
+                                     session=session,
+                                     start_ns=AC14_START_NS + 60_000_000_000,
+                                     end_ns=AC14_START_NS + 61_000_000_000))
+        dirty["ledger"]["samples"].append(sample(
+            "s-case-01-t2", session, captured_at="2026-12-17T00:05:00+00:00"))
+        for di, definition in enumerate(A1_DEFINITIONS):
+            did = definition["definition_id"]
+            jid = f"j-case-01-t2-{di}"
+            dirty["ledger"]["jobs"].append(job(
+                jid, "s-case-01-t2", definition=did,
+                version=definition["version"]))
+            dirty["ledger"]["results"].append(result(
+                f"r-case-01-t2-{di}", jid, metric=did,
+                version=definition["version"], value=0.9))
+            dirty["ledger"]["deliveries"].append(delivery(
+                f"r-case-01-t2-{di}", sink="otel", status="accepted",
+                external=f"lf-r-case-01-t2-{di}"))
+
+        clean_out = rec.classify_events(clean["events"], clean["ledger"])
+        dirty_out = rec.classify_events(dirty["events"], dirty["ledger"])
+        # 基线回合行逐字段不变：序数归属不被第二回合挤位
+        assert [r for r in dirty_out["rows"]
+                if r["message_id"] == "m1"] == clean_out["rows"]
+        turn2 = next(r for r in dirty_out["rows"]
+                     if r["message_id"] == "m2")
+        assert turn2["sample_id"] == "s-case-01-t2"
+        # 基线回合汇总均值不变（注入回合的指标只落其自身行）
+        clean_summary = rec.compute_score_summary(clean_out["rows"])
+        baseline_rows = [r for r in dirty_out["rows"]
+                         if r["message_id"] == "m1"]
+        assert rec.compute_score_summary(baseline_rows) == clean_summary
+        # 注入回合自身对账通过（verdict 不因注入新增失败行）
+        assert rec.reconciliation_verdict(
+            dirty_out["rows"] + dirty_out["orphans"])["passed"]
+
+    def test_cross_source_ledger_rows_not_attributed_to_this_round(self):
+        # 跨来源注入：cli/acp 会话共用同一评估账本，但会话不在本轮事件集
+        # 内——按本轮身份核对不产生归属行、不进漂移扫描，均值不变。
+        # 注入值含 0.0（零分不借道本轮分母）。
+        base = build_a1_baseline()
+        clean = rec.compute_score_summary(
+            rec.classify_events(base["events"], base["ledger"])["rows"])
+        dirty_ledger = json.loads(json.dumps(base["ledger"]))
+        for source, sid, sess, value in (("cli", "s-cli-1", "cli-conv-1", 0.0),
+                                         ("acp", "s-acp-1", "acp-conv-1", 1.0)):
+            dirty_ledger["samples"].append(sample(
+                sid, sess, source=source,
+                captured_at="2026-12-17T00:07:00+00:00"))
+            for di, definition in enumerate(A1_DEFINITIONS):
+                did = definition["definition_id"]
+                jid = f"j-{sid}-{di}"
+                dirty_ledger["jobs"].append(job(
+                    jid, sid, definition=did, version=definition["version"]))
+                rid = f"r-{sid}-{di}"
+                dirty_ledger["results"].append(result(
+                    rid, jid, metric=did, version=definition["version"],
+                    value=value))
+                dirty_ledger["deliveries"].append(delivery(
+                    rid, sink="otel", status="accepted",
+                    external=f"lf-{rid}"))
+
+        out = rec.classify_events(base["events"], dirty_ledger)
+        # 跨来源样本不产生归属行，也不产生 unlinked 孤行（会话不在本轮事件集）
+        assert out["orphans"] == []
+        assert rec.compute_score_summary(out["rows"]) == clean
+        assert rec.reconciliation_verdict(out["rows"])["passed"]
+
+    def test_same_name_old_sample_of_other_round_excluded(self):
+        # 同名旧样本（旧轮写入本轮会话身份、捕获早于会话首轮事件开始）：
+        # 因果地板（样本捕获必然晚于回合开始）证明其属于其他轮次，按本轮
+        # 身份核对排除——基线回合仍归属本轮样本，旧样本的 0 分不进基线行。
+        base = _with_modern_clock(build_a1_baseline())
+        clean_out = rec.classify_events(base["events"], base["ledger"])
+        clean_row = next(r for r in clean_out["rows"]
+                         if r["case_id"] == "case-01")
+        dirty_ledger = json.loads(json.dumps(base["ledger"]))
+        # 旧轮同名样本：同 session、更早 captured_at，携带自身的 0 分证据链
+        dirty_ledger["samples"].append(sample(
+            "s-case-01-old", "e2e-run-case-01",
+            captured_at="2026-12-16T00:00:00+00:00"))
+        dirty_ledger["jobs"].append(job("j-case-01-old", "s-case-01-old"))
+        dirty_ledger["results"].append(
+            result("r-case-01-old", "j-case-01-old", value=0.0))
+        dirty_ledger["deliveries"].append(delivery(
+            "r-case-01-old", sink="otel", status="accepted",
+            external="lf-r-case-01-old"))
+
+        out = rec.classify_events(base["events"], dirty_ledger)
+        row = next(r for r in out["rows"] if r["case_id"] == "case-01")
+        # 归属不变：本轮回合仍匹配本轮样本（未取最早记录/按时间猜配到旧样本）
+        assert row["sample_id"] == clean_row["sample_id"] == "s-case-01"
+        assert row["metrics"] == clean_row["metrics"]
+        # 旧样本被整行排除：无 0 分漏入，无 unlinked 孤行
+        assert all(m["value"] != 0.0 for m in row["metrics"])
+        assert out["orphans"] == []
+        assert rec.compute_score_summary(out["rows"]) == \
+            rec.compute_score_summary(clean_out["rows"])
+        assert rec.reconciliation_verdict(out["rows"])["passed"]
+
+    def test_same_id_stale_sample_copy_does_not_double_count(self):
+        # 同名旧样本（同 sample_id 的过期副本行）：按样本身份去重归属，
+        # 副本不产生第二行、不产生孤行，归属与均值不变。
+        base = build_a1_baseline()
+        clean_out = rec.classify_events(base["events"], base["ledger"])
+        dirty_ledger = json.loads(json.dumps(base["ledger"]))
+        stale_copy = dict(dirty_ledger["samples"][0])
+        stale_copy["captured_at"] = "2026-12-16T00:00:00+00:00"  # 过期副本
+        dirty_ledger["samples"].append(stale_copy)
+
+        out = rec.classify_events(base["events"], dirty_ledger)
+        assert [(r["case_id"], r["sample_id"]) for r in out["rows"]] == \
+            [(r["case_id"], r["sample_id"]) for r in clean_out["rows"]]
+        assert out["orphans"] == []
+        assert rec.compute_score_summary(out["rows"]) == \
+            rec.compute_score_summary(clean_out["rows"])
+        assert rec.reconciliation_verdict(out["rows"])["passed"]
+
+    def test_out_of_order_ledger_rows_keep_attribution_and_means(self):
+        # 乱序落账：样本/作业/结果/投递/任务链按非到达顺序写入账本，对账
+        # 按身份键索引（非插入顺序），归属、均值与判定不变。
+        base = build_a1_baseline()
+        clean_out = rec.classify_events(base["events"], base["ledger"])
+        dirty_ledger = json.loads(json.dumps(base["ledger"]))
+        # 固定置换：事件行（样本/作业/结果/投递/任务链）整体逆序 + 交错
+        # 两轮（不引入随机性，保持可复现）。定义/启用量表属配置枚举，指标
+        # 列示顺序由其决定（canonical 顺序），不属于落账乱序范畴。
+        def scramble(rows):
+            return (rows[::-1] + rows)[::2] if rows else rows
+        for key in ("samples", "jobs", "results", "deliveries", "task_links"):
+            dirty_ledger[key] = scramble(dirty_ledger[key])
+
+        out = rec.classify_events(base["events"], dirty_ledger)
+        assert out["rows"] == clean_out["rows"]
+        assert out["orphans"] == clean_out["orphans"]
+        assert rec.compute_score_summary(out["rows"]) == \
+            rec.compute_score_summary(clean_out["rows"])
+        assert rec.reconciliation_verdict(out["rows"])["passed"]
+
+
+# =============================================================================
 # A2 准入计数归因
 # =============================================================================
 
@@ -1213,6 +1390,11 @@ class TestRunnerWiring:
             conn = sqlite3.connect(db)
             conn.execute("UPDATE evaluation_sample_identities"
                          " SET session_id = 'e2e-testrun1-c1'")
+            # 样本捕获时间对齐到当前时刻：AC14 轮次身份地板要求本轮样本
+            # 晚于回合开始（runner fake 的事件 start_ns 为真实墙钟），固定
+            # 的 2026-12-17 夹具刻度落后于运行时钟会被判为旧轮样本。
+            conn.execute("UPDATE evaluation_samples SET captured_at ="
+                         " strftime('%Y-%m-%dT%H:%M:%S+00:00','now')")
             conn.commit()
             conn.close()
         return db

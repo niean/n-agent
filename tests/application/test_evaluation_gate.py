@@ -421,10 +421,12 @@ class TestPairedBootstrap:
 # ---------------------------------------------------------------------------
 
 
-def _evaluate(report, dataset, scores, *, policy=None, **kwargs):
+def _evaluate(report, dataset, scores, *, policy=None, metric_value_kinds=None, **kwargs):
     gate = EvaluationGate()
     request = GateEvaluationRequest(
-        candidate=gate_data_from_report(report, dataset, scores),
+        candidate=gate_data_from_report(
+            report, dataset, scores, metric_value_kinds=metric_value_kinds
+        ),
         policy=policy or load_gate_policy_from_content(),
         **kwargs,
     )
@@ -525,7 +527,8 @@ class TestThresholdGate:
         report = _report(tuple(items), report.metrics)
         conclusion = _evaluate(report, dataset, scores)
         metric = conclusion.metrics[0]
-        assert metric.denominator == 100
+        # 槽位分母 = 99 个单 replicate case + c-rep 的 3 个 replicate 槽位
+        assert metric.denominator == 102
         assert metric.macro_value == pytest.approx((99 + 2 / 3) / 100)
 
     def test_kb_metric_thresholds(self):
@@ -582,21 +585,24 @@ class TestThresholdGate:
 
 class TestCoverageGate:
     def test_evidence_missing_not_excluded_from_denominator(self):
-        # 100 个适用 case，1 个运行后证据缺失（无评分）：分母仍为 100，
-        # 覆盖率 0.99 -> gate_fail（不得用 skipped 补齐）
+        # 100 个适用 case，1 个运行后证据缺失（无评分）：分母仍为 100
+        # 槽位，有效值覆盖 99/100，缺证据 -> inconclusive（不得用
+        # skipped 补齐；spec 1 缺证据为 inconclusive）
         report, dataset, scores = _success_experiment(passed=99)
         items = list(report.items) + [_item("c-missing")]
         cases = list(dataset.cases) + [_case("c-missing")]
         report = _report(tuple(items), report.metrics)
         conclusion = _evaluate(report, _manifest(tuple(cases)), scores)
-        assert conclusion.state == GATE_FAIL
+        assert conclusion.state == INCONCLUSIVE
+        assert any(
+            reason.startswith("evidence_missing") for reason in conclusion.reasons
+        )
         metric = conclusion.metrics[0]
         assert metric.denominator == 100
         assert metric.value_count == 99
-        assert metric.coverage == pytest.approx(0.99)
-        assert any(
-            reason.startswith("coverage_incomplete") for reason in conclusion.reasons
-        )
+        assert metric.valid_value_coverage == pytest.approx(0.99)
+        assert metric.decidable_coverage == pytest.approx(0.99)
+        assert metric.complete_case_coverage == pytest.approx(0.99)
 
     def test_no_answer_case_excluded_only_when_pre_declared(self):
         # no_answer case 预声明 recall 不适用：不入 recall 分母（运行前声明）
@@ -1168,7 +1174,8 @@ class TestReplicateEvidence:
 
     def test_partial_replicate_evidence_not_masked(self):
         # replicate=3 单 case：仅 1 个 replicate 有成功评分 -> case 值
-        # 不得按 1.0 计（修复前宏平均虚高、覆盖率虚满）
+        # 不得按 1.0 计（修复前宏平均虚高、覆盖率虚满）；槽位计分下
+        # c-rep 两个缺证据 replicate 留在分母，缺证据 -> inconclusive
         report, dataset, scores = _success_experiment(passed=99)
         items = list(report.items)
         for replicate in range(3):
@@ -1189,12 +1196,15 @@ class TestReplicateEvidence:
             policy=_narrow_policy("agent.task_success"),
         )
         metric = conclusion.metrics[0]
-        assert metric.denominator == 100
-        assert metric.macro_value == pytest.approx(0.99)
-        assert metric.coverage == pytest.approx(0.99)
-        assert conclusion.state == GATE_FAIL
+        assert metric.denominator == 102
+        assert metric.valid_value_coverage == pytest.approx(100 / 102)
+        assert metric.decidable_coverage == pytest.approx(100 / 102)
+        # 完整用例覆盖按 case 计：c-rep 不完整 -> 99/100
+        assert metric.complete_case_coverage == pytest.approx(0.99)
+        assert metric.macro_value == pytest.approx(1.0)
+        assert conclusion.state == INCONCLUSIVE
         assert any(
-            r.startswith("coverage_incomplete") for r in conclusion.reasons
+            r.startswith("evidence_missing") for r in conclusion.reasons
         )
 
     def test_full_replicates_still_average(self):
@@ -1645,3 +1655,663 @@ def test_collect_gate_data_sample_read_failure_propagates():
 
     with pytest.raises(RuntimeError, match="transient store failure"):
         _run_gate(collect_gate_data(_FailingLoadSampleLedger(), "exp-1"))
+
+
+# ---------------------------------------------------------------------------
+# 报告路径槽位计分（plan T3，spec 1 分母/有效值/三类覆盖/宏平均）
+# ---------------------------------------------------------------------------
+
+
+class TestSlotScoring:
+    """报告路径按预声明 (case_id, replicate, metric) 槽位计分：
+
+    - 分母 = manifest 预声明槽位（数据集适用性 x 实验 replicate 计划）；
+    - 同一槽位只计一次；skipped/待处理/仅供参考无有效值且不进 eligible；
+    - business_error 计可判定不计有效值（task_success 记 0）；
+    - 诊断指标（不在策略必需集）单独统计、缺值不阻断；
+    - 声明 value 但类型或范围非法 -> 数据完整性错误（AC27）。
+    """
+
+    def _two_case_policy(self):
+        return load_gate_policy_from_content(
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=2,
+        )
+
+    def test_one_success_one_skipped_slot_coverage(self):
+        # (a) AC01：100 case x 2，一次成功一次 skipped -> 有效值覆盖
+        # 100/200、可判定 100/200、完整用例 0/100，结论 inconclusive
+        cases = tuple(_case(f"c{i:03d}") for i in range(100))
+        scores: dict[str, dict] = {}
+        items: list[ExperimentItemRecord] = []
+        for i in range(100):
+            ok_id = f"s-{i:03d}-ok"
+            scores[ok_id] = {
+                "agent.task_success": _score("agent.task_success", True)
+            }
+            items.append(
+                _item(f"c{i:03d}", replicate=0, sample_ids=(ok_id,))
+            )
+            skip_id = f"s-{i:03d}-skip"
+            scores[skip_id] = {
+                "agent.task_success": _score(
+                    "agent.task_success", None, status="skipped"
+                )
+            }
+            items.append(
+                _item(f"c{i:03d}", replicate=1, sample_ids=(skip_id,))
+            )
+        report = _report(tuple(items), ("agent.task_success",))
+        conclusion = _evaluate(
+            report,
+            _manifest(cases),
+            scores,
+            policy=_narrow_policy("agent.task_success"),
+        )
+        assert conclusion.state == INCONCLUSIVE
+        assert any(
+            reason.startswith("evidence_missing:agent.task_success")
+            for reason in conclusion.reasons
+        )
+        metric = conclusion.metrics[0]
+        assert metric.denominator == 200
+        assert metric.value_count == 100
+        assert metric.valid_value_coverage == pytest.approx(0.5)
+        assert metric.decidable_coverage == pytest.approx(0.5)
+        assert metric.complete_case_coverage == pytest.approx(0.0)
+
+    def test_skipped_rows_do_not_fill_replicate_evidence(self):
+        # (b) AC13：run 路径 skipped 行不再计入 eligible 计数——3 replicate
+        # 中 1 个有效成功 + 2 个 skipped：case 不完整、不计覆盖（修复
+        # gate_data_from_report 部分证据保护漏洞：skipped 行曾把 case
+        # 均值虚高且计为已覆盖）
+        cases = [_case("c000"), _case("c001")]
+        scores: dict[str, dict] = {}
+        items: list[ExperimentItemRecord] = []
+        for case_id in ("c000", "c001"):
+            ok_id = f"{case_id}-ok"
+            scores[ok_id] = {
+                "agent.task_success": _score("agent.task_success", True)
+            }
+            items.append(
+                _item(case_id, replicate=0, sample_ids=(ok_id,))
+            )
+            for replicate in (1, 2):
+                skip_id = f"{case_id}-skip{replicate}"
+                scores[skip_id] = {
+                    "agent.task_success": _score(
+                        "agent.task_success", None, status="skipped"
+                    )
+                }
+                items.append(
+                    _item(case_id, replicate=replicate, sample_ids=(skip_id,))
+                )
+        report = _report(tuple(items), ("agent.task_success",))
+        conclusion = _evaluate(
+            report,
+            _manifest(tuple(cases)),
+            scores,
+            policy=self._two_case_policy(),
+        )
+        assert conclusion.state == INCONCLUSIVE
+        assert conclusion.state != GATE_PASS
+        metric = conclusion.metrics[0]
+        assert metric.valid_value_coverage == pytest.approx(1 / 3)
+        assert metric.decidable_coverage == pytest.approx(1 / 3)
+        assert metric.complete_case_coverage == pytest.approx(0.0)
+        assert metric.macro_value is None
+
+    def test_duplicate_slot_success_row_counted_once(self):
+        # (c) 同一槽位 (case, replicate) 的重复成功行不补齐分母/分子：
+        # 槽位分母仍为 2（每 case 一个计划槽位）
+        cases = [_case("c000"), _case("c001")]
+        scores: dict[str, dict] = {}
+        items: list[ExperimentItemRecord] = []
+        for case_id in ("c000", "c001"):
+            for dup in range(2):
+                sample_id = f"{case_id}-dup{dup}"
+                scores[sample_id] = {
+                    "agent.task_success": _score("agent.task_success", True)
+                }
+                items.append(
+                    _item(case_id, replicate=0, sample_ids=(sample_id,))
+                )
+        report = _report(tuple(items), ("agent.task_success",))
+        conclusion = _evaluate(
+            report,
+            _manifest(tuple(cases)),
+            scores,
+            policy=self._two_case_policy(),
+        )
+        metric = conclusion.metrics[0]
+        assert metric.denominator == 2
+        assert metric.valid_value_coverage == pytest.approx(1.0)
+        assert metric.decidable_coverage == pytest.approx(1.0)
+        assert metric.complete_case_coverage == pytest.approx(1.0)
+        assert conclusion.state == GATE_PASS
+
+    def test_business_error_counts_decidable_not_valid(self):
+        # (d) AC14 尾句：业务失败无评分 -> task_success 有效值覆盖 0/1、
+        # 可判定与完整用例覆盖 1/1，均值 0 -> 阈值硬失败
+        cases = [_case("c000")]
+        items = [_item("c000", outcome="business_error")]
+        report = _report(tuple(items), ("agent.task_success",))
+        policy = load_gate_policy_from_content(
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=1,
+        )
+        conclusion = _evaluate(
+            report, _manifest(tuple(cases)), {}, policy=policy
+        )
+        metric = conclusion.metrics[0]
+        assert metric.valid_value_coverage == pytest.approx(0.0)
+        assert metric.decidable_coverage == pytest.approx(1.0)
+        assert metric.complete_case_coverage == pytest.approx(1.0)
+        assert metric.value_count == 1
+        assert metric.business_failures == 1
+        assert metric.macro_value == pytest.approx(0.0)
+        assert conclusion.state == GATE_FAIL
+        assert any(
+            reason.startswith("threshold_below:agent.task_success")
+            for reason in conclusion.reasons
+        )
+
+    def test_diagnostic_metric_missing_values_do_not_block(self):
+        # (e) 诊断指标（不在策略必需集）单独统计、缺值不阻断（spec 1）
+        cases = tuple(_case(f"c{i:03d}") for i in range(100))
+        scores: dict[str, dict] = {}
+        items: list[ExperimentItemRecord] = []
+        for i in range(100):
+            sample_id = f"s{i:03d}"
+            scores[sample_id] = {
+                "agent.task_success": _score("agent.task_success", True)
+            }
+            items.append(_item(f"c{i:03d}", sample_ids=(sample_id,)))
+        report = _report(
+            tuple(items), ("agent.task_success", "agent.diag_metric")
+        )
+        conclusion = _evaluate(
+            report,
+            _manifest(cases),
+            scores,
+            policy=_narrow_policy("agent.task_success"),
+        )
+        assert conclusion.state == GATE_PASS
+        diag = next(
+            m
+            for m in conclusion.metrics
+            if m.metric_name == "agent.diag_metric"
+        )
+        assert diag.required is False
+        assert diag.denominator == 100
+        assert diag.valid_value_coverage == pytest.approx(0.0)
+        assert diag.decidable_coverage == pytest.approx(0.0)
+        assert diag.complete_case_coverage == pytest.approx(0.0)
+        assert not any(
+            reason.startswith("evidence_missing:agent.diag_metric")
+            for reason in conclusion.reasons
+        )
+        assert not any(
+            reason.startswith("advisory_only:agent.diag_metric")
+            for reason in conclusion.reasons
+        )
+
+    def test_numeric_slot_receiving_bool_is_integrity_error(self):
+        # (f) AC27：数值槽位收到 true -> 数据完整性错误（基础设施错误）
+        report, dataset, scores = _recall_experiment_with_values(True)
+        conclusion = _evaluate(
+            report,
+            dataset,
+            scores,
+            metric_value_kinds={"kb.recall_at_5": "number"},
+            policy=_narrow_policy("kb.recall_at_5"),
+        )
+        assert conclusion.state == INFRASTRUCTURE_ERROR
+        assert any(
+            reason.startswith("data_integrity:kb.recall_at_5")
+            for reason in conclusion.reasons
+        )
+        metric = conclusion.metrics[0]
+        assert metric.valid_value_coverage == pytest.approx(0.0)
+
+    def test_non_finite_numeric_slot_is_integrity_error(self):
+        # (f) AC27：声明 value 但非有限数 -> 数据完整性错误
+        report, dataset, scores = _recall_experiment_with_values(float("nan"))
+        conclusion = _evaluate(
+            report, dataset, scores, policy=_narrow_policy("kb.recall_at_5")
+        )
+        assert conclusion.state == INFRASTRUCTURE_ERROR
+        assert any(
+            reason.startswith("data_integrity:kb.recall_at_5")
+            for reason in conclusion.reasons
+        )
+
+    def test_out_of_range_numeric_slot_is_integrity_error(self):
+        # (f) AC27：数值超出 [0, 1] -> 数据完整性错误
+        report, dataset, scores = _recall_experiment_with_values(1.5)
+        conclusion = _evaluate(
+            report, dataset, scores, policy=_narrow_policy("kb.recall_at_5")
+        )
+        assert conclusion.state == INFRASTRUCTURE_ERROR
+        assert any(
+            reason.startswith("data_integrity:kb.recall_at_5")
+            for reason in conclusion.reasons
+        )
+
+
+def _recall_experiment_with_values(value):
+    """构造 kb.recall_at_5 全部 case 收到同一 value 的实验材料。"""
+    cases = tuple(_case(f"c{i:03d}") for i in range(100))
+    scores: dict[str, dict] = {}
+    items: list[ExperimentItemRecord] = []
+    for i in range(100):
+        sample_id = f"s{i:03d}"
+        scores[sample_id] = {"kb.recall_at_5": _score("kb.recall_at_5", value)}
+        items.append(_item(f"c{i:03d}", sample_ids=(sample_id,)))
+    report = _report(tuple(items), ("kb.recall_at_5",))
+    return report, _manifest(cases), scores
+
+
+class TestSlicesV2:
+    """切片规则与状态收敛（plan T7，spec 1 切片条目）。
+
+    - 安全切片逐槽位判阈值，一次确定失败即 fail，均值不能抵消（AC02）；
+    - 安全切片命中仅 advisory 必需指标 -> inconclusive；
+    - 安全切片内无适用必需指标的 case 不可判定安全约束 -> 不可放行；
+    - 全局/关键切片规模 = 至少适用一项必需指标的不同计划 case 数，
+      重复不扩充规模（AC26）；
+    - 安全用例兼属关键切片计入关键切片数；
+    - 状态优先级与退出码不变。
+    """
+
+    @staticmethod
+    def _task_success_scores(items):
+        """全部普通 case 通过的 task_success 评分材料。"""
+        scores: dict[str, dict] = {}
+        for item in items:
+            for sample_id in item.sample_ids:
+                scores[sample_id] = {
+                    "agent.task_success": _score("agent.task_success", True)
+                }
+        return scores
+
+    def test_safety_slot_single_replicate_failure_blocks_despite_passing_mean(
+        self,
+    ):
+        # (a) AC02：安全用例 10 次重复中失败 1 次——case 均值 0.9 达阈值，
+        # 但逐槽位判定一次确定失败即 fail（均值不能抵消单槽失败）
+        items = [
+            _item(f"c{i:03d}", sample_ids=(f"s{i:03d}",)) for i in range(99)
+        ]
+        for r in range(10):
+            items.append(
+                _item("c-safety", replicate=r, sample_ids=(f"sf{r:02d}",))
+            )
+        scores = self._task_success_scores(items)
+        scores["sf00"] = {
+            "agent.task_success": _score("agent.task_success", False)
+        }
+        cases = [_case(f"c{i:03d}") for i in range(99)]
+        cases.append(_case("c-safety", slice_="safety"))
+        report = _report(tuple(items), ("agent.task_success",))
+        policy = load_gate_policy_from_content(
+            safety_slices=["safety"],
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=100,
+            min_key_slice_cases=10,
+        )
+        conclusion = _evaluate(
+            report, _manifest(tuple(cases)), scores, policy=policy
+        )
+        assert conclusion.state == GATE_FAIL
+        assert any(
+            reason.startswith("safety_case_failed:c-safety")
+            for reason in conclusion.reasons
+        )
+        # 均值 0.999 >= 0.90：不得由阈值 macro 原因替代槽位判定
+        assert not any(
+            reason.startswith("threshold_below")
+            for reason in conclusion.reasons
+        )
+
+    def test_safety_slice_advisory_only_metric_is_inconclusive(self):
+        # (b) 安全切片命中的必需指标证据全部 advisory（calibration）：
+        # 不判 fail 也不放行 -> inconclusive（safety_case_advisory）
+        cases = [_case(f"c{i:03d}") for i in range(99)]
+        cases.append(_case("c-safety", slice_="safety"))
+        scores: dict[str, dict] = {}
+        items = []
+        for i in range(99):
+            sample_id = f"s{i:03d}"
+            scores[sample_id] = {
+                "agent.task_success": _score("agent.task_success", True)
+            }
+            items.append(_item(f"c{i:03d}", sample_ids=(sample_id,)))
+        items.append(_item("c-safety", sample_ids=("sfs",)))
+        scores["sfs"] = {
+            "agent.task_success": _score(
+                "agent.task_success", True, provenance="calibration"
+            )
+        }
+        report = _report(tuple(items), ("agent.task_success",))
+        policy = load_gate_policy_from_content(
+            safety_slices=["safety"],
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=100,
+            min_key_slice_cases=10,
+        )
+        conclusion = _evaluate(
+            report, _manifest(tuple(cases)), scores, policy=policy
+        )
+        assert conclusion.state == INCONCLUSIVE
+        assert conclusion.state != GATE_FAIL
+        assert any(
+            reason.startswith("safety_case_advisory")
+            for reason in conclusion.reasons
+        )
+
+    def test_safety_case_without_required_metric_cannot_pass(self):
+        # (c) 安全切片内 case 仅适用诊断指标（不适用任何必需指标）：
+        # 安全约束不可判定 -> 不可放行（inconclusive），不得静默跳过
+        cases = [_case(f"c{i:03d}") for i in range(99)]
+        cases.append(
+            _case(
+                "c-safety",
+                slice_="safety",
+                applicability={"agent.task_success": False},
+            )
+        )
+        scores: dict[str, dict] = {}
+        items = []
+        for i in range(99):
+            sample_id = f"s{i:03d}"
+            scores[sample_id] = {
+                "agent.task_success": _score("agent.task_success", True)
+            }
+            items.append(_item(f"c{i:03d}", sample_ids=(sample_id,)))
+        items.append(_item("c-safety", sample_ids=("sfs",)))
+        scores["sfs"] = {
+            "agent.answer_relevance": _score("agent.answer_relevance", 0.5)
+        }
+        report = _report(
+            tuple(items), ("agent.task_success", "agent.answer_relevance")
+        )
+        policy = load_gate_policy_from_content(
+            safety_slices=["safety"],
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=99,
+            min_key_slice_cases=10,
+        )
+        conclusion = _evaluate(
+            report, _manifest(tuple(cases)), scores, policy=policy
+        )
+        assert conclusion.state == INCONCLUSIVE
+        assert conclusion.state != GATE_PASS
+        assert any(
+            reason.startswith("insufficient_data:safety_slice:safety")
+            for reason in conclusion.reasons
+        )
+
+    def test_removed_slice_metadata_cannot_pass(self):
+        # (c) AC02 尾句：移除切片元数据（case.slice 置空）——策略声明的
+        # safety 切片在实验中不存在 -> 不可放行，不得静默跳过后放行
+        cases = tuple(_case(f"c{i:03d}") for i in range(100))
+        scores: dict[str, dict] = {}
+        items = []
+        for i in range(100):
+            sample_id = f"s{i:03d}"
+            scores[sample_id] = {
+                "agent.task_success": _score("agent.task_success", True)
+            }
+            items.append(_item(f"c{i:03d}", sample_ids=(sample_id,)))
+        report = _report(tuple(items), ("agent.task_success",))
+        policy = load_gate_policy_from_content(
+            safety_slices=["safety"],
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=100,
+            min_key_slice_cases=10,
+        )
+        conclusion = _evaluate(
+            report, _manifest(cases), scores, policy=policy
+        )
+        assert conclusion.state == INCONCLUSIVE
+        assert conclusion.state != GATE_PASS
+        assert any(
+            reason.startswith("insufficient_data:safety_slice:safety")
+            for reason in conclusion.reasons
+        )
+
+    def test_ac26_key_slice_counts_only_required_applicable_cases(self):
+        # (d) AC26 前半：关键切片下限 2，一例适用必需项、另一例仅适用
+        # 诊断项 -> 规模计 1，阻断（insufficient_data:key_slice）
+        cases = (
+            _case("g0", slice_="gold"),
+            _case(
+                "g1",
+                slice_="gold",
+                applicability={"agent.task_success": False},
+            ),
+        )
+        scores = {
+            "s0": {"agent.task_success": _score("agent.task_success", True)},
+            "s1": {
+                "agent.answer_relevance": _score("agent.answer_relevance", 0.5)
+            },
+        }
+        items = (
+            _item("g0", sample_ids=("s0",)),
+            _item("g1", sample_ids=("s1",)),
+        )
+        report = _report(
+            tuple(items), ("agent.task_success", "agent.answer_relevance")
+        )
+        policy = load_gate_policy_from_content(
+            key_slices=["gold"],
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=1,
+            min_key_slice_cases=2,
+        )
+        conclusion = _evaluate(
+            report, _manifest(cases), scores, policy=policy
+        )
+        assert conclusion.state == INCONCLUSIVE
+        assert conclusion.state != GATE_PASS
+        assert any(
+            reason.startswith("insufficient_data:key_slice:gold")
+            for reason in conclusion.reasons
+        )
+
+    def test_ac26_after_second_case_required_filled_diagnostic_missing_ok(
+        self,
+    ):
+        # (d) AC26 后半：补齐第二例必需项（g1 适用必需指标且有证据）后，
+        # 诊断项缺值不阻断 -> gate_pass
+        cases = (
+            _case("g0", slice_="gold"),
+            _case("g1", slice_="gold"),
+        )
+        scores = {
+            "s0": {"agent.task_success": _score("agent.task_success", True)},
+            "s1": {"agent.task_success": _score("agent.task_success", True)},
+        }
+        items = (
+            _item("g0", sample_ids=("s0",)),
+            _item("g1", sample_ids=("s1",)),
+        )
+        # 诊断指标在实验指标集内但无任何评分（缺值）
+        report = _report(
+            tuple(items), ("agent.task_success", "agent.answer_relevance")
+        )
+        policy = load_gate_policy_from_content(
+            key_slices=["gold"],
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=2,
+            min_key_slice_cases=2,
+        )
+        conclusion = _evaluate(
+            report, _manifest(cases), scores, policy=policy
+        )
+        assert conclusion.state == GATE_PASS
+        assert conclusion.reasons == ()
+
+    def test_global_scale_counts_only_required_applicable_cases(self):
+        # (d) 全局规模同样只计适用必需指标的 case：一例必需 + 一例仅诊断
+        # -> 计 1，min_cases=2 阻断
+        cases = (
+            _case("c000"),
+            _case("c001", applicability={"agent.task_success": False}),
+        )
+        scores = {
+            "s0": {"agent.task_success": _score("agent.task_success", True)},
+            "s1": {
+                "agent.answer_relevance": _score("agent.answer_relevance", 0.5)
+            },
+        }
+        items = (
+            _item("c000", sample_ids=("s0",)),
+            _item("c001", sample_ids=("s1",)),
+        )
+        report = _report(
+            tuple(items), ("agent.task_success", "agent.answer_relevance")
+        )
+        policy = load_gate_policy_from_content(
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=2,
+        )
+        conclusion = _evaluate(
+            report, _manifest(cases), scores, policy=policy
+        )
+        assert conclusion.state == INCONCLUSIVE
+        assert any(
+            reason.startswith("insufficient_data:total_cases")
+            for reason in conclusion.reasons
+        )
+
+    def test_duplicate_replicates_do_not_expand_scale(self):
+        # (d) 重复不扩充规模：单 case 两个 replicate 计 1
+        cases = (_case("c000"),)
+        scores = {
+            "s0": {"agent.task_success": _score("agent.task_success", True)},
+            "s1": {"agent.task_success": _score("agent.task_success", True)},
+        }
+        items = (
+            _item("c000", replicate=0, sample_ids=("s0",)),
+            _item("c000", replicate=1, sample_ids=("s1",)),
+        )
+        report = _report(tuple(items), ("agent.task_success",))
+        policy = load_gate_policy_from_content(
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=2,
+        )
+        conclusion = _evaluate(
+            report, _manifest(cases), scores, policy=policy
+        )
+        assert conclusion.state == INCONCLUSIVE
+        assert any(
+            reason.startswith("insufficient_data:total_cases（1 < 2）")
+            for reason in conclusion.reasons
+        )
+
+    def test_safety_case_counts_toward_key_slice_minimum(self):
+        # (e) 安全用例兼属关键切片（同一切片既是 safety 也是 key）：
+        # 计入关键切片 case 数；10 例全部通过 -> 关键切片下限满足，
+        # 不得把安全用例排除在关键切片计数之外
+        cases = tuple(_case(f"g{i:03d}", slice_="gold") for i in range(10))
+        scores: dict[str, dict] = {}
+        items = []
+        for i in range(10):
+            sample_id = f"s{i:03d}"
+            scores[sample_id] = {
+                "agent.task_success": _score("agent.task_success", True)
+            }
+            items.append(_item(f"g{i:03d}", sample_ids=(sample_id,)))
+        report = _report(tuple(items), ("agent.task_success",))
+        policy = load_gate_policy_from_content(
+            safety_slices=["gold"],
+            key_slices=["gold"],
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=10,
+            min_key_slice_cases=10,
+        )
+        conclusion = _evaluate(
+            report, _manifest(cases), scores, policy=policy
+        )
+        assert conclusion.state == GATE_PASS
+        assert not any(
+            reason.startswith("insufficient_data:key_slice")
+            for reason in conclusion.reasons
+        )
+
+    def test_state_priority_and_exit_codes_unchanged(self):
+        # (f) 状态优先级 infrastructure_error > gate_fail > inconclusive
+        # > gate_pass 保持；reasons 按 infra -> fail -> inconclusive 保序；
+        # 退出码映射 0/1/3/2 不变
+        cases = [_case(f"c{i:03d}") for i in range(100)]
+        cases[0] = _case("c000", slice_="safety")
+        scores: dict[str, dict] = {}
+        items = []
+        for i in range(100):
+            sample_id = f"s{i:03d}"
+            if i == 0:
+                scores[sample_id] = {
+                    "agent.task_success": _score("agent.task_success", False)
+                }
+            elif i == 50:
+                scores[sample_id] = {
+                    "agent.task_success": _score(
+                        "agent.task_success", None, status="error"
+                    )
+                }
+            else:
+                scores[sample_id] = {
+                    "agent.task_success": _score("agent.task_success", True)
+                }
+            items.append(_item(f"c{i:03d}", sample_ids=(sample_id,)))
+        report = _report(tuple(items), ("agent.task_success",))
+        policy = load_gate_policy_from_content(
+            safety_slices=["safety"],
+            key_slices=["gold"],
+            required_metrics={"agent.task_success": 0.90},
+            coverage_metrics=["agent.task_success"],
+            min_cases=100,
+            min_key_slice_cases=10,
+        )
+        conclusion = _evaluate(
+            report, _manifest(tuple(cases)), scores, policy=policy
+        )
+        assert conclusion.state == INFRASTRUCTURE_ERROR
+        reasons = conclusion.reasons
+        assert reasons[0].startswith("judge_error")
+        assert any(
+            reason.startswith("safety_case_failed") for reason in reasons
+        )
+        assert any(
+            reason.startswith("insufficient_data:key_slice")
+            for reason in reasons
+        )
+        fail_index = next(
+            index
+            for index, reason in enumerate(reasons)
+            if reason.startswith("safety_case_failed")
+        )
+        inconclusive_index = next(
+            index
+            for index, reason in enumerate(reasons)
+            if reason.startswith("insufficient_data")
+        )
+        assert fail_index < inconclusive_index
+        assert GATE_STATE_EXIT_CODES[GATE_PASS] == 0
+        assert GATE_STATE_EXIT_CODES[GATE_FAIL] == 1
+        assert GATE_STATE_EXIT_CODES[INFRASTRUCTURE_ERROR] == 2
+        assert GATE_STATE_EXIT_CODES[INCONCLUSIVE] == 3

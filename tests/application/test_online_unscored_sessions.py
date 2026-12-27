@@ -249,7 +249,7 @@ async def test_online_unscored_sessions_fixture_scores_match_expected(tmp_path):
     assert "task-worker-run" not in runs
     for row in run_page["items"]:
         assert "snapshot_ref" not in row
-        assert set(row["composite"]) == {"status", "value", "components"}
+        assert set(row["composite"]) == {"status", "value", "components", "revision"}
         for component in row["composite"]["components"]:
             assert set(component) == {"metric_name", "weight", "status", "value", "reason"}
 
@@ -258,6 +258,7 @@ async def test_online_unscored_sessions_fixture_scores_match_expected(tmp_path):
     assert filtered["total_count"] == 1
     assert filtered["items"][0]["composite"] == {
         "status": "value", "value": .625, "scored_runs": 1, "total_runs": 2,
+        "revision": "online-evidence-v1.1",
     }
     filtered_runs = await service.list_run_scores_page(session_id="browser-login")
     assert {row["run_id"] for row in filtered_runs["items"]} == {"d377a4f1", "f008732f"}
@@ -328,6 +329,10 @@ async def test_verified_receipt_from_capture_to_online_scores(tmp_path):
 
     service = EvaluationScoreService(store, _StoreEvaluations(store), load_snapshot=snapshot,
                                      list_session_runs=registry)
+    # v1.1（新采集默认修订）：受理轮缺少受理正向事实（T6 才接实际读取）
+    # → 疑似受理缺归属为 insufficient，不能仅靠工具得分；回执不作为一次
+    # 交付参与均值，会话无其他可计分运行时无数值
     result = (await service.list_session_scores_page())["items"][0]["composite"]
-    assert result == {"status": "value", "value": 1, "scored_runs": 1, "total_runs": 2,
+    assert result == {"status": "unscored", "value": None, "scored_runs": 0,
+                      "total_runs": 2, "revision": "online-evidence-v1.1",
                       "notices": ["task_request"]}

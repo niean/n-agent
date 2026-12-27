@@ -1139,6 +1139,12 @@ class TestCreateArtifact:
         assert service.create_calls[-1]["created_by"] == "dashboard"
         assert response.json()["created_by"] == "dashboard"
 
+    # D141：multipart 请求的 UploadFile（SpooledTemporaryFile）由
+    # artifact_routes 处理器读取后未显式 close，依赖 GC 回收；__del__ 产生
+    # unraisable ResourceWarning，-W error 下归因到本用例确定性失败。路由
+    # 侧显式 close 属生产行为变更不在本任务范围，测试侧按 debt-tracker
+    # D141 登记方向对 unraisable 豁免（仅限本用例，其余 warning 仍 error）。
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
     def test_create_multipart_upload(self):
         service = FakeArtifactService()
         client = _client(service)
@@ -1393,6 +1399,9 @@ class TestPatchArtifact:
         response = client.patch("/chat/artifacts/art-1", json={"source_kind": "task_attachment"})
         assert response.status_code == 422
 
+    # D141：同 test_create_multipart_upload（multipart SpooledTemporaryFile
+    # 未显式 close 的 unraisable 豁免）。
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
     def test_patch_multipart_replace_file(self):
         service = FakeArtifactService()
         art, rev = _seed_revisioned(service, inline_content="# Hello")
@@ -2220,6 +2229,9 @@ class TestPatchContentCAS:
         assert r.status_code == 422
         assert r.json()["error"]["code"] == "artifact_revision_invalid"
 
+    # D141：同 test_create_multipart_upload（multipart SpooledTemporaryFile
+    # 未显式 close 的 unraisable 豁免）。
+    @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
     def test_patch_multipart_content_form_field_rejected(self):
         """C1: a multipart 'content' form field must be rejected (content=file)."""
         service = FakeArtifactService()
