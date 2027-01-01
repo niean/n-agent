@@ -982,3 +982,37 @@ class TestReplayFormalGateSingleton:
         assert content["min_cases"] == 1
         assert content["min_paired_cases"] == 1
         assert content["non_inferiority_margin"] == 0.0
+
+
+async def test_authorized_worker_redelivery_restores_slot(tmp_path):
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+    fixture = gfx.build_gate_smoke_fixture(case_count=1, policy_overrides={
+        "min_cases": 1, "min_paired_cases": 1, "safety_slices": []})
+    service = EvaluationService(store, enabled=True)
+    await gfx._ensure_metric_definition(store, gfx.METRIC)
+    evidence = LocalEvidenceStore(tmp_path / "snapshots", store)
+    runner = gfx.EvaluationExperimentRunner(
+        service=service, ledger=store, target_runner=gfx._SideEffectTargetRunner(),
+        evidence=evidence, experiment_root_scope=gfx._root_scope_factory())
+    report = await runner.execute(gfx.ExecuteExperimentRequest(
+        dataset=gfx.load_fixture_dataset(fixture), name="rerun", target_config={},
+        evaluator_set=((gfx.METRIC, "v1"),)))
+    worker = gfx.EvaluationWorker(store, evaluator=gfx._UnusedEvaluator(), evidence_store=evidence)
+    await worker.process(await worker.claim())
+    key = (report.experiment_id, "case-0000", 0, gfx.METRIC)
+    before = await store.get_gate_slot_state(*key)
+    assert before and before["current_result_ref"]
+    first = await service.authorize_slot_rerun(*key, 0, "request-1")
+    again = await service.authorize_slot_rerun(*key, 0, "request-1")
+    assert again["idempotent"] and first["job_id"] == again["job_id"]
+    assert (await store.get_gate_slot_state(*key))["current_result_ref"] is None
+    job = await worker.claim()
+    assert job["job_id"] == first["job_id"]
+    assert job["sample_id"] == report.items[0].sample_ids[0]
+    await worker.process(job)
+    assert await worker.claim() is None
+    current = (await store.get_gate_slot_state(*key))["current_result_ref"]
+    assert current and current != before["current_result_ref"]
+    assert (await store.load_result(current))["job_id"] == job["job_id"]
+    policy = gate_policy_from_content(fixture["policy_content"])
+    assert (await gfx.evaluate_experiment_gate(store, key[0], policy))["state"] == GATE_PASS

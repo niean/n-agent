@@ -230,3 +230,34 @@ def test_run_footer_count_does_not_swallow_sql_errors_when_tool_calls_exists(tmp
         registry.get("run-a")
     with pytest.raises(sqlite3.OperationalError):
         registry.list_for_session("a")
+
+
+def test_resolve_execution_run_maps_task_run_id_and_passthrough_ids(tmp_path):
+    """任务域 run_id -> 真实执行 agent_run 解析端口（评估终态采集）。
+
+    已注册 agent_runs.id 直查原样返回；整数任务域 ID 按 task_run_id 反查
+    最新一条（重试取新）；非整数且非已注册 id 与未命中一律返回 None，
+    不构造假 ID。"""
+    path = tmp_path / "sessions.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, source TEXT NOT NULL, external_memory_enabled_json TEXT)")
+        conn.execute("INSERT INTO sessions VALUES ('a','t','2026-01-01','2026-01-01','api',NULL)")
+        conn.execute(
+            "CREATE TABLE task_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO task_runs (id, task_id, created_at) VALUES (7, 't1', '2026-01-01')")
+    registry = SQLiteAgentRunRegistry(path)
+    registry.register(run_id="run-dialogue", session_id="a", source="dashboard", execution_kind="dialogue",
+                      process_id="process", owner_token="owner", lease_seconds=60)
+    registry.register(run_id="task-run-old", session_id="a", source="task", execution_kind="task_worker",
+                      process_id="process", owner_token="owner", lease_seconds=60, task_run_id=7)
+    registry.register(run_id="task-run-new", session_id="a", source="task", execution_kind="task_worker",
+                      process_id="process", owner_token="owner", lease_seconds=60, task_run_id=7)
+    # 已注册 agent_runs.id 直查（幂等，含非任务域 id）
+    assert registry.resolve_execution_run("run-dialogue") == "run-dialogue"
+    assert registry.resolve_execution_run("task-run-new") == "task-run-new"
+    # 整数任务域 ID 按 task_run_id 反查最新一条
+    assert registry.resolve_execution_run("7") == "task-run-new"
+    # 未命中（无对应 task_run）与非整数未知 id 返回 None
+    assert registry.resolve_execution_run("999") is None
+    assert registry.resolve_execution_run("no-such-run") is None

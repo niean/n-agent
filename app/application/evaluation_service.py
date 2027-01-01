@@ -354,6 +354,7 @@ class EvaluationLedgerStore(Protocol):
         auth_request_id: str,
         *,
         rerun_limit: int,
+        enqueue: bool = False,
     ) -> Mapping[str, Any]:
         """授权冲突槽位重跑（plan T5）：条件 UPDATE 原子递增修订号与
         重跑次数。见 SQLiteEvaluationStore.authorize_slot_rerun。"""
@@ -2119,6 +2120,7 @@ class EvaluationService:
             int(expected_revision),
             auth_request_id,
             rerun_limit=self._slot_rerun_limit,
+            enqueue=True,
         )
 
     # ------------------------------------------------------------------

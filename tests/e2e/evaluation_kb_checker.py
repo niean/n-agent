@@ -720,7 +720,7 @@ def build_physical_mapping(
             continue
         revisions.add(entry["corpus_revision"])
         by_content.setdefault(
-            (entry["document_revision"], content_digest(entry["text"])), []).append(entry)
+            (entry.get("source_revision", entry["document_revision"]), content_digest(entry["text"])), []).append(entry)
     if len(revisions) > 1:
         reasons.append(f"物理片段清单 corpus_revision 不一致: {sorted(revisions)}")
 
@@ -919,7 +919,9 @@ async def import_isolated_index(
             reasons.append(f"清单条目缺少文本: {identity.chunk_id!r}")
             continue
         entry_revisions.add(identity.corpus_revision)
-        key = (identity.document_revision, content_digest(text))
+        if "source_revision" in entry and identity.document_revision != content_digest(text):
+            reasons.append("物理文档版本与正文摘要不符")
+        key = (entry.get("source_revision", identity.document_revision), content_digest(text))
         seen_keys[key] = seen_keys.get(key, 0) + 1
         if key not in expected_chunks:
             reasons.append(
@@ -927,6 +929,7 @@ async def import_isolated_index(
                 f"document_revision={identity.document_revision!r} chunk_id={identity.chunk_id!r}")
         canonical_entries.append({
             "corpus_revision": identity.corpus_revision,
+            **({"source_revision": entry["source_revision"]} if "source_revision" in entry else {}),
             "document_revision": identity.document_revision,
             "chunk_id": identity.chunk_id,
             "text": text,
@@ -1029,6 +1032,14 @@ def verify_captured_requests(
             case_reasons.append(f"{case_id}: 实际 query 与清单不一致: {request.get('query')!r}")
         if request.get("top_k") != want["top_k"] or request.get("top_k") != TOP_K:
             case_reasons.append(f"{case_id}: top_k 与清单不一致（必须 top_k=5）: {request.get('top_k')!r}")
+        context = response.get("evaluation_context")
+        if isinstance(context, Mapping):
+            wire = request.get("filters") or {}
+            if context.get("routed_index_id") != index_id or set(wire) != {"index_id", "tags"}:
+                case_reasons.append(f"{case_id}: 索引路由或过滤结构不符")
+            request = {**request, "filters": wire.get("tags"), "index_id": wire.get("index_id")}
+            response = {**response, "retrieval_id": context.get("retrieval_id"),
+                        "corpus_revision": context.get("corpus_revision")}
         if request.get("filters") != want["filters"]:
             case_reasons.append(
                 f"{case_id}: filters 与清单不一致（丢过滤即使恰好返回空集也无效）: "
@@ -1074,6 +1085,18 @@ def verify_captured_requests(
 # ---------------------------------------------------------------------------
 
 
+def map_imported_chunks(manifest, corpus_obj, isolation):
+    source_chunks = []
+    for doc in corpus_obj["documents"]:
+        for chunk in doc.get("chunks") or ():
+            source_chunks.append({"document_id": doc.get("document_id"),
+                                  "document_revision": doc.get("document_revision"),
+                                  "chunk_id": chunk.get("chunk_id"), "text": chunk.get("text")})
+    annotated = [(qrel["document_revision"], qrel["chunk_id"])
+                 for case in manifest["cases"] for qrel in case.get("qrels") or []]
+    return build_physical_mapping(source_chunks, isolation["inventory"], annotated)
+
+
 async def run_kb_check(
     dataset_dir: str | Path,
     *,
@@ -1108,15 +1131,7 @@ async def run_kb_check(
                 "stages": {"precheck": precheck,
                            "isolation": {k: v for k, v in isolation.items() if k != "inventory"}}}
 
-    source_chunks = []
-    for doc in corpus_obj["documents"]:
-        for chunk in doc.get("chunks") or ():
-            source_chunks.append({"document_id": doc.get("document_id"),
-                                  "document_revision": doc.get("document_revision"),
-                                  "chunk_id": chunk.get("chunk_id"), "text": chunk.get("text")})
-    annotated = [(qrel["document_revision"], qrel["chunk_id"])
-                 for case in manifest["cases"] for qrel in case.get("qrels") or []]
-    mapping = build_physical_mapping(source_chunks, isolation["inventory"], annotated)
+    mapping = map_imported_chunks(manifest, corpus_obj, isolation)
     if mapping["verdict"] != "pass":
         return {"verdict": "blocked", "stage": "mapping", "reasons": mapping["reasons"],
                 "stages": {"precheck": precheck,

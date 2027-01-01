@@ -255,6 +255,28 @@ class SQLiteAgentRunRegistry:
             rows = [dict(row) for row in conn.execute("SELECT * FROM agent_runs WHERE session_id=? ORDER BY created_at,id", (session_id,))]
             return self._project_with_tool_call_counts(conn, session_id, rows)
 
+    def resolve_execution_run(self, value: str) -> str | None:
+        """任务域 run_id -> 真实执行 agent_run（评估终态采集解析端口）。
+
+        value 已是 agent_runs.id 时原样返回（幂等直查）；否则按
+        task_run_id 反查最近一条（整数任务域 ID），无匹配返回 None。
+        不构造假 ID；同任务域 run 多次执行（重试）取最新一条。
+        """
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM agent_runs WHERE id=?", (value,)
+            ).fetchone()
+            if row is not None:
+                return row["id"]
+            if not value.isdigit():
+                return None
+            row = conn.execute(
+                "SELECT id FROM agent_runs WHERE task_run_id=? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (int(value),),
+            ).fetchone()
+            return row["id"] if row is not None else None
+
     def add_trace_link(self, biz_type: str, biz_id: str, trace_id: str) -> None:
         if biz_type not in _BUSINESS_TABLES or not re.fullmatch(r"[0-9a-fA-F]{32}", trace_id) or int(trace_id, 16) == 0:
             raise ValueError("trace_link_invalid_identity")

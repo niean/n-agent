@@ -1213,6 +1213,96 @@ def test_container_handover_after_rebase_blocks_restore(tmp_path):
     assert [d["field"] for d in leftover["drift"]] == ["container_ids"]
 
 
+# 评估套件受控恢复重建驱动：文件名取自 environment.sh 不重启的入口名单，
+# 按修复后 evaluation_e2e.sh cleanup 的序列回放——write-lock 复核、本轮
+# 受控恢复重建（force-recreate 换新实例 ID）、rebuild-allowed 封口重
+# derive 基线；cleanup 复核漂移即停写（不重建、不重 derive），父入口
+# EXIT write-lock 复核随新基线放行，外部易手仍拒绝恢复。
+RESTORE_REBASE_DRIVER = """#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "$0")/environment.sh"
+e2e_isolation_preflight
+e2e_environment default "$0" "$@"
+if [ -n "${DOCKER_STUB_ID_HANDOVER:-}" ]; then : > "$DOCKER_STUB_ID_HANDOVER"; fi
+if ! e2e_isolation_verify "$N_AGENT_E2E_ISOLATION_MANIFEST" \\
+    "${N_AGENT_E2E_ISOLATION_MANIFEST%/*}/isolation-cleanup-reverify.json"; then
+  echo "cleanup verify drift" >&2
+  exit 2
+fi
+if [ -n "${DOCKER_STUB_ID_FLIP:-}" ]; then : > "$DOCKER_STUB_ID_FLIP"; fi
+(cd "$(dirname "$0")/../../docker" && docker compose up -d --force-recreate \\
+  --no-deps --wait n-agent) || { echo "restore recreate failed" >&2; exit 1; }
+if ! e2e_isolation_verify "$N_AGENT_E2E_ISOLATION_MANIFEST" \\
+    "${N_AGENT_E2E_ISOLATION_MANIFEST%/*}/isolation-restore-reverify.json"; then
+  echo "restore rebase failed" >&2
+  exit 2
+fi
+"""
+
+
+def test_suite_restore_rebuild_rebases_baseline(tmp_path):
+    """基线交接（正常重建）：套件受控恢复重建后 rebuild-allowed 封口重
+    derive 基线，父入口 EXIT write-lock 复核随新基线放行，恢复重建照常
+    执行（回归 20261230-224507 报告判定 PASS 但入口退出 1）。"""
+    sandbox = WiringSandbox(tmp_path)
+    sandbox.write_script("conversations.sh", RESTORE_REBASE_DRIVER)
+    status_file = sandbox.tmp / "restore-status"
+    env = sandbox.env(containers=[[WIRING_CONTAINER, 8201]], extra={
+        "DOCKER_STUB_ID_FLIP": str(sandbox.tmp / "id-flip"),
+        "DOCKER_STUB_CONTAINER_ID_FLIPPED": "stub-cid-rebuilt",
+        "N_AGENT_E2E_RESTORE_STATUS_FILE": str(status_file),
+    })
+    result = sandbox.run("conversations.sh", env=env)
+    assert result.returncode == 0, result.stderr
+    assert status_file.read_text("utf-8") == "PASS\n"
+    report_dir = sandbox.manifests()[0][0]
+    restore_reverify = json.loads(
+        (report_dir / "isolation-restore-reverify.json").read_text("utf-8"))
+    assert restore_reverify["matched"] is True
+    assert restore_reverify["conclusion"] == iso.ISOLATED
+    assert [e["field"] for e in restore_reverify["rebuild_evidence"]] == \
+        ["container_ids"]
+    assert restore_reverify["rebuild_evidence"][0]["after"] == \
+        ["stub-cid-rebuilt"]
+    baseline = json.loads(
+        (report_dir / "isolation-restart-baseline.json").read_text("utf-8"))
+    assert baseline["container_ids"] == ["stub-cid-rebuilt"]
+    leftover = json.loads(
+        (report_dir / "isolation-leftover.json").read_text("utf-8"))
+    assert leftover["matched"] is True
+    ups = [r for r in sandbox.records()
+           if r.get("docker") and r["docker"][:2] == ["compose", "up"]]
+    assert len(ups) == 2, "套件恢复重建与父入口 EXIT 恢复重建各执行一次"
+    assert {r["cpn"] for r in ups} == {WIRING_DEDICATED}
+
+
+def test_external_handover_before_cleanup_blocks_rebase(tmp_path):
+    """基线交接（外部漂移）：cleanup 复核前实例已易手时，write-lock 复核
+    漂移即停写——不执行恢复重建、不重 derive 基线（isolation-restore-
+    reverify 与基线文件不存在），父入口 EXIT 复核同样拒绝恢复。"""
+    sandbox = WiringSandbox(tmp_path)
+    sandbox.write_script("conversations.sh", RESTORE_REBASE_DRIVER)
+    status_file = sandbox.tmp / "restore-status"
+    env = sandbox.env(containers=[[WIRING_CONTAINER, 8201]], extra={
+        "DOCKER_STUB_ID_HANDOVER": str(sandbox.tmp / "id-handover"),
+        "DOCKER_STUB_CONTAINER_ID_HANDOVER": "stub-cid-intruder",
+        "N_AGENT_E2E_RESTORE_STATUS_FILE": str(status_file),
+    })
+    result = sandbox.run("conversations.sh", env=env)
+    assert result.returncode != 0
+    assert status_file.read_text("utf-8") == "FAIL\n"
+    report_dir = sandbox.manifests()[0][0]
+    assert not (report_dir / "isolation-restore-reverify.json").exists()
+    assert not (report_dir / "isolation-restart-baseline.json").exists()
+    leftover = json.loads(
+        (report_dir / "isolation-leftover.json").read_text("utf-8"))
+    assert leftover["matched"] is False
+    assert leftover["conclusion"] == iso.REVERIFY_REQUIRED
+    assert [d["field"] for d in leftover["drift"]] == ["container_ids"]
+    assert docker_write_indices(sandbox.records()) == [], \
+        "外部易手后禁止任何恢复重建"
+
+
 def test_owned_shared_conflict_ack_wiring(tmp_path):
     """T22 owned∩shared 冲突接线：写轮次未确认 guard 写前阻断（退出码 2），
     N_AGENT_E2E_OWNED_CONFLICT_ACK=1 后放行且清单留痕。"""
@@ -2066,3 +2156,27 @@ def segment_case(suite, *, status):
                 "attempt": 1, "status": record_status, "reason": reason,
                 "target": {}} for item in items]
     return items, records
+
+
+def test_restore_rejects_handover_between_verify_and_guard(tmp_path):
+    baseline = tmp_path / "isolation-restart-baseline.json"
+    original = {"container_ids": ["original"]}
+    baseline.write_text(json.dumps(original))
+    script = """
+source "$1"
+e2e_isolation_run() {
+    if [ "$1" = verify ]; then
+        echo '{"matched":true,"rebuild_evidence":[{"field":"container_ids","before":["original"],"after":["rebuilt"]}]}'
+    else
+        echo '{"container_ids":["external"]}'
+    fi
+}
+e2e_isolation_verify "$2" "$3"
+"""
+    env = dict(os.environ, N_AGENT_E2E_REPORT_DIR=str(tmp_path))
+    result = subprocess.run(
+        ["bash", "-c", script, "test", str(Path(__file__).with_name("environment.sh")),
+         str(baseline), str(tmp_path / "isolation-restore-reverify.json")], env=env,
+    )
+    assert result.returncode == 2
+    assert json.loads(baseline.read_text()) == original

@@ -358,6 +358,13 @@ def test_terminal_enabled_assembles_service_with_ports(tmp_path: Path):
     assert terminal.counters is services.evaluation_capture.counters
     # 制品核验端口：ArtifactService 按键核验方法
     assert terminal._artifact_port is services.artifact_service
+    # 清单 run_id（task_runs.id）-> 真实执行 agent_run 解析端口已接线
+    # （registry 解析功能在 tests/infrastructure/test_agent_run_records.py
+    # 以真实种子行验证；service 侧故障 fail-soft 在
+    # test_worker_identity_resolver_crash_falls_back_to_parent_run 覆盖；
+    # 此处验证端口非空且未命中路径返回 None）
+    assert terminal._execution_run_resolver is not None
+    assert asyncio.run(terminal._execution_run_resolver("no-such-run")) is None
 
 
 @pytest.mark.asyncio

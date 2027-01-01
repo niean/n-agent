@@ -1831,6 +1831,78 @@ async def test_cancel_task_from_failed(svc, registry):
     assert updated.status == TaskStatus.CANCELLED
 
 
+class _TerminateRequestedRunService:
+    """run_service 替身：terminate 找不到 in-process 句柄，只写
+    terminate_requested（不 CAS 任务状态），对应跨进程/句柄未注册场景。"""
+
+    async def terminate(self, task_id: str) -> dict:
+        return {"task_id": task_id, "status": "terminate_requested"}
+
+
+class _RacingToWaitingApprovalRunService:
+    """run_service 替身：terminate 期间 worker 并发收尾为 WAITING_APPROVAL
+    （复现 20261231 artifacts E2E 失败的竞态窗口），terminate 本身未落地。"""
+
+    def __init__(self, registry):
+        self.registry = registry
+
+    async def terminate(self, task_id: str) -> dict:
+        task = await self.registry.get_task(task_id)
+        await self.registry.update_task(
+            task_id, {"status": TaskStatus.WAITING_APPROVAL}, task.version,
+        )
+        return {"task_id": task_id, "status": "terminate_requested"}
+
+
+@pytest.mark.asyncio
+async def test_cancel_running_task_converges_db_when_terminate_requested(
+    registry, tmp_path,
+):
+    """RUNNING cancel 在 terminate 返回 terminate_requested（未能收尾）时，
+    必须自行 CAS 落库 CANCELLED——API 返回 cancelled 而任务行仍非终态是
+    契约违背（20261231 artifacts E2E 失败根因 L2）。"""
+    svc = TaskService(
+        registry=registry,
+        policy=TaskPolicy(),
+        memory_store=FakeMemoryStore(),
+        attachments_root=tmp_path / "attachments",
+    )
+    svc.set_run_service(_TerminateRequestedRunService())
+    task = _running_task("t_cr1")
+    await registry.create_task(task)
+
+    result = await svc.cancel_task("t_cr1")
+
+    assert result["status"] == "cancelled"
+    updated = await registry.get_task("t_cr1")
+    assert updated.status == TaskStatus.CANCELLED
+    events = await registry.list_events("t_cr1")
+    assert any(e.kind == "cancelled" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_cancel_running_task_wins_race_to_waiting_approval(
+    registry, tmp_path,
+):
+    """cancel 读到 RUNNING 后 worker 并发转入 WAITING_APPROVAL（版本已变），
+    cancel 仍须以新版本 CAS 到 CANCELLED，不得残留 waiting_approval。"""
+    svc = TaskService(
+        registry=registry,
+        policy=TaskPolicy(),
+        memory_store=FakeMemoryStore(),
+        attachments_root=tmp_path / "attachments",
+    )
+    svc.set_run_service(_RacingToWaitingApprovalRunService(registry))
+    task = _running_task("t_cr2")
+    await registry.create_task(task)
+
+    result = await svc.cancel_task("t_cr2")
+
+    assert result["status"] == "cancelled"
+    updated = await registry.get_task("t_cr2")
+    assert updated.status == TaskStatus.CANCELLED
+
+
 @pytest.mark.asyncio
 async def test_cancel_task_terminal_rejected(svc, registry):
     task = _running_task("t_c3")

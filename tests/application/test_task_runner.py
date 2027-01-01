@@ -74,8 +74,9 @@ async def test_spawn_tracks_by_run_id_and_inspect():
     runner = TaskRunner(interval_seconds=1, shutdown_grace_seconds=1)
     runner.set_run_service(rs)
     task = _queued_task()
-    token = await runner.spawn(task, run_id=1, claim_lock="L1")
-    assert token.startswith("wt-1-")
+    token = await runner.spawn(task, run_id=1, claim_lock="L1", worker_token="wt-1")
+    # spawn 采用调用方传入的 registry 签发 token（不自行造第二枚）
+    assert token == "wt-1"
     snap = await runner.inspect()
     assert len(snap["active"]) == 1
     assert snap["active"][0]["run_id"] == 1
@@ -96,8 +97,8 @@ async def test_spawn_keyed_by_run_id_not_task_id():
     runner.set_run_service(rs)
     task = _queued_task()
     # Spawn run 1, then run 2 for the same task (simulates re-claim).
-    await runner.spawn(task, run_id=1, claim_lock="L1")
-    await runner.spawn(task, run_id=2, claim_lock="L2")
+    await runner.spawn(task, run_id=1, claim_lock="L1", worker_token="wt-1")
+    await runner.spawn(task, run_id=2, claim_lock="L2", worker_token="wt-2")
     snap = await runner.inspect()
     run_ids = {a["run_id"] for a in snap["active"]}
     assert run_ids == {1, 2}
@@ -114,7 +115,7 @@ async def test_cancel_worker():
     runner = TaskRunner(interval_seconds=1, shutdown_grace_seconds=1)
     runner.set_run_service(rs)
     task = _queued_task()
-    token = await runner.spawn(task, run_id=1, claim_lock="L1")
+    token = await runner.spawn(task, run_id=1, claim_lock="L1", worker_token="wt-1")
     cancelled = await runner.cancel(token)
     assert cancelled is True
     snap = await runner.inspect()
@@ -143,7 +144,7 @@ async def test_get_crashed_workers():
     runner = TaskRunner(interval_seconds=1, shutdown_grace_seconds=1)
     runner.set_run_service(rs)
     task = _queued_task()
-    await runner.spawn(task, run_id=1, claim_lock="L1")
+    await runner.spawn(task, run_id=1, claim_lock="L1", worker_token="wt-1")
     await asyncio.sleep(0.1)
     crashed = await runner.get_crashed_workers()
     assert len(crashed) == 1
@@ -158,7 +159,7 @@ async def test_get_crashed_workers():
 async def test_spawn_requires_run_service_bound():
     runner = TaskRunner(interval_seconds=1, shutdown_grace_seconds=1)
     with pytest.raises(RuntimeError):
-        await runner.spawn(_queued_task(), run_id=1, claim_lock="L1")
+        await runner.spawn(_queued_task(), run_id=1, claim_lock="L1", worker_token="wt-1")
 
 
 @pytest.mark.asyncio

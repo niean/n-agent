@@ -102,13 +102,13 @@ class FakeRegistry:
         run = TaskRun(
             id=run_id, task_id=task_id, status=TaskRunStatus.RUNNING,
             claim_lock=claim_lock, claim_expires=expires, started_at=now,
-            worker_token=f"wt_{run_id}",
+            worker_token=f"claimtok-{run_id}",
         )
         self._runs[run_id] = run
         updated = dc_replace(
             task, status=TaskStatus.RUNNING, claim_lock=claim_lock,
             claim_expires=expires,
-            current_run_id=run_id, worker_token=f"wt_{run_id}",
+            current_run_id=run_id, worker_token=f"claimtok-{run_id}",
             last_heartbeat_at=now, started_at=now, version=task.version + 1,
         )
         self._tasks[task_id] = updated
@@ -198,16 +198,18 @@ class FakeDispatcher:
         self._crashed: list[dict[str, Any]] = []
         self.spawn_raises: Exception | None = None
 
-    async def spawn(self, task: Task, run_id: int, claim_lock: str) -> str:
+    async def spawn(
+        self, task: Task, run_id: int, claim_lock: str, worker_token: str,
+    ) -> str:
         if self.spawn_raises is not None:
             raise self.spawn_raises
-        token = f"wt_{run_id}"
         self.spawns.append((task, run_id, claim_lock))
         self._active[run_id] = {
             "run_id": run_id, "task_id": task.id,
-            "worker_token": token, "started_at": datetime.now(timezone.utc).isoformat(),
+            "worker_token": worker_token,
+            "started_at": datetime.now(timezone.utc).isoformat(),
         }
-        return token
+        return worker_token
 
     async def cancel(self, worker_token: str) -> bool:
         self.cancels.append(worker_token)

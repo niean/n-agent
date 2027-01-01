@@ -147,3 +147,96 @@ async def test_cancel_queued_task(tmp_path):
     assert fetched.status == TaskStatus.CANCELLED
     events = await registry.list_events(task.id)
     assert any(e.kind == "cancelled" for e in events)
+
+
+# ---------------------------------------------------------------------------
+# Cancel convergence with real TaskRunner + TaskRunService (20261231 bug)
+# ---------------------------------------------------------------------------
+
+import asyncio
+
+
+class _InflightWaitingApprovalExecutor:
+    """Executor 替身：worker 长时间在途（模拟真实 LLM 调用中），若不被
+    asyncio 取消则最终以 WAITING_APPROVAL 收尾。"""
+
+    def __init__(self):
+        self.finished_naturally = False
+
+    async def run(self, task, run_id, claim_lock):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise
+        self.finished_naturally = True
+        return TaskAgentResult(
+            status=TaskRunOutcome.WAITING_APPROVAL, output="need approval",
+        )
+
+    async def run_goal_loop(self, task, run_id, claim_lock):
+        return await self.run(task, run_id, claim_lock)
+
+
+@pytest.mark.asyncio
+async def test_cancel_running_task_converges_cancelled_despite_inflight_worker(
+    tmp_path,
+):
+    """全链路复现 20261231 artifacts E2E 失败：RUNNING 任务在 worker 在途
+    时被 cancel，必须真实取消 in-process worker 并收敛为 CANCELLED；
+    API 返回 cancelled 时 DB 必须已是 CANCELLED。"""
+    from app.application.task_run_service import TaskRunService
+    from app.application.task_runner import TaskRunner
+    from app.application.task_agent_executor import TaskAgentResult
+    from app.domain.task import (
+        FinishRunCommand, TaskConflictError, TaskRunOutcome, TaskRunStatus,
+    )
+
+    registry = SQLiteTaskRegistry(str(tmp_path / "cancel.db"))
+    policy = TaskPolicy()
+    runner = TaskRunner(interval_seconds=30, shutdown_grace_seconds=5)
+    executor = _InflightWaitingApprovalExecutor()
+    run_service = TaskRunService(
+        registry=registry,
+        dispatcher=runner,
+        executor=executor,
+        policy=policy,
+        lease_seconds=900,
+        max_runtime_seconds=3600,
+    )
+    runner.set_run_service(run_service)
+    service = TaskService(
+        registry=registry, policy=policy, memory_store=None,
+        attachments_root=tmp_path / "atts",
+        attachment_max_bytes=1024 * 1024,
+        attachment_task_max_bytes=10 * 1024 * 1024,
+    )
+    service.set_run_service(run_service)
+
+    task = await service.create_task(title="cancel me mid-flight", created_by="e2e")
+    await run_service.dispatch_once()
+    claimed = await registry.get_task(task.id)
+    assert claimed.status == TaskStatus.RUNNING
+    assert claimed.current_run_id is not None
+
+    result = await service.cancel_task(task.id)
+    assert result["status"] == "cancelled"
+
+    final = await registry.get_task(task.id)
+    assert final.status == TaskStatus.CANCELLED
+    # in-process worker 已被真实取消（不再活跃）
+    snapshot = await runner.inspect()
+    assert snapshot["active"] == []
+    assert not executor.finished_naturally
+
+    # 迟到的 waiting_approval 收尾（claim 字段仍在任务行上）不得覆盖取消
+    with pytest.raises(TaskConflictError):
+        await registry.finish_run(FinishRunCommand(
+            task_id=task.id, run_id=claimed.current_run_id,
+            claim_lock=claimed.claim_lock,
+            outcome=TaskRunOutcome.WAITING_APPROVAL,
+            target_task_status=TaskStatus.WAITING_APPROVAL,
+        ))
+    assert (await registry.get_task(task.id)).status == TaskStatus.CANCELLED
+    runs = await registry.list_runs(task.id)
+    # terminate 已真实取消 worker 并将 run 收敛为 TERMINATED
+    assert runs[0].status == TaskRunStatus.TERMINATED

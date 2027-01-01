@@ -636,6 +636,9 @@ def register_task_routes(
             return _task_error_response("task_not_found", f"task not found: {task_id}", 404)
         except TaskStateError as exc:
             return _task_error_response("task_state_invalid", str(exc), 409)
+        except TaskConflictError as exc:
+            # 收敛重试耗尽（worker 心跳/状态迁移持续竞争版本）
+            return _task_error_response("task_conflict", str(exc), 409)
         except Exception as exc:
             return _task_error_response("task_internal_error", str(exc), 500)
 

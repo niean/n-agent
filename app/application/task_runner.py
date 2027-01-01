@@ -16,7 +16,6 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any
-from uuid import uuid4
 
 from app.domain.task import Task
 
@@ -67,15 +66,20 @@ class TaskRunner:
         task: Task,
         run_id: int,
         claim_lock: str,
+        worker_token: str,
     ) -> str:
         """Fire-and-forget: create an asyncio task running run_claim.
 
         Keyed by ``run_id`` so a late old worker (same task, prior run) does
-        not overwrite a newer run's entry.
+        not overwrite a newer run's entry. Adopts the caller-provided
+        ``worker_token`` (the registry-issued token persisted on the task
+        row) so ``cancel(task.worker_token)`` resolves this handle; minting
+        a second token here would strand the cancel path (20261231 bug:
+        dispatcher token never matched the DB token, in-process cancel was
+        dead code and every cancel fell through to terminate_requested).
         """
         if self._run_service is None:
             raise RuntimeError("TaskRunner.run_service not bound; call set_run_service")
-        worker_token = f"wt-{run_id}-{uuid4().hex[:8]}"
         asyncio_task = asyncio.create_task(
             self._run_worker(task, run_id, claim_lock, worker_token)
         )

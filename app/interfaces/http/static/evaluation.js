@@ -2552,6 +2552,7 @@
   // 预留——当前生产者缺证走分项 reason 文案，domain 层尚无该顶层码。
   const SCORE_REASON_LABELS = new Map([
     ['receipt_only', '纯受理回执：本轮仅为任务受理，不作为一次交付参与均值。'],
+    ['task_internal', '任务内部运行：任务受理执行/判分轮，任务质量经任务终态链单独评估，不作为一次交付参与均值。'],
     ['revision_conflict', '评分修订归属冲突：同运行出现不一致修订，请人工核查。'],
     ['revision_unknown', '未知评分修订：需要升级服务后查看。'],
     ['image_evidence_missing', '必需图片证据缺失：未实际向视觉评估提供所需图片。'],

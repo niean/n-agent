@@ -12,6 +12,7 @@ RED 纪律：本测试先于脚本与接入编写，先真实失败，实现后�
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -28,6 +29,13 @@ REPO_ROOT = E2E_DIR.parent.parent
 
 def _read(name: str) -> str:
     return (E2E_DIR / name).read_text(encoding="utf-8")
+
+
+def _extract_function(content: str, name: str) -> str:
+    """逐字提取 shell 函数定义（行为级测试直接执行真实函数体）。"""
+    start = content.index(f"{name}() {{")
+    end = content.index("\n}", start)
+    return content[start:end + 2]
 
 
 class TestEvaluationScriptExists:
@@ -417,6 +425,36 @@ class TestT8IsolatedKBAndChecklist:
         spec.loader.exec_module(module)
         return module
 
+    def test_restore_rebuild_rebases_isolation_baseline(self) -> None:
+        content = self._content()
+        # 基线交接（T22 两段式身份，回归 20261230-224507 判定 PASS 但入口
+        # 退出 1）：恢复重建是 cleanup 复核通过后本轮自己的受控重建，成功
+        # 后必须以 rebuild-allowed 输出名（isolation-restore-reverify.json）
+        # 封口重 derive 基线，父入口 EXIT write-lock 复核随新基线放行；
+        # 重建失败与封口失败都不得判通过
+        restore_idx = content.index("COMPOSE_FILE=\"$ORIGINAL_FILES\"")
+        window = content[restore_idx:content.index(
+            "restore_evaluation_config", restore_idx)]
+        assert "docker compose up -d --force-recreate" in window
+        assert "isolation-restore-reverify.json" in window, (
+            "恢复重建成功后必须执行 rebuild-allowed 封口重 derive 基线")
+        assert "e2e_isolation_verify" in window
+        assert "恢复重建后基线重 derive 失败" in window
+        assert "final_rc=2" in window
+        assert "final_rc=1" in window
+
+    def test_reconciliation_restore_rebuild_rebases_isolation_baseline(self) -> None:
+        content = _read("evaluation_reconciliation.sh")
+        # 对账套件 EXIT 恢复同款基线交接：恢复重建成功分支必须执行封口
+        # 重 derive；漂移跳过与重建失败分支保持拒绝恢复语义
+        assert "isolation-restore-reverify.json" in content
+        drift_idx = content.index("isolation-leftover.json")
+        restore_idx = content.index("COMPOSE_FILE=\"$restored\"")
+        seal_idx = content.index("isolation-restore-reverify.json")
+        assert drift_idx < restore_idx < seal_idx, (
+            "对账套件恢复序列必须为 复核 -> 恢复重建 -> rebuild-allowed 封口")
+        assert "恢复重建后基线重 derive 失败" in content
+
     def test_fake_provider_install_is_single_site(self) -> None:
         content = self._content()
         # 缺陷 2：fake provider 安装必须单一安装点——重复安装会在共享实例
@@ -439,7 +477,10 @@ class TestT8IsolatedKBAndChecklist:
         content = self._content()
         # 缺陷 3：KB scratch 账本纳入本轮清理列表（跨轮残留即身份污染）；
         # T9：终态关闭负例 scratch 库与 helper 副本同样纳入清理
-        assert "eval-e2e-kb-ledger-$RUN_TAG.db" in content
+        instance = _read("evaluation_kb_instance.sh")
+        assert "docker run --rm" in instance
+        assert "--network none" in instance
+        assert 'docker rm -fv "$vector_id"' in instance
         assert "eval-e2e-terminal-$RUN_TAG.db" in content
         assert "eval-e2e-artifact-assert-$RUN_TAG.py" in content
 
@@ -464,6 +505,7 @@ class TestT8IsolatedKBAndChecklist:
 
     def test_kb_adapter_import_index_idempotent(self) -> None:
         import asyncio
+        import hashlib
 
         adapter = self._adapter_module().RealKBAdapter(
             "http://kb.invalid", index_id="idx-1", run_tag="t1")
@@ -473,13 +515,11 @@ class TestT8IsolatedKBAndChecklist:
                          content_type=None):
             paths.append((method, path))
             if path == "/retrieval/search":
-                return {"evaluation_context": {"routed_index_id": "idx-1"}}
+                return {"evaluation_context": {"routed_index_id": "idx-1", "corpus_revision": "v7"}}
             if path == "/documents":
-                return {"id": "doc-1"}
-            if path == "/documents/doc-1/index":
-                return {"id": "job-1", "index_version": "v7"}
-            if path == "/index-jobs/job-1":
-                return {"status": "indexed"}
+                assert b"e2e_index_id=idx-1" in raw_body
+                return {"id": "doc-1", "status": "indexed",
+                        "tags": {"e2e_index_id": "idx-1", "source_revision": "d1"}}
             if path == "/documents/doc-1/chunks":
                 return [{"id": "ch-1", "text": "alpha"}]
             return {}
@@ -487,19 +527,21 @@ class TestT8IsolatedKBAndChecklist:
         adapter._request_json = fake_request
         corpus = {"corpus_revision": "r1", "documents": [
             {"document_id": "doc-1", "document_revision": "d1",
-             "chunks": [{"id": "ch-1", "text": "alpha"}]}]}
+             "chunks": [{"chunk_id": "ch-1", "text": "alpha"}]}]}
         first = asyncio.run(adapter.import_index(corpus, index_id="idx-1"))
         assert first["routed_index_id"] == "idx-1"
         assert first["index_version"] == "v7"
         assert first["inventory"] == [{
-            "corpus_revision": "r1", "document_revision": "d1",
+            "corpus_revision": "v7", "source_revision": "d1",
+            "document_revision": hashlib.sha256(b"alpha").hexdigest(),
             "chunk_id": "ch-1", "text": "alpha"}]
         assert len([p for p in paths if p[1] == "/documents"]) == 1
         # 同轮重复导入（checker 内部二次调用）：返回同一结果，零重复写入
         second = asyncio.run(adapter.import_index(corpus, index_id="idx-1"))
         assert second == first
-        assert [p for p in paths if p[1] == "/documents"] == \
-            [p for p in paths if p[1] == "/documents"][:1]
+        with pytest.raises(RuntimeError, match="索引不匹配"):
+            asyncio.run(adapter.import_index(corpus, index_id="other"))
+        assert paths.count(("POST", "/documents")) == 1
 
     def test_kb_orchestration_imports_index_before_experiment(self) -> None:
         # 缺陷 1 顺序断言：隔离索引导入（含语料上传）必须先于任何检索与
@@ -598,9 +640,10 @@ class TestT8IsolatedKBAndChecklist:
         assert captured_rows == [{"chunk_id": "ch-1", "score": 0.42}]
         assert all("corpus_revision" not in row for row in captured_rows)
 
-    def test_kb_adapter_wait_ready_fail_closed_on_missing_job(self) -> None:
-        # M2：作业 id 缺失（上传未返回 id / 作业未创建）fail-closed，
-        # "没拿到作业"不得被当作"已就绪"
+    def test_kb_adapter_wait_ready_fail_closed_on_empty_upload(self) -> None:
+        # M2：空上传清单直接判就绪是假绿——wait_ready 必须按实际上传文档
+        # ID 校验，没有任何上传文档时 fail-closed，绝不发起就绪轮询；
+        # 索引不匹配同样 fail-closed
         import asyncio
 
         adapter = self._adapter_module().RealKBAdapter(
@@ -608,15 +651,55 @@ class TestT8IsolatedKBAndChecklist:
 
         def no_poll(method, path, payload=None, *, raw_body=None,
                     content_type=None):
-            raise AssertionError("空 job_id 不得发起作业轮询请求")
+            raise AssertionError("空上传清单不得发起就绪轮询请求")
 
         adapter._request_json = no_poll
-        adapter._index_jobs = {"doc-1": ""}
         assert asyncio.run(adapter.wait_ready("idx-1", 0.5)) is False
-        # 正常作业轮询至 indexed 终态判就绪
-        adapter._index_jobs = {"doc-1": "job-1"}
-        adapter._request_json = lambda *a, **k: {"status": "indexed"}
+        adapter._document_ids = ["doc-1"]
+        assert asyncio.run(adapter.wait_ready("idx-2", 0.5)) is False
+
+    def test_kb_adapter_wait_ready_validates_documents_by_id_and_tags(self) -> None:
+        # M2：按实际上传文档 ID 轮询 /documents/{id}，逐文档校验 status
+        # 终态与 e2e_index_id 标签归属；缺失与错索引反例一律 False
+        import asyncio
+
+        adapter = self._adapter_module().RealKBAdapter(
+            "http://kb.invalid", index_id="idx-1", run_tag="t1")
+        calls: list[str] = []
+        documents = {
+            "doc-1": {"id": "doc-1", "status": "indexed",
+                      "tags": {"e2e_index_id": "idx-1"}},
+            "doc-2": {"id": "doc-2", "status": "indexed",
+                      "tags": {"e2e_index_id": "idx-1"}},
+        }
+
+        def fake_request(method, path, payload=None, *, raw_body=None,
+                         content_type=None):
+            calls.append(path)
+            return documents[path.rsplit("/", 1)[-1]]
+
+        adapter._request_json = fake_request
+        adapter._document_ids = ["doc-1", "doc-2"]
         assert asyncio.run(adapter.wait_ready("idx-1", 5.0)) is True
+        assert calls == ["/documents/doc-1", "/documents/doc-2"]
+        documents["doc-2"]["id"] = "doc-1"
+        assert asyncio.run(adapter.wait_ready("idx-1", 5.0)) is False
+        # 错索引反例：文档标签不属于本轮隔离索引 -> 立即 False
+        documents["doc-2"] = {"id": "doc-2", "status": "indexed",
+                              "tags": {"e2e_index_id": "idx-other"}}
+        assert asyncio.run(adapter.wait_ready("idx-1", 5.0)) is False
+        # 缺失反例：文档预算内不可读（如 404）-> False
+        def missing(method, path, payload=None, *, raw_body=None,
+                    content_type=None):
+            raise RuntimeError("404 not found")
+
+        adapter._request_json = missing
+        assert asyncio.run(adapter.wait_ready("idx-1", 0.3)) is False
+        # 失败终态反例：任一文档进入失败终态 -> False
+        adapter._request_json = fake_request
+        documents["doc-2"] = {"id": "doc-2", "status": "failed",
+                              "tags": {"e2e_index_id": "idx-1"}}
+        assert asyncio.run(adapter.wait_ready("idx-1", 5.0)) is False
 
 
 class _OrderRecordingWiring:
@@ -711,7 +794,7 @@ class _OrderRecordingWiring:
 
         return _Runner(), _Store()
 
-    def load_dataset(self, manifest_path):
+    def load_dataset(self, kb, manifest, corpus, isolation):
         return {"cases": [{"case_id": "c1",
                            "input": {"turns": [{"query": "q1"}]}}]}
 
@@ -1218,12 +1301,40 @@ class TestReplayGateFrozenSampleAnchoring:
         assert isinstance(frozen, list) and len(frozen) == 1, (
             "夹具须声明且仅声明当前冻结样本")
         sample = frozen[0]
-        assert sample.get("sample_id") == "f8b9dc7741f14d9eb4242321aed5f633", (
-            f"冻结样本 sample_id 声明不符: {sample.get('sample_id')!r}")
-        assert sample.get("metric_name") == "agent.tool_contract"
-        assert sample.get("session_anchor") == (
-            "eval-e2e-recon-1-eval-e2e-1798471607-37385")
-        assert sample.get("snapshot_ref"), "声明缺少快照摘要"
+        assert sample["metric_name"] == "agent.tool_contract"
+        assert sample["session_anchor"] == "eval-e2e-recon-1-{run_tag}"
+
+    @pytest.mark.parametrize("count", [0, 1, 2])
+    def test_gate_freezes_exactly_one_online_sample(self, tmp_path, count):
+        import sqlite3
+
+        db = tmp_path / "ledger.db"
+        with sqlite3.connect(db) as conn:
+            conn.executescript("""
+                CREATE TABLE evaluation_samples(sample_id, snapshot_ref, target_json);
+                CREATE TABLE evaluation_jobs(job_id, sample_id, experiment_id);
+                CREATE TABLE evaluation_results(job_id, metric_name, status, provenance);
+            """)
+            for i, anchor in enumerate(["old", "current", "current"] + ["current"] * count):
+                target = {"session_id": anchor, "kind": "agent_run", "subject_id": anchor + ":run"}
+                conn.execute("INSERT INTO evaluation_samples VALUES (?, ?, ?)",
+                             (f"s{i}", None if i == 1 else f"snap{i}", json.dumps(target)))
+                conn.execute("INSERT INTO evaluation_jobs VALUES (?, ?, ?)",
+                             (i, f"s{i}", "previous-replay" if i == 2 else None))
+                conn.execute("INSERT INTO evaluation_results VALUES (?, ?, ?, ?)",
+                             (i, "agent.tool_contract", "value", "automatic"))
+        content = self._content()
+        functions = [_extract_function(content, name) for name in
+                     ("ledger_query", "gate_source_rows", "freeze_gate_source")]
+        script = "\n".join([
+            "set -eu", 'compose() { shift 5; python3 - "$@"; }',
+            'EVALUATION_DB="$1"', 'REPORT_DIR="$2"', 'GATE_DECL_ANCHOR=current',
+            *functions, "freeze_gate_source", 'echo "$REPLAY_GATE_SAMPLE"',
+        ])
+        out = subprocess.run(["bash", "-c", script, "test", str(db), str(tmp_path)],
+                             capture_output=True, text=True, check=True)
+        assert out.stdout.strip() == ("s3" if count == 1 else "")
+        assert (tmp_path / "replay-source.json").exists() == (count == 1)
 
     def test_declaration_digest_records_summary(self) -> None:
         import hashlib
@@ -1241,8 +1352,9 @@ class TestReplayGateFrozenSampleAnchoring:
         content = self._content()
         assert "fixtures/evaluation-gate-smoke/frozen-samples.json" in content, (
             "evaluation_e2e.sh 须从夹具读取冻结样本身份声明")
-        assert "s.sample_id = '$GATE_DECL_SAMPLE_ID'" in content, (
-            "正式 replay 门禁选样须按声明 sample_id 精确选取")
+        assert "json_extract(s.target_json, '$.session_id') = ?" in content
+        assert 'gate_source_rows "$GATE_DECL_ANCHOR"' in content
+        assert 'GATE_CURRENT" != "$GATE_DECL_ROW' in content
         assert "ORDER BY s.sample_id" in content, (
             "选样查询须确定性排序")
         # 无约束全库扫描（历史缺陷模式）禁止回归
@@ -1397,3 +1509,107 @@ class TestVerdictClosingContract:
         wiring.assert_segment_verdict(
             proc, report_dir, suite=self._SUITE,
             expected_rc=2, expected_verdict="FAIL")
+
+
+def test_loki_waits_for_distinct_results() -> None:
+    import json
+
+    script = _read("evaluation_e2e.sh")
+    poll = script[script.index('LOKI_MATCHED=0'):script.index('if [ "$LOKI_OK"')]
+    rows = [{"result_id": rid, "sink": sink}
+            for rid in ("first", "second", "third") for sink in ("otel", "langfuse")]
+    # 首次只刷出两条结果，不能让四条投递行提前结束轮询。
+    run = subprocess.run(
+        ["bash", "-ec", """
+SCORE_WAIT_ATTEMPTS=2
+loki_query_raw() { echo first second; if [ "$i" = 2 ]; then echo third; fi; }
+sleep() { :; }
+""" + poll + '\necho "$i $LOKI_MATCHED $LOKI_OK"'],
+        env={**os.environ, "RECON_ROWS": json.dumps(rows)},
+        capture_output=True, text=True, check=True,
+    )
+    assert run.stdout.strip() == "2 3 1"
+
+
+class TestDedicatedEvidenceProbe:
+    """专用检查缺证失败（行为级）：dedicated_evidence 探针按专用实例实际
+    证据判定，缺证（运行失败/条目缺失/谓词不匹配）必须判失败，禁止缺证
+    判通过——直接执行 evaluation_e2e.sh 中的真实函数体。"""
+
+    def _run_probe(self, tmp_path, checks_payload, *, dedicated_rc=0):
+        content = _read("evaluation_e2e.sh")
+        records_log = tmp_path / "records.log"
+        driver = "\n".join([
+            "#!/usr/bin/env bash",
+            "set -uo pipefail",
+            f'REPORT_DIR="{tmp_path}"',
+            f'dedicated_file="{tmp_path}/dedicated-checks.json"',
+            f"dedicated_rc={dedicated_rc}",
+            'expected="PASS（专用实例视觉四项齐备）"',
+            f'RESULTS_LOG="{records_log}"',
+            "record_check() { # <check_id> <status> <expected> <actual> <reason> [case_id] [extra]",
+            '  printf \'%s\\n\' "$*" >> "$RESULTS_LOG"',
+            "}",
+            _extract_function(content, "dedicated_evidence"),
+            _extract_function(content, "e2e_probe_vision_positive_dedicated"),
+            "e2e_probe_vision_positive_dedicated",
+            'echo "probe_rc=$?"',
+        ]) + "\n"
+        path = tmp_path / "probe-driver.sh"
+        path.write_text(driver, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        (tmp_path / "dedicated-checks.json").write_text(
+            json.dumps(checks_payload, ensure_ascii=False), encoding="utf-8")
+        run = subprocess.run(["bash", str(path)], capture_output=True,
+                             text=True, timeout=30)
+        assert run.returncode == 0, run.stderr
+        probe_rc = int(run.stdout.strip().rsplit("=", 1)[-1])
+        records = records_log.read_text("utf-8").splitlines() \
+            if records_log.exists() else []
+        return probe_rc, records
+
+    def test_valid_evidence_passes_with_target(self, tmp_path) -> None:
+        payload = {"results": {"vision-positive-dedicated": {
+            "result_id": "r-1", "calls": 1, "sha256": "a" * 64}},
+            "failures": {}}
+        probe_rc, records = self._run_probe(tmp_path, payload)
+        assert probe_rc == 0
+        assert len(records) == 1
+        assert records[0].startswith(
+            "vision-positive-dedicated PASS ")
+        assert "dedicated-checks.json#vision-positive-dedicated" in records[0]
+        assert '"target"' in records[0]
+
+    def test_contradictory_evidence_fails(self, tmp_path):
+        key = "vision-positive-dedicated"
+        payload = {"results": {key: {"result_id": "r-1", "calls": 1, "sha256": "a" * 64}},
+                   "failures": {key: "late failure"}}
+        rc, records = self._run_probe(tmp_path, payload)
+        assert rc != 0 and not records
+
+    def test_missing_evidence_entry_fails(self, tmp_path) -> None:
+        # 缺证反例：检查进入 failures（results 无条目）——探针不得判 PASS
+        payload = {"results": {}, "failures": {
+            "vision-positive-dedicated": "RuntimeError: vision failed"}}
+        probe_rc, records = self._run_probe(tmp_path, payload)
+        assert probe_rc != 0
+        assert records == [], "缺证禁止记 PASS"
+
+    def test_incomplete_evidence_fails_predicate(self, tmp_path) -> None:
+        # 缺证反例：条目存在但证据不完整（calls=2）——谓词不匹配判失败
+        payload = {"results": {"vision-positive-dedicated": {
+            "result_id": "r-1", "calls": 2, "sha256": "a" * 64}},
+            "failures": {}}
+        probe_rc, records = self._run_probe(tmp_path, payload)
+        assert probe_rc != 0
+        assert records == [], "证据不完整禁止记 PASS"
+
+    def test_dedicated_run_failure_blocks_evidence(self, tmp_path) -> None:
+        # 缺证反例：专用实例运行失败（dedicated_rc!=0）——即使文件里有
+        # 旧条目也禁止采信
+        payload = {"results": {"vision-positive-dedicated": {
+            "result_id": "r-1", "calls": 1, "sha256": "a" * 64}},
+            "failures": {}}
+        probe_rc, records = self._run_probe(tmp_path, payload, dedicated_rc=1)
+        assert probe_rc != 0
+        assert records == [], "专用实例运行失败禁止采信证据"

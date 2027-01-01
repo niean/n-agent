@@ -1129,6 +1129,61 @@ class SQLiteTaskRegistry:
 
             task = self._row_to_task(task_row)
 
+            # Terminal-task guard: a task already in a terminal status must
+            # never transition again (CANCELLED is final even while its run
+            # row is still RUNNING, e.g. user cancel raced an in-flight
+            # worker). Converge the run row so it does not linger until lease
+            # recovery, keep the task row untouched, leave an audit event,
+            # and reject — no terminal_event is produced, so no notification
+            # fires for a user-cancelled task (20261231 bug: a late worker
+            # finish re-finalized a cancelled task as WAITING_APPROVAL).
+            if task.status in (
+                TaskStatus.SUCCEEDED,
+                TaskStatus.CANCELLED,
+                TaskStatus.FAILED,
+                TaskStatus.EXPIRED,
+            ):
+                run_status = self._outcome_to_run_status(outcome)
+                conn.execute(
+                    """
+                    UPDATE task_runs SET
+                        status = ?, ended_at = ?, outcome = ?, summary = ?,
+                        metadata_json = ?, error = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        run_status.value,
+                        _dt_to_str(now),
+                        outcome.value,
+                        summary,
+                        _json_dumps(dict(metadata)),
+                        error,
+                        run_id,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO task_events (task_id, run_id, kind, payload_json, created_at)
+                    VALUES (?, ?, 'late_finish_task_terminal', ?, ?)
+                    """,
+                    (
+                        task_id,
+                        run_id,
+                        _json_dumps({
+                            "outcome": outcome.value,
+                            "task_status": task.status.value,
+                            "error": error,
+                        }),
+                        _dt_to_str(now),
+                    ),
+                )
+                conn.commit()
+                raise TaskConflictError(
+                    f"finish rejected: task {task_id} already terminal "
+                    f"({task.status.value}); run {run_id} finalized without "
+                    f"task transition"
+                )
+
             # Determine whether this outcome increments consecutive_failures.
             # Only retryable worker-failure outcomes increment; CRASHED and
             # TIMED_OUT map to EXPIRED (user-driven retry) and do not

@@ -467,18 +467,15 @@ def _verdict_cell(value):
 def _verdict_summary_lines(report):
     """结果汇总节的判定结论行（另列于用例统计表之后）。
 
-    仅渲染 PROJECT.md 约定的单一结论行：判定 + 必需/通过/失败/阻断计数。
-    异常原因明细只进终端行与 report.json（failures/blockers 等平铺字段），
-    不进 result.md。无判定输入（键缺失或历史 v2 报告的嵌套 blob）返回空，
-    不虚构判定。
+    仅渲染 PROJECT.md 约定的单一结论行：判定（PASS/BLOCKED/FAIL）。
+    结果展示只使用测试用例一个口径，不附任何计数（检查项计数/依赖清单/
+    失败原因明细只进终端输出与 report.json），不进 result.md。无判定输入
+    （键缺失或历史 v2 报告的嵌套 blob）返回空，不虚构判定。
     """
     verdict = report.get("verdict") if isinstance(report, dict) else None
     if not isinstance(verdict, str) or not verdict:
         return []
-    return ["判定：%s；必需 %s；通过 %s；失败 %s；阻断 %s" % (
-        verdict, _verdict_cell(report.get("required_total")),
-        _verdict_cell(report.get("passed")), _verdict_cell(report.get("failed")),
-        _verdict_cell(report.get("blocked")))]
+    return ["判定：%s" % verdict]
 
 
 def _verdict_reasons(report):

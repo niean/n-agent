@@ -897,51 +897,81 @@ class TaskService:
 
         For RUNNING tasks, delegates to TaskRunService.terminate (when
         injected) to cancel the worker and release the claim via the unified
-        run-finalization path. For non-RUNNING tasks, CAS-updates status to
-        CANCELLED and writes a ``cancelled`` event.
+        run-finalization path. The DB row is then verified and, when the
+        terminate path could not finalize (no in-process handle ->
+        ``terminate_requested``, conflict, or the worker concurrently moved
+        the row), the cancel CAS-updates the status itself with a bounded
+        retry — the API must never report ``cancelled`` while the task row
+        is still non-terminal (20261231 bug: terminate_requested was treated
+        as success and the late worker finish re-finalized the task as
+        WAITING_APPROVAL).
         """
         task = await self.get_task(task_id)
         # Domain validation (raises TaskStateError for terminal / EXPIRED)
-        target = task.cancel()
+        task.cancel()
+
+        # cancelled 审计事件去重标志：RUNNING 分支写入后，收敛循环不再重复写
+        event_written = False
 
         if task.status == TaskStatus.RUNNING and self._run_service is not None:
             terminate = getattr(self._run_service, "terminate", None)
             if terminate is not None:
                 try:
                     await terminate(task_id)
-                    await self.registry.append_event(
-                        task_id,
-                        _EVENT_CANCELLED,
-                        {"source": task.status.value},
-                    )
-                    return {
-                        "task_id": task_id,
-                        "status": TaskStatus.CANCELLED.value,
-                    }
                 except Exception as exc:
                     logger.warning(
                         "run_service.terminate failed for %s: %s",
                         task_id, exc,
                     )
+                await self.registry.append_event(
+                    task_id,
+                    _EVENT_CANCELLED,
+                    {"source": task.status.value},
+                )
+                event_written = True
 
-        # Non-RUNNING path (or no run_service): CAS status -> CANCELLED.
-        await self.registry.update_task(
-            task_id,
-            {"status": TaskStatus.CANCELLED},
-            task.version,
+        # Converge: CAS status -> CANCELLED with a bounded retry. Worker
+        # heartbeats / state transitions bump the version concurrently, so
+        # each attempt re-reads the row and re-validates against its actual
+        # status (the source status may have moved, e.g. to
+        # WAITING_APPROVAL, since the first read).
+        last_conflict: TaskConflictError | None = None
+        for _ in range(3):
+            current = await self.registry.get_task(task_id)
+            if current is None:
+                raise TaskNotFoundError(f"task not found: {task_id}")
+            if current.status == TaskStatus.CANCELLED:
+                # terminate path (or a concurrent cancel) already converged
+                return {"task_id": task_id, "status": current.status.value}
+            try:
+                # Re-validate from the actual status (raises TaskStateError
+                # for SUCCEEDED / EXPIRED races).
+                source_status = current.status.value
+                current.cancel()
+                await self.registry.update_task(
+                    task_id,
+                    {"status": TaskStatus.CANCELLED},
+                    current.version,
+                )
+                await self._write_lifecycle(
+                    current, f"已取消: {current.id} - {current.title}", card=None,
+                )
+                if not event_written:
+                    await self.registry.append_event(
+                        task_id,
+                        _EVENT_CANCELLED,
+                        {"source": source_status},
+                    )
+                return {
+                    "task_id": task_id,
+                    "status": TaskStatus.CANCELLED.value,
+                }
+            except TaskConflictError as exc:
+                last_conflict = exc
+                continue
+        raise last_conflict if last_conflict is not None else TaskConflictError(
+            f"cancel_task failed to converge for {task_id}"
         )
-        await self._write_lifecycle(
-            task, f"已取消: {task.id} - {task.title}", card=None,
-        )
-        await self.registry.append_event(
-            task_id,
-            _EVENT_CANCELLED,
-            {"source": task.status.value},
-        )
-        return {
-            "task_id": task_id,
-            "status": TaskStatus.CANCELLED.value,
-        }
 
     async def retry_task(self, task_id: str) -> dict[str, Any]:
         """User retries a FAILED or EXPIRED task.

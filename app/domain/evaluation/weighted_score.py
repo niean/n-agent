@@ -50,6 +50,10 @@ KNOWN_SCORE_REVISIONS = frozenset({
 })
 # 综合分状态原因码（API composite 附 revision/reason，HTTP/UI 不重新计分）
 _RECEIPT_ONLY_REASON = "receipt_only"
+_TASK_INTERNAL_REASON = "task_internal"
+# 任务终态快照的专用证据键（task_facts/verification_scope 仅由终态链产出）
+_TERMINAL_EVIDENCE_KEYS = ("task_facts", "verification_scope")
+_TERMINAL_ONLY_REASON = "任务终态样本仅承载任务终态证据，该指标不适用"
 _REVISION_CONFLICT_REASON = "revision_conflict"
 _REVISION_UNKNOWN_REASON = "revision_unknown"
 _IMAGE_UNAUTHORIZED_REASON = "image_dispatch_unauthorized"
@@ -372,6 +376,12 @@ def score_run(
       受理事实，疑似受理缺归属为 insufficient），其余运行在旧视觉降级前
       检查必需图片（必要性未知保守缺证，装饰图和文本沿用原规则；降级不
       掩盖相关性原始 error/pending）；
+    - 任务内部机制轮（execution_kind=task_worker/task_judge）：综合分
+      unscored/task_internal（任务质量经任务终态链单独评估，不作为交付
+      参与均值）；
+    - 任务终态快照样本（task_facts/verification_scope 专用证据形态）：
+      task_success 为唯一权威口径，其余指标显式不适用，综合分 = 终态
+      判分值；
     - 保留 error/pending；未知修订及同运行修订冲突报 error。
 
     派发事实（receipt_fact/vision_facts）由应用层按运行加载传入，领域层
@@ -390,9 +400,26 @@ def score_run(
         }
     revision = score_revision or SCORE_REVISION_V1
     revision_v11 = score_revision == SCORE_REVISION_ONLINE_EVIDENCE
+    run = run or {}
+    if (
+        run.get("execution_kind") in ("task_worker", "task_judge")
+        and _TERMINAL_EVIDENCE_KEYS[0] not in evidence
+        and _TERMINAL_EVIDENCE_KEYS[1] not in evidence
+    ):
+        # 任务内部机制轮（受理执行 / 判分 fork）的常规样本：任务质量的
+        # 权威评估经任务终态链单独产出（目标是任务本身），本 run 样本不
+        # 承载 task_success 值，capture 侧对常规采样恒跳过任务指标——若
+        # 沿用 task_bound 正向改判将永久"证据不足"。与 receipt_only 同构
+        # 按 unscored 展示并排除会话均值；修订冲突 / 未知修订仍优先
+        # fail-closed（上方分支）。终态快照样本（task_facts/
+        # verification_scope 专用证据形态）不受本分支遮蔽——它是终态链
+        # 权威判分本体，综合分 = 终态判分值（下方终态专用分支）。
+        return {
+            "status": "unscored", "value": None, "revision": revision,
+            "reason": _TASK_INTERNAL_REASON, "components": [],
+        }
     facts = {row["metric_name"]: row for row in metrics}
     evidence = evidence or {}
-    run = run or {}
     applicability = _applicability(evidence, run)
     task_decision, task_reason = _task_applicability(
         evidence, task_evidence, run, facts.get(_TASK_METRIC, {}),
@@ -401,6 +428,16 @@ def score_run(
     if task_decision is not _LEGACY:
         applicability[_TASK_METRIC] = task_decision
     reasons = {_TASK_METRIC: task_reason}
+    if _TERMINAL_EVIDENCE_KEYS[0] in evidence or _TERMINAL_EVIDENCE_KEYS[1] in evidence:
+        # 任务终态快照（终态链专用证据形态，无回答/检索/工具调用）：任务
+        # 指标是唯一权威口径（终态判分），其余指标显式不适用，不得按缺证
+        # 推理阻断为"证据不足"。快照自带 applicability 块仅含 task_success，
+        # 与本口径一致。
+        for metric in SCORE_WEIGHTS:
+            if metric == _TASK_METRIC:
+                continue
+            applicability[metric] = False
+            reasons[metric] = _TERMINAL_ONLY_REASON
     receipt_pattern = _receipt_pattern(facts, task_evidence, task_decision)
     receipt_verified = False
     if receipt_pattern and not revision_v11:

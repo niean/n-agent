@@ -422,7 +422,7 @@ class TaskRunService:
 
         try:
             worker_token = await self.dispatcher.spawn(
-                claim.task, claim.run.id, claim_lock
+                claim.task, claim.run.id, claim_lock, claim.run.worker_token,
             )
             return worker_token
         except Exception as exc:

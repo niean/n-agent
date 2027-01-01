@@ -588,6 +588,19 @@ class TestAuthorizeSlotRerunService:
         return EvaluationService(store, enabled=True, **overrides)
 
     async def _seed_slot(self, store):
+        sample = await store.save_sample({
+            "service": "n-agent", "producer_event_id": "experiment:exp-1:c000#r0:root",
+            "snapshot_ref": "snapshots/source.json",
+        })
+        job = await store.save_job({
+            "sample_id": sample, "definition_id": METRIC, "definition_version": "v1",
+            "experiment_id": "exp-1", "status": "succeeded",
+        })
+        await store.save_result({
+            "result_id": "result-1", "job_id": job, "metric_name": METRIC,
+            "metric_version": "v1", "provenance": "automatic", "status": "value",
+            "typed_value": True,
+        })
         await store.record_slot_result(
             "exp-1", "c000", 0, METRIC, _digest_for(), "result-1"
         )
@@ -627,6 +640,8 @@ class TestAuthorizeSlotRerunService:
         first = await service.authorize_slot_rerun(
             "exp-1", "c000", 0, METRIC, 0, "auth-1"
         )
+        await store.record_slot_result(
+            "exp-1", "c000", 0, METRIC, _digest_for(), "result-1", auth_request_id="auth-1")
         second = await service.authorize_slot_rerun(
             "exp-1", "c000", 0, METRIC, first["revision"], "auth-2"
         )
@@ -679,6 +694,76 @@ class TestAuthorizeSlotRerunService:
             await service.authorize_slot_rerun(
                 "exp-1", "c000", 0, METRIC, 0, ""
             )
+
+    async def test_rerun_delivery_cross_slot_rejected_and_rolled_back(self, tmp_path):
+        """授权重跑投递跨槽位拒绝：rerun 作业结果按授权槽位校验（同源
+        约束），坐标漂移（改投 replicate=1 槽位）整体回滚——结果不落库、
+        作业未终结、槽位保持授权清空态，不被跨槽位投递污染。"""
+        store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+        await self._seed_slot(store)
+        service = self._service(store)
+        auth = await service.authorize_slot_rerun(
+            "exp-1", "c000", 0, METRIC, 0, "auth-1"
+        )
+        job = await store.claim_next_job("worker-1")
+        assert job and job["job_id"] == auth["job_id"]
+        # 伪造跨槽位投递：同一 rerun 作业改投 replicate=1 槽位
+        with __import__("sqlite3").connect(str(tmp_path / "evaluations.db")) as conn:
+            conn.execute(
+                "UPDATE evaluation_jobs SET replicate = 1 WHERE job_id = ?",
+                (job["job_id"],),
+            )
+        with pytest.raises(
+            EvaluationConflictError, match="重跑作业与授权槽位不匹配"
+        ):
+            await store.commit_result_with_deliveries(
+                {
+                    "result_id": "result-x", "job_id": job["job_id"],
+                    "metric_name": METRIC, "metric_version": "v1",
+                    "provenance": "automatic", "status": "value",
+                    "typed_value": True,
+                },
+                lease_token=job["lease_token"],
+                job_terminal_status="succeeded",
+            )
+        # 回滚完整性：无结果落库、作业未被终结、槽位保持授权清空态
+        with pytest.raises(EvaluationNotFoundError):
+            await store.load_result("result-x")
+        with __import__("sqlite3").connect(str(tmp_path / "evaluations.db")) as conn:
+            status = conn.execute(
+                "SELECT status FROM evaluation_jobs WHERE job_id = ?",
+                (job["job_id"],),
+            ).fetchone()[0]
+        assert status != "succeeded"
+        state = await store.get_gate_slot_state("exp-1", "c000", 0, METRIC)
+        assert state["revision"] == 1
+        assert state["rerun_count"] == 1
+        assert state["current_result_ref"] is None
+
+    async def test_authorize_rerun_snapshot_invalidated_rolls_back(self, tmp_path):
+        """快照失效事务回滚：槽位源样本快照失效（snapshot_ref 清空）时，
+        授权重跑在入队前拒绝且整个授权事务回滚——修订号/重跑额度/槽位
+        current 保持授权前状态，无 rerun 作业残留。"""
+        store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+        await self._seed_slot(store)
+        service = self._service(store)
+        with __import__("sqlite3").connect(str(tmp_path / "evaluations.db")) as conn:
+            conn.execute("UPDATE evaluation_samples SET snapshot_ref = ''")
+        with pytest.raises(EvaluationConflictError, match="快照已失效"):
+            await service.authorize_slot_rerun(
+                "exp-1", "c000", 0, METRIC, 0, "auth-1"
+            )
+        state = await store.get_gate_slot_state("exp-1", "c000", 0, METRIC)
+        assert state["revision"] == 0
+        assert state["rerun_count"] == 0
+        assert state["current_result_ref"] == "result-1"
+        assert state["last_auth_request_id"] is None
+        with __import__("sqlite3").connect(str(tmp_path / "evaluations.db")) as conn:
+            jobs = conn.execute(
+                "SELECT COUNT(*) FROM evaluation_jobs "
+                "WHERE idempotency_key LIKE 'slot-rerun:%'"
+            ).fetchone()[0]
+        assert jobs == 0
 
 
 # ---------------------------------------------------------------------------

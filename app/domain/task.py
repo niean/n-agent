@@ -934,8 +934,11 @@ class TaskDispatcher(Protocol):
 
     Production implementation holds ``asyncio.Task`` handles keyed by
     ``task_run_id``; tests may substitute a fake. ``worker_token`` is an
-    opaque process-generated identifier -- never a serialized asyncio.Task
-    or memory address.
+    opaque identifier -- never a serialized asyncio.Task or memory address.
+    Spawn MUST adopt the caller-provided ``worker_token`` (the
+    registry-issued token persisted on the task row) so that
+    ``cancel(task.worker_token)`` resolves the in-process handle; the
+    dispatcher must not mint a second token of its own.
     """
 
     async def spawn(
@@ -943,6 +946,7 @@ class TaskDispatcher(Protocol):
         task: Task,
         run_id: int,
         claim_lock: str,
+        worker_token: str,
     ) -> str: ...
     async def cancel(self, worker_token: str) -> bool: ...
     async def inspect(self) -> dict[str, Any]: ...

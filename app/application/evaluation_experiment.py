@@ -783,6 +783,23 @@ class EvaluationExperimentRunner:
                         )
             # 清理覆盖全部 attempt 观测到的副作用（error 结局同样不豁免）
             cleanup_status = await self._run_cleanup(case, attempts)
+            # 仅目标明确返回的业务失败可判负。适配器崩溃走外层异常隔离，
+            # 即使其 attempt 带 business_error 标记也不是业务终态证据。
+            if outcome == "business_error":
+                try:
+                    await self._ledger.record_business_terminal(
+                        experiment_id=experiment_id,
+                        item_id=item_id,
+                        terminal_status=outcome,
+                        basis_ref=(f"experiment:{experiment_id}:{item_id}:attempt:"
+                                   f"{attempts[-1].attempt_index}"),
+                        source="experiment_target",
+                    )
+                except Exception as exc:
+                    return self._isolated_failure_record(
+                        item_id, case.case_id, replicate, exc,
+                        attempts=tuple(attempts), cleanup_status=cleanup_status,
+                    )
             return ExperimentItemRecord(
                 item_id=item_id,
                 case_id=case.case_id,

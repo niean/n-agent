@@ -723,7 +723,9 @@ def test_report_v3_verdict_block_shows_single_verdict_with_blockers_and_coverage
     assert "## 双层判定" not in markdown
     assert "| 双层判定 |" not in markdown
     summary = markdown.split("## 结果详情")[0]
-    assert "判定：BLOCKED；必需 19；通过 18；失败 0；阻断 1" in summary
+    assert "判定：BLOCKED" in summary
+    assert "必需" not in summary and "阻断 1" not in summary, (
+        "判定结论行不附检查项计数（结果展示只使用测试用例一个口径）")
     assert "阻断原因" not in summary and "依赖清单" not in summary, (
         "结果汇总只保留单一判定结论行")
     assert "必需缺失" not in summary and "应评指标覆盖" not in summary
@@ -741,8 +743,8 @@ def test_report_v3_verdict_block_shows_single_verdict_with_blockers_and_coverage
 
 
 def test_report_v3_zero_denominator_and_missing_verdict_fields_render_unknown(tmp_path):
-    # v3 部分 blob（缺计数）：缺字段显示未知，不虚构判定；覆盖等扩展字段
-    # 不进 result.md（单一判定结论行边界）。
+    # v3 部分 blob（缺计数）：判定结论行不附计数（结果展示只使用测试用例
+    # 一个口径）；覆盖等扩展字段不进 result.md（单一判定结论行边界）。
     blob = {"verdict": "PASS",
             "coverage": {"metric_coverage": {"value": None, "filled": 0, "declared": 0}}}
     state = report.new_evaluation_report("eval-1")
@@ -751,7 +753,9 @@ def test_report_v3_zero_denominator_and_missing_verdict_fields_render_unknown(tm
     report.write_report(tmp_path, state)
     markdown = (tmp_path / "result.md").read_text()
     summary = markdown.split("## 结果详情")[0]
-    assert "判定：PASS；必需 未知；通过 未知；失败 未知；阻断 未知" in summary
+    assert "判定：PASS" in summary
+    assert "必需" not in summary and "未知" not in summary, (
+        "判定结论行不附检查项计数，也不虚构计数占位")
     assert "应评指标覆盖" not in summary and "必需缺失" not in summary
 
 

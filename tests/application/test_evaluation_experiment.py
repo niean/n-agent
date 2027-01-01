@@ -729,6 +729,12 @@ async def test_business_error_not_retried(tmp_path):
     assert target.call_count == 1
     assert report.items[0].outcome == "business_error"
     assert report.items[0].attempts[0].status == "business_error"
+    terminals = await store.list_business_terminals(report.experiment_id)
+    assert len(terminals) == 1
+    assert terminals[0]["item_id"] == report.items[0].item_id
+    assert terminals[0]["terminal_status"] == "business_error"
+    assert terminals[0]["source"] == "experiment_target"
+    assert terminals[0]["basis_ref"] == f"experiment:{report.experiment_id}:case-1#r0:attempt:0"
 
 
 async def test_unknown_target_status_fails_fast(tmp_path):
@@ -1918,6 +1924,7 @@ async def test_business_attempt_crash_still_runs_cleanup(tmp_path):
     # 崩溃 attempt 已记录（业务可能已执行，按 business_error 归类）
     assert len(item.attempts) == 1
     assert item.attempts[0].status == "business_error"
+    assert not await store.list_business_terminals(report.experiment_id)
     assert item.attempts[0].error_type == "RuntimeError"
     # 清理执行（RED：当前 cleanup_status=not_required，清理被跳过）
     assert cleanup.requests

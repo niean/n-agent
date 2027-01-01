@@ -550,3 +550,151 @@ def test_v11_required_images_missing_keeps_raw_error_and_pending(
     relevance = _component(result, "agent.answer_relevance")
     assert relevance["status"] == expected
     assert relevance["value"] is None
+
+
+# ---------------------------------------------------------------------------
+# (g) 任务内部机制轮（task_worker/task_judge）：unscored/task_internal
+# ---------------------------------------------------------------------------
+
+
+def _task_internal_run(kind):
+    return {
+        "execution_kind": kind, "task_run_id": 611,
+        "session_id": "s", "business_owner_deleted_at": None,
+    }
+
+
+@pytest.mark.parametrize("kind", ["task_worker", "task_judge"])
+def test_task_internal_runs_are_unscored(kind):
+    """任务内部机制轮的综合分为 unscored/task_internal：任务质量的权威
+    评估经任务终态链产出（目标是任务本身），本 run 样本不承载
+    task_success 值，不得以"证据不足"阻断展示，也不作为交付参与均值。"""
+    result = score_run(
+        [_metric("answer_relevance", 1.0), _metric("tool_contract", True)],
+        _evidence(), _task_internal_run(kind), score_revision=_V11,
+    )
+    assert result["status"] == "unscored"
+    assert result["value"] is None
+    assert result["reason"] == "task_internal"
+    assert result["revision"] == _V11
+    assert result["components"] == []
+
+
+def test_task_internal_run_reports_revision_conflict():
+    """修订冲突优先于任务内部判定（fail-closed 顺序不变）。"""
+    result = score_run(
+        [_metric("answer_relevance", 1.0)], _evidence(),
+        _task_internal_run("task_worker"),
+        score_revision=_V11, revision_conflict=True,
+    )
+    assert result["status"] == "error"
+    assert result["reason"] == "revision_conflict"
+
+
+def test_task_internal_run_reports_unknown_revision():
+    """未知修订优先于任务内部判定（fail-closed 顺序不变）。"""
+    result = score_run(
+        [_metric("answer_relevance", 1.0)], _evidence(),
+        _task_internal_run("task_judge"),
+        score_revision="future-revision",
+    )
+    assert result["status"] == "error"
+    assert result["reason"] == "revision_unknown"
+
+
+def test_dialogue_run_not_marked_task_internal():
+    """普通对话轮不受任务内部判定影响，照常计分。"""
+    result = score_run(
+        [_metric("answer_relevance", 1.0), _metric("tool_contract", True)],
+        _evidence(retrievals=0), _DIALOGUE, score_revision=_V11,
+    )
+    assert result["status"] == "value"
+
+
+# ---------------------------------------------------------------------------
+# (h) 任务终态快照样本：任务指标为唯一权威口径，其余指标显式不适用
+# ---------------------------------------------------------------------------
+
+
+def _terminal_evidence(*, verified=True):
+    return {
+        "task_facts": {"status": "succeeded"},
+        "verification_scope": "status_only",
+        "side_effect_evidence": {
+            "expected": ["terminal_success"],
+            "verified": ["terminal_success"] if verified else [],
+        },
+        "applicability": {"agent.task_success": "applicable"},
+    }
+
+
+def _terminal_metrics(*, task_value):
+    task = dict(_metric("task_success", task_value), definition_id="agent.task_success")
+    return [
+        task,
+        dict(_metric("answer_relevance", status="skipped"), skip_reason="evidence_missing"),
+        dict(_metric("answer_faithfulness", status="skipped"), skip_reason="evidence_missing"),
+        dict(_metric("tool_contract", status="skipped"), skip_reason="evidence_missing"),
+    ]
+
+
+def test_terminal_evidence_snapshot_scores_task_only():
+    """终态快照仅承载任务终态证据：综合分 = task_success 值，其余指标
+    显式不适用（不得按缺证阻断为"证据不足"）。"""
+    result = score_run(
+        _terminal_metrics(task_value=True), _terminal_evidence(), {},
+        score_revision=_V11,
+    )
+    assert result["status"] == "value"
+    assert result["value"] == 1.0
+    assert result["components"] != []
+    for metric in ("agent.answer_relevance", "agent.answer_faithfulness",
+                   "agent.tool_contract"):
+        part = _component(result, metric)
+        assert part["status"] == "not_applicable", metric
+        assert part["reason"], metric
+
+
+def test_terminal_evidence_snapshot_beats_task_internal_round():
+    """终态快照绑定真实执行 run（task_worker）时不被任务内部轮判定遮蔽：
+    终态判分是任务质量唯一权威口径，优先于 task_internal 早退分支——
+    否则终态样本综合分恒 unscored/task_internal，终态链权威判分在
+    run-scores/会话综合分中永久不可见。"""
+    result = score_run(
+        _terminal_metrics(task_value=True), _terminal_evidence(),
+        _task_internal_run("task_worker"),
+        score_revision=_V11,
+    )
+    assert result["status"] == "value"
+    assert result["value"] == 1.0
+    assert "reason" not in result or result.get("reason") != "task_internal"
+
+
+def test_task_internal_regular_samples_still_unscored():
+    """任务内部轮的常规样本（无终态证据键）仍按 task_internal 不参与均值。"""
+    result = score_run(
+        [_metric("answer_relevance", 1.0)], _evidence(retrievals=0),
+        _task_internal_run("task_worker"),
+        score_revision=_V11,
+    )
+    assert result["status"] == "unscored"
+    assert result["reason"] == "task_internal"
+
+
+def test_terminal_evidence_failed_task_scores_zero():
+    """终态判分 false（交付未成功）：综合分 value 0.0，不是缺证。"""
+    result = score_run(
+        _terminal_metrics(task_value=False), _terminal_evidence(verified=False),
+        {}, score_revision=_V11,
+    )
+    assert result["status"] == "value"
+    assert result["value"] == 0.0
+
+
+def test_regular_snapshot_inference_unchanged():
+    """普通快照（无终态证据键）不触发终态专用口径，维持既有推理。"""
+    result = score_run(
+        [_metric("answer_relevance", 1.0), _metric("tool_contract", True)],
+        _evidence(retrievals=0), _DIALOGUE, score_revision=_V11,
+    )
+    assert result["status"] == "value"

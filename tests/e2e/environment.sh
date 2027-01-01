@@ -339,7 +339,7 @@ e2e_isolation_verify() {
   fi
   if [ -z "$mode" ]; then
     case "$(basename "${out:-}")" in
-      isolation-reverify.json|isolation-restart-reverify.json)
+      isolation-reverify.json|isolation-restart-reverify.json|isolation-restore-reverify.json)
         mode="rebuild-allowed" ;;
       *) mode="write-lock" ;;
     esac
@@ -373,9 +373,27 @@ sys.exit(0 if data.get("rebuild_evidence") else 1)
       local report_dir baseline guard_rc=0
       report_dir="${N_AGENT_E2E_REPORT_DIR:-${manifest%/*}}"
       baseline="$report_dir/isolation-restart-baseline.json"
+      # guard 是第二次读取，禁止在两次采集之间接管外部替换的实例。
+      # 候选清单通过身份比对后再原子替换，失败时保留原基线。
+      local candidate self_dir
+      self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || return 2
+      candidate="$(mktemp "$baseline.XXXXXX")" || return 2
       e2e_isolation_run guard "${N_AGENT_E2E_RUN_ID:-$(basename "$report_dir")}" \
-        > "$baseline" || guard_rc=$?
-      if [ "$guard_rc" -ne 0 ]; then
+        > "$candidate" || guard_rc=$?
+      if [ "$guard_rc" -ne 0 ] || ! python3 - "$self_dir" "$manifest" "$out" "$candidate" "$baseline" <<'PYBASE'
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from e2e_isolation import verify_identity
+
+previous, verified, candidate = (json.loads(Path(p).read_text()) for p in sys.argv[2:5])
+check = verify_identity(previous, candidate)
+if not check["matched"] or check["rebuild_evidence"] != verified["rebuild_evidence"]:
+    sys.exit(2)
+os.replace(sys.argv[4], sys.argv[5])
+PYBASE
+      then
+        rm -f "$candidate"
         echo "e2e_isolation_verify: 重建后基线重 derive 失败(退出码 $guard_rc)，按失去所有权处理" >&2
         return 2
       fi

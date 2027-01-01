@@ -308,6 +308,7 @@ def build_service(
     evaluation: FakeEvaluationService | None = None,
     enabled: bool = True,
     verify_window_seconds: int = 600,
+    execution_run_resolver: Any = None,
 ) -> tuple[EvaluationTaskTerminalService, FakeEvaluationService, FakeEvidenceStore]:
     clock = clock or FakeClock()
     evaluation = evaluation or FakeEvaluationService()
@@ -325,8 +326,18 @@ def build_service(
         enabled=enabled,
         scan_seconds=30.0,
         verify_window_seconds=verify_window_seconds,
+        execution_run_resolver=execution_run_resolver,
     )
     return service, evaluation, evidence
+
+
+def fake_execution_run_resolver(mapping: dict[str, str | None]) -> Any:
+    """清单 run_id -> 真实执行 agent_run 的假解析端口（未命中返回 None）。"""
+
+    async def resolve(value: str) -> str | None:
+        return mapping.get(value)
+
+    return resolve
 
 
 def manifest_for(
@@ -416,8 +427,9 @@ async def test_succeeded_within_word_count_judges_true():
     }
     # 提交成功后 link 关闭
     assert store.links["t1"]["status"] == "closed"
-    # 绑定真实执行 run（完成清单 run_id）与创建关联身份
-    assert request.target.run_id == "7"
+    # 绑定执行 run 身份：无解析端口时绝不写任务域 ID（清单 run_id=7 是
+    # task_runs.id），回落创建关联父 run（业务关联身份）
+    assert request.target.run_id == "run-9"
     assert request.target.session_id == "sess-1"
     assert request.target.trace_id is None
     assert request.target.span_id is None
@@ -1268,7 +1280,10 @@ async def test_status_only_success_freezes_version_across_retry():
 @pytest.mark.asyncio
 async def test_worker_identity_bound_when_manifest_exposes():
     """绑定缺口回归：完成清单携带 worker 执行 run 与 W3C traceparent
-    时，提交请求绑定真实执行 run 与真实 trace/span。"""
+    时，提交请求绑定真实执行 run 与真实 trace/span。
+
+    清单 run_id 是任务域 ID（task_runs.id=42）：经解析端口映射为真实
+    执行 agent_run，不把任务域 ID 写进 kind=agent_run 的运行身份。"""
     trace_id = "a" * 32
     span_id = "b" * 16
     manifest = manifest_for()
@@ -1277,12 +1292,54 @@ async def test_worker_identity_bound_when_manifest_exposes():
     tasks = {"t1": make_task(body="整理会议纪要")}
     store = FakeTerminalStore()
     store.seed(make_link(task_id="t1", protected_goal="整理会议纪要"))
-    service, evaluation, _ = build_service(store, tasks, manifests={"t1": manifest})
+    service, evaluation, _ = build_service(
+        store, tasks, manifests={"t1": manifest},
+        execution_run_resolver=fake_execution_run_resolver({"42": "task-run-abc"}),
+    )
     await service.scan_once()
     target = evaluation.requests[0].target
-    assert target.run_id == "42"
+    assert target.run_id == "task-run-abc"
     assert target.trace_id == trace_id
     assert target.span_id == span_id
+
+
+@pytest.mark.asyncio
+async def test_worker_identity_resolution_failure_falls_back_to_parent_run():
+    """解析端口未命中（任务域 run_id 无对应 agent_run）时回落创建关联
+    父 run，绝不把任务域 ID 写进 kind=agent_run 的运行身份。"""
+    tasks = {"t1": make_task(body="整理会议纪要")}
+    store = FakeTerminalStore()
+    store.seed(make_link(task_id="t1", protected_goal="整理会议纪要"))
+    service, evaluation, _ = build_service(
+        store, tasks,
+        manifests={"t1": manifest_for()},
+        execution_run_resolver=fake_execution_run_resolver({}),
+    )
+    await service.scan_once()
+    target = evaluation.requests[0].target
+    assert target.run_id == "run-9"
+    assert target.session_id == "sess-1"
+
+
+@pytest.mark.asyncio
+async def test_worker_identity_resolver_crash_falls_back_to_parent_run():
+    """解析端口故障 fail-soft：异常视为未命中，回落父 run 不中断提交。"""
+
+    async def broken(value: str) -> str | None:
+        raise RuntimeError("registry unavailable")
+
+    tasks = {"t1": make_task(body="整理会议纪要")}
+    store = FakeTerminalStore()
+    store.seed(make_link(task_id="t1", protected_goal="整理会议纪要"))
+    service, evaluation, _ = build_service(
+        store, tasks,
+        manifests={"t1": manifest_for()},
+        execution_run_resolver=broken,
+    )
+    await service.scan_once()
+    assert len(evaluation.requests) == 1
+    assert evaluation.requests[0].target.run_id == "run-9"
+    assert store.links["t1"]["status"] == "closed"
 
 
 @pytest.mark.asyncio
@@ -1299,7 +1356,8 @@ async def test_worker_identity_missing_left_empty():
     target = evaluation.requests[0].target
     assert target.trace_id is None
     assert target.span_id is None
-    assert target.run_id == "7"  # 完成清单 run_id 仍绑定
+    # 清单 run_id=7 是任务域 ID，无解析端口时回落创建关联父 run
+    assert target.run_id == "run-9"
 
 
 @pytest.mark.asyncio

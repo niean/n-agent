@@ -354,3 +354,27 @@ def coverage_triplet(
         complete_cases / case_denominator if case_denominator else None
     )
     return valid_coverage, decidable_coverage, complete_coverage
+
+
+def slot_content_digest(result: Mapping[str, object]) -> str:
+    """槽位内容判等摘要（plan T5，spec 1）。
+
+    参与判等的语义字段：状态（status）、类型化值（typed_value）、定义
+    版本（definition_version，投递侧结果行键为 metric_version 时等价
+    接受）、来源资格（provenance）、证据引用（evidence_hash）；传输标识
+    （result_id/job_id 等）与投递时间（created_at/evaluated_at）不参与。
+    载荷经领域规范 JSON（键排序、紧凑分隔符、禁非有限 float）计算
+    SHA-256；typed_value 含非有限 float 时抛 ContractError（数据非法，
+    调用方按完整性错误收敛）。"""
+    payload = {
+        "status": result.get("status"),
+        "typed_value": result.get("typed_value"),
+        "definition_version": str(
+            result.get("definition_version")
+            or result.get("metric_version")
+            or ""
+        ),
+        "provenance": str(result.get("provenance") or ""),
+        "evidence_hash": str(result.get("evidence_hash") or ""),
+    }
+    return canonical_digest(payload)

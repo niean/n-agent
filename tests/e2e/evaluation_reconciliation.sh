@@ -95,6 +95,12 @@ restore_evaluation_env() {
       docker compose up -d --force-recreate --no-deps --wait n-agent >/dev/null 2>&1); then
     echo "evaluation_reconciliation.sh: 评估 env 恢复失败（部署残留评估 override）" >&2
     [ "$result" -ne 0 ] || result=1
+  elif ! e2e_isolation_verify "$N_AGENT_E2E_ISOLATION_MANIFEST" \
+      "${N_AGENT_E2E_ISOLATION_MANIFEST%/*}/isolation-restore-reverify.json"; then
+    # 本轮受控恢复重建封口（T22 两段式身份）：随重建重 derive 基线，父入口
+    # EXIT write-lock 复核随新基线放行；复核失败按失去所有权处理。
+    echo "evaluation_reconciliation.sh: 恢复重建后基线重 derive 失败，按失去所有权处理" >&2
+    [ "$result" -ne 0 ] || result=1
   fi
   rm -rf "$EVAL_OVERRIDE_DIR" 2>/dev/null || true
   exit "$result"

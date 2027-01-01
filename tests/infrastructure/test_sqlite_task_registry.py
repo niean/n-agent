@@ -957,6 +957,40 @@ async def _claim(tmp_path, task_id="t_1", status=TaskStatus.QUEUED, **kw):
 
 
 @pytest.mark.asyncio
+async def test_finish_run_rejects_override_of_terminal_task(tmp_path):
+    """终态任务守卫（20261231 artifacts E2E 失败根因 L3）：任务已被用户
+    取消（CANCELLED）后，迟到 worker 收尾（waiting_approval 等）不得覆盖
+    任务状态；run 行收敛为终态并留审计事件。"""
+    reg = SQLiteTaskRegistry(str(tmp_path / "t.db"))
+    await reg.create_task(_task("t_1", "x", status=TaskStatus.QUEUED))
+    claim = await reg.claim_task("t_1", claim_lock="L1", lease_seconds=900)
+    assert claim is not None
+    # 用户取消（L2 修复后的 cancel 落库路径：仅改 status，claim 字段保留）
+    await reg.update_task(
+        "t_1", {"status": TaskStatus.CANCELLED}, claim.task.version,
+    )
+    cmd = FinishRunCommand(
+        task_id="t_1",
+        run_id=claim.run.id,
+        claim_lock="L1",
+        outcome=TaskRunOutcome.WAITING_APPROVAL,
+        target_task_status=TaskStatus.WAITING_APPROVAL,
+    )
+    with pytest.raises(TaskConflictError):
+        await reg.finish_run(cmd)
+    # 任务状态保持 CANCELLED，未被覆盖
+    task = await reg.get_task("t_1")
+    assert task.status == TaskStatus.CANCELLED
+    # run 行已收敛为终态（否则只能等租约回收）
+    runs = await reg.list_runs("t_1")
+    assert runs[0].status == TaskRunStatus.COMPLETED
+    # 留审计事件，且不产生 finished 终态事件（避免通知投递）
+    events = await reg.list_events("t_1")
+    assert any(e.kind == "late_finish_task_terminal" for e in events)
+    assert not any(e.kind == "finished" for e in events)
+
+
+@pytest.mark.asyncio
 async def test_finish_run_completed(tmp_path):
     reg = SQLiteTaskRegistry(str(tmp_path / "t.db"))
     await reg.create_task(_task("t_1", "x", status=TaskStatus.QUEUED))

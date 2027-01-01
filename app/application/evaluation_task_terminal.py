@@ -34,7 +34,7 @@ import asyncio
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Awaitable, Callable, Mapping, Protocol
 
 from app.application.evaluation_capture import (
     CAPTURE_SNAPSHOT_SCHEMA_VERSION,
@@ -290,6 +290,7 @@ class EvaluationTaskTerminalService:
         scan_seconds: float = 30.0,
         verify_window_seconds: int = 600,
         counters: EvaluationCaptureCounters | None = None,
+        execution_run_resolver: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         self._task_reader = task_reader
         self._manifest_reader = manifest_reader
@@ -298,6 +299,7 @@ class EvaluationTaskTerminalService:
         self._constraints = constraints
         self._evidence_store = evidence_store
         self._evaluation_service = evaluation_service
+        self._execution_run_resolver = execution_run_resolver
         self._clock = clock or (
             lambda: datetime.now(timezone.utc)
         )
@@ -829,6 +831,26 @@ class EvaluationTaskTerminalService:
 
     # -- 终态快照构建与提交 ------------------------------------------------------
 
+    async def _resolve_execution_run(self, value: str) -> str | None:
+        """任务域 run_id -> 真实执行 agent_run（fail-soft，见注入端口）。
+
+        解析端口缺失、未命中或故障一律返回 None，由调用方回落创建关联
+        父 run；不抛异常、不中断终态提交（与相邻读端口 fail-soft 同口径）。
+        """
+        resolver = self._execution_run_resolver
+        if resolver is None:
+            return None
+        try:
+            return await resolver(value)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "execution run resolution failed for %s (%s)",
+                value, type(exc).__name__, exc_info=True,
+            )
+            return None
+
     async def _build_and_submit(
         self,
         *,
@@ -860,14 +882,20 @@ class EvaluationTaskTerminalService:
         )
         # 绑定真实执行 run 与 worker trace/span（spec：关联实际执行身份，
         # 无可用观测身份则留空，绝不构造假 ID）。执行 run 以完成清单的
-        # run_id 为准；缺失时回落创建关联的父 run（业务关联身份）。
-        # trace 身份来自清单携带的 W3C traceparent 载体（与采集端同一
-        # 解析权威，非法/缺失一律留空）。
+        # run_id 为准，但清单 run_id 是任务域 ID（task_runs.id），须经
+        # 解析端口映射为真实执行 agent_run（agent_runs.id）；解析端口
+        # 缺失/未命中/故障时回落创建关联的父 run（业务关联身份），绝不
+        # 把任务域 ID 写进 kind=agent_run 的运行身份。trace 身份来自清单
+        # 携带的 W3C traceparent 载体（与采集端同一解析权威，非法/缺失
+        # 一律留空）。
         exec_run_id = (
             manifest.get("run_id") if isinstance(manifest, Mapping) else None
         )
-        if exec_run_id is None or exec_run_id == "":
+        if exec_run_id is None or str(exec_run_id) == "":
             exec_run_id = link.get("parent_run_id")
+        else:
+            resolved = await self._resolve_execution_run(str(exec_run_id))
+            exec_run_id = resolved if resolved else link.get("parent_run_id")
         trace_id, span_id = _identity_from_trace_carrier(
             manifest if isinstance(manifest, Mapping) else None,
         )

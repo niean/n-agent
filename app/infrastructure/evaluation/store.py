@@ -159,6 +159,7 @@ from app.domain.evaluation.errors import (
     EvaluationStaleSequenceError,
     EvaluationStoreError,
 )
+from app.domain.evaluation.gate_contract import slot_content_digest
 from app.domain.evaluation.models import (
     EvaluationValidationError,
     canonical_json_bytes,
@@ -3589,7 +3590,7 @@ class SQLiteEvaluationStore:
                 job_id = result.get("job_id")
                 if job_id is not None:
                     job = conn.execute(
-                        "SELECT status, lease_token, sample_id FROM "
+                        "SELECT status, lease_token, sample_id, experiment_id, replicate, idempotency_key, requested_by, definition_id, definition_version FROM "
                         "evaluation_jobs WHERE job_id = ?",
                         (job_id,),
                     ).fetchone()
@@ -3632,7 +3633,15 @@ class SQLiteEvaluationStore:
                             "WHERE job_id = ? AND lease_token = ?",
                             (new_status, now_str, job_id, lease_token),
                         )
+                if (job_id and job["experiment_id"]
+                        and (job["idempotency_key"] or "").startswith("slot-rerun:")
+                        and job["requested_by"].startswith("slot_rerun:")):
+                    previous = job["requested_by"].removeprefix("slot_rerun:")
+                    self._validate_rerun_source(conn, job, result, previous)
+                    result = {**result, "supersedes_result_id": previous}
                 result_id = self._insert_result(conn, result, now_str)
+                if job_id and job["experiment_id"]:
+                    self._commit_experiment_slot(conn, job, result, result_id, now_str)
                 dispatch = result.get("vision_dispatch")
                 if isinstance(dispatch, Mapping):
                     self._insert_vision_dispatch(
@@ -3981,6 +3990,91 @@ class SQLiteEvaluationStore:
             raise ValueError(f"槽位坐标 replicate 必须为非负整数: {replicate!r}")
         return experiment_id, case_id, int(replicate), metric
 
+    @staticmethod
+    def _rerun_key(slot, revision, auth_id):
+        return "slot-rerun:" + _json_dumps([*slot, revision, auth_id])
+
+    def _validate_rerun_source(self, conn, job, result, previous):
+        """仅允许当前授权的同样本同定义作业替换原结果。"""
+        row = conn.execute(
+            "SELECT g.case_id,g.revision,g.last_auth_request_id "
+            "FROM evaluation_results r JOIN evaluation_jobs j ON j.job_id=r.job_id "
+            "JOIN evaluation_samples s ON s.sample_id=j.sample_id "
+            "JOIN evaluation_gate_slot_state g ON g.experiment_id=j.experiment_id "
+            "AND g.replicate=j.replicate AND g.metric=r.metric_name "
+            "WHERE r.result_id=? AND j.experiment_id=? AND j.replicate=? "
+            "AND j.sample_id=? AND j.definition_id=? AND j.definition_version=? "
+            "AND r.metric_name=? AND g.current_result_ref IS NULL "
+            "AND instr(s.producer_event_id, 'experiment:' || g.experiment_id || ':' || "
+            "g.case_id || '#r' || g.replicate || ':')=1",
+            (previous, job["experiment_id"], job["replicate"], job["sample_id"],
+             job["definition_id"], job["definition_version"], result["metric_name"]),
+        ).fetchone()
+        if row is None or job["idempotency_key"] != self._rerun_key(
+            (job["experiment_id"], row["case_id"], job["replicate"], result["metric_name"]),
+            row["revision"], row["last_auth_request_id"],
+        ):
+            raise EvaluationConflictError("重跑作业与授权槽位不匹配")
+
+    def _commit_experiment_slot(self, conn, job, result, result_id, now):
+        """与评分同事务发布执行槽位，旧作业迟到只留历史。"""
+        sample = conn.execute(
+            "SELECT producer_event_id FROM evaluation_samples WHERE sample_id=?",
+            (job["sample_id"],),
+        ).fetchone()
+        prefix = f"experiment:{job['experiment_id']}:"
+        if not sample or not sample[0].startswith(prefix):
+            return
+        case, separator, suffix = sample[0][len(prefix):].rpartition(f"#r{job['replicate']}:")
+        if not case or not separator or not (suffix == "root" or suffix.startswith("retrieval:")):
+            return
+        slot = (job["experiment_id"], case, job["replicate"], result["metric_name"])
+        state = conn.execute(
+            "SELECT revision,last_auth_request_id,current_result_ref FROM evaluation_gate_slot_state "
+            "WHERE experiment_id=? AND case_id=? AND replicate=? AND metric=?", slot,
+        ).fetchone()
+        if state is None:
+            conn.execute(
+                "INSERT INTO evaluation_gate_slot_state "
+                "(experiment_id,case_id,replicate,metric,current_result_ref,content_digest,updated_at) "
+                "VALUES (?,?,?,?,?,?,?)", (*slot, result_id, slot_content_digest(result), now),
+            )
+        elif state["current_result_ref"] is None and job["idempotency_key"] == self._rerun_key(
+            slot, state["revision"], state["last_auth_request_id"]
+        ):
+            conn.execute(
+                "UPDATE evaluation_gate_slot_state SET current_result_ref=?,content_digest=?,updated_at=? "
+                "WHERE experiment_id=? AND case_id=? AND replicate=? AND metric=?",
+                (result_id, slot_content_digest(result), now, *slot),
+            )
+
+    def _enqueue_authorized_rerun(self, conn, slot, revision, auth_id, result_ref):
+        """复用原样本与定义。授权、清空旧引用、入队原子提交。"""
+        source = conn.execute(
+            "SELECT j.*,s.snapshot_ref,s.producer_event_id FROM evaluation_results r "
+            "JOIN evaluation_jobs j ON r.job_id=j.job_id "
+            "JOIN evaluation_samples s ON j.sample_id=s.sample_id "
+            "WHERE r.result_id=? AND j.experiment_id=? AND j.replicate=? AND r.metric_name=?",
+            (result_ref, slot[0], slot[2], slot[3]),
+        ).fetchone()
+        if source is None:
+            raise EvaluationConflictError("槽位无可重评的当前结果")
+        prefix = f"experiment:{slot[0]}:{slot[1]}#r{slot[2]}:"
+        if not source["producer_event_id"].startswith(prefix) or not source["snapshot_ref"]:
+            raise EvaluationConflictError("槽位样本归属不符或快照已失效")
+        if self._sample_id_blocked_by_tombstone(conn, source["sample_id"]):
+            raise EvaluationDeletionConflictError("槽位样本已删除")
+        job_id = uuid4().hex
+        now = _iso()
+        conn.execute(
+            "INSERT INTO evaluation_jobs(job_id,sample_id,definition_id,definition_version,"
+            "experiment_id,replicate,requested_by,idempotency_key,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (job_id, source["sample_id"], source["definition_id"], source["definition_version"],
+             slot[0], slot[2], f"slot_rerun:{result_ref}", self._rerun_key(slot, revision, auth_id), now, now),
+        )
+        return job_id
+
     async def record_slot_result(
         self,
         experiment_id: str,
@@ -4128,6 +4222,7 @@ class SQLiteEvaluationStore:
         auth_request_id: str,
         *,
         rerun_limit: int,
+        enqueue: bool = False,
     ) -> Mapping[str, Any]:
         """授权冲突槽位重跑（plan T5，spec 1）。
 
@@ -4149,6 +4244,7 @@ class SQLiteEvaluationStore:
             expected_revision,
             auth_request_id,
             rerun_limit,
+            enqueue,
         )
 
     def _authorize_slot_rerun_sync(
@@ -4160,6 +4256,7 @@ class SQLiteEvaluationStore:
         expected_revision: int,
         auth_request_id: str,
         rerun_limit: int,
+        enqueue: bool = False,
     ) -> Mapping[str, Any]:
         self._gate_slot_key_params(experiment_id, case_id, replicate, metric)
         if isinstance(expected_revision, bool) or not isinstance(
@@ -4196,11 +4293,16 @@ class SQLiteEvaluationStore:
                     row["last_auth_request_id"] is not None
                     and row["last_auth_request_id"] == auth_request_id
                 ):
+                    existing = conn.execute(
+                        "SELECT job_id FROM evaluation_jobs WHERE idempotency_key=?",
+                        (self._rerun_key(key, row["revision"], auth_request_id),),
+                    ).fetchone()
                     # 同一授权请求重放：幂等返回首次结果，不再扣额度
                     conn.commit()
                     return {
                         "authorized": True,
                         "idempotent": True,
+                        "job_id": existing[0] if existing else None,
                         "auth_request_id": auth_request_id,
                         "revision": int(row["revision"]),
                         "rerun_count": int(row["rerun_count"]),
@@ -4225,6 +4327,9 @@ class SQLiteEvaluationStore:
                         f"metric={metric!r} expected={int(expected_revision)} "
                         f"current={int(row['revision'])}"
                     )
+                job_id = self._enqueue_authorized_rerun(
+                    conn, key, expected_revision + 1, auth_request_id, row["current_result_ref"]
+                ) if enqueue else None
                 cursor = conn.execute(
                     "UPDATE evaluation_gate_slot_state SET "
                     "revision = revision + 1, rerun_count = rerun_count + 1, "
@@ -4250,6 +4355,7 @@ class SQLiteEvaluationStore:
                 return {
                     "authorized": True,
                     "idempotent": False,
+                    "job_id": job_id,
                     "auth_request_id": auth_request_id,
                     "revision": int(row["revision"]) + 1,
                     "rerun_count": int(row["rerun_count"]) + 1,

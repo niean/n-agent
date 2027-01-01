@@ -305,7 +305,8 @@ JSON
   code_digest="$(cat "$SCRIPT_DIR/evaluation_e2e.sh" "$SCRIPT_DIR/run.sh" \
     "$SCRIPT_DIR/result_report.py" "$SCRIPT_DIR/e2e_verdicts.py" \
     "$SCRIPT_DIR/e2e_isolation.py" "$SCRIPT_DIR/environment.sh" \
-    "$SCRIPT_DIR/evaluation_kb_checker.py" "$SCRIPT_DIR/evaluation_kb_adapter.py" \
+    "$SCRIPT_DIR/evaluation_dedicated.py" "$SCRIPT_DIR/evaluation_kb_instance.sh" "$SCRIPT_DIR/evaluation_kb_checker.py" "$SCRIPT_DIR/evaluation_kb_adapter.py" \
+    "$SCRIPT_DIR/fixtures/evaluation-gate-smoke/frozen-samples.json" \
     "$SCRIPT_DIR/e2e_artifact_assert.py" \
     | shasum -a 256 | awk '{print $1}')"
   # 工作树摘要：HEAD + git diff HEAD（tracked 文件内容变更）+ porcelain 列出
@@ -362,15 +363,10 @@ run_kb_isolated_check() { # KB 隔离检查（spec 第 3 节 / AC03 / AC04）
   # 不依赖本套件的评估 override 与 force-recreate。适配器阻断（如 N-KB
   # 未交付 index_id 路由，默认库回退）→ 检查 FAIL，中止质量结论。
   local kb_json kb_verdict kb_reasons kb_rc=0
-  compose exec -T n-agent mkdir -p "/app/locals/eval-e2e-datasets-$RUN_TAG" || true
-  compose cp "$SCRIPT_DIR/evaluation_kb_checker.py" "n-agent:/app/locals/eval-e2e-kb-checker-$RUN_TAG.py" \
-    || { record_check kb-isolated-recall FAIL "verdict=pass" "checker copy failed" "evaluation_kb_checker.py 拷贝容器失败"; return 0; }
-  compose cp "$SCRIPT_DIR/evaluation_kb_adapter.py" "n-agent:/app/locals/eval-e2e-kb-adapter-$RUN_TAG.py" \
-    || { record_check kb-isolated-recall FAIL "verdict=pass" "adapter copy failed" "evaluation_kb_adapter.py 拷贝容器失败"; return 0; }
-  compose cp "$REPO_ROOT/evaluations/datasets/kb-smoke-v1" "n-agent:/app/locals/eval-e2e-datasets-$RUN_TAG/" \
-    || { record_check kb-isolated-recall FAIL "verdict=pass" "dataset copy failed" "kb-smoke-v1 数据集拷贝容器失败"; return 0; }
-  kb_json="$(compose exec -T -e N_AGENT_E2E_KB_RUN_TAG="$RUN_TAG" \
-    n-agent python "/app/locals/eval-e2e-kb-adapter-$RUN_TAG.py" 2>"$TMP_DIR/kb-adapter.err")" || kb_rc=$?
+  local agent_image
+  agent_image="$(docker inspect --format '{{.Image}}' "$(compose ps -q n-agent)")" || agent_image=""
+  kb_json="$(bash "$SCRIPT_DIR/evaluation_kb_instance.sh" "$RUN_TAG" "$agent_image" \
+    2>"$TMP_DIR/kb-adapter.err")" || kb_rc=$?
   printf '%s' "$kb_json" > "$REPORT_DIR/kb-check.json" 2>/dev/null || true
   kb_verdict="$(printf '%s' "$kb_json" | jq -r '.verdict // ""' 2>/dev/null || true)"
   kb_reasons="$(printf '%s' "$kb_json" | jq -r '(.reasons // []) | join("; ")' 2>/dev/null || true)"
@@ -558,14 +554,14 @@ JSON
 }
 
 # 账本只读核验（容器内 python sqlite3，只读不写；SQL 由脚本固定，无注入面）
-ledger_query() { # ledger_query <sql>
-  compose exec -T n-agent python - "$EVALUATION_DB" "$1" <<'PY'
+ledger_query() { # ledger_query <sql> [bound parameters...]
+  compose exec -T n-agent python - "$EVALUATION_DB" "$@" <<'PY'
 import json, sqlite3, sys
 
 conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 try:
-    rows = [dict(r) for r in conn.execute(sys.argv[2]).fetchall()]
+    rows = [dict(r) for r in conn.execute(sys.argv[2], sys.argv[3:]).fetchall()]
 except Exception as exc:
     print(json.dumps({"error": str(exc)}, ensure_ascii=False))
     raise SystemExit(1)
@@ -831,7 +827,7 @@ cleanup() {
 
   # 容器内本轮 scratch 文件清理（best-effort；恢复重建前容器仍在运行；
   # 含 KB 隔离账本与终态关闭负例 scratch 库，逐轮不残留）
-  compose exec -T n-agent sh -c "rm -rf '/app/locals/eval-e2e-datasets-$RUN_TAG' '/app/locals/eval-e2e-kb-snapshots-$RUN_TAG' '/app/locals/eval-e2e-gate-$RUN_TAG' '/app/locals/eval-e2e-checks-$RUN_TAG'; rm -f '/app/locals/eval-e2e-kb-checker-$RUN_TAG.py' '/app/locals/eval-e2e-kb-adapter-$RUN_TAG.py' '/app/locals/eval-e2e-kb-ledger-$RUN_TAG.db' '/app/locals/eval-e2e-artifact-assert-$RUN_TAG.py' '/app/locals/eval-e2e-terminal-$RUN_TAG.db'" >/dev/null 2>&1 || true
+  compose exec -T n-agent sh -c "rm -rf '/app/locals/eval-e2e-gate-$RUN_TAG' '/app/locals/eval-e2e-checks-$RUN_TAG'; rm -f '/app/locals/eval-e2e-artifact-assert-$RUN_TAG.py' '/app/locals/eval-e2e-terminal-$RUN_TAG.db'" >/dev/null 2>&1 || true
 
   # 套件判定收口（T8）：冻结清单 + 检查记录 → v3 单层 verdict；退出契约
   # 0=PASS、3=BLOCKED、2=FAIL/判定错误。
@@ -902,9 +898,21 @@ PY
   [ -z "$EVALUATION_OVERRIDE" ] || rm -rf "$(dirname "$EVALUATION_OVERRIDE")" 2>/dev/null || true
   if [ -n "$ORIGINAL_FILES" ] && [ "$RESTORE_BLOCKED" = "0" ]; then
     # 环境恢复：按原 COMPOSE_FILE 重建（不残留评估 override 注入）
-    (cd "$DOCKER_DIR" && COMPOSE_FILE="$ORIGINAL_FILES" \
-      docker compose up -d --force-recreate --no-deps --wait n-agent >/dev/null 2>&1) \
-      || { echo "FAIL: evaluation env restore failed" >&2; final_rc=1; }
+    if (cd "$DOCKER_DIR" && COMPOSE_FILE="$ORIGINAL_FILES" \
+      docker compose up -d --force-recreate --no-deps --wait n-agent >/dev/null 2>&1); then
+      # 本轮受控恢复重建封口（T22 两段式身份）：恢复重建是 cleanup 复核
+      # 通过后本套件自己的重建，允许实例 ID 变化并随重建重 derive 基线，
+      # 父入口 EXIT write-lock 复核随新基线放行；外部易手仍由 cleanup
+      # 复核与父入口复核拒绝恢复。复核失败按失去所有权处理，不判通过。
+      if ! e2e_isolation_verify "$N_AGENT_E2E_ISOLATION_MANIFEST" \
+          "${N_AGENT_E2E_ISOLATION_MANIFEST%/*}/isolation-restore-reverify.json"; then
+        echo "FAIL: 恢复重建后基线重 derive 失败，按失去所有权处理" >&2
+        final_rc=2
+      fi
+    else
+      echo "FAIL: evaluation env restore failed" >&2
+      final_rc=1
+    fi
   fi
   # 共享 C 类配置恢复：仅还原本轮 PATCH 的 enabled/sampling 原值（漂移即停写）
   if [ "$RESTORE_BLOCKED" = "0" ]; then
@@ -966,38 +974,99 @@ KB_DATASET_VERSION="$(jq -r '.dataset_version // ""' "$REPO_ROOT/evaluations/dat
 # 冻结清单（spec 第 2 节）：suite、代码与工作树摘要、镜像、配置摘要、来源、
 # 采样率、策略与检查清单落 REPORT_DIR；测试后不可缩小（判定按冻结清单左
 # 连接计数，缺行计失败）。
+# T23 在产生样本前冻结唯一会话。历史会话清理会使旧样本快照失效。
+GATE_FROZEN_DECL="$SCRIPT_DIR/fixtures/evaluation-gate-smoke/frozen-samples.json"
+GATE_DECL_ANCHOR="$(python3 - "$GATE_FROZEN_DECL" "$RUN_TAG" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+doc = json.loads(Path(sys.argv[1]).read_text())
+samples = doc["frozen_samples"]
+canonical = json.dumps(samples, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+if hashlib.sha256(canonical.encode()).hexdigest() != doc["declaration_digest"]:
+    sys.exit("冻结样本声明摘要不符")
+sample, = samples
+if sample["metric_name"] != "agent.tool_contract":
+    sys.exit("冻结样本指标不符")
+print(sample["session_anchor"].replace("{run_tag}", sys.argv[2]))
+PY
+)" || fail "冻结样本声明无效"
+[ "$GATE_DECL_ANCHOR" = "eval-e2e-recon-1-$RUN_TAG" ] || fail "冻结会话与本轮 recon-1 不符"
+
+gate_source_rows() {
+  ledger_query "SELECT s.sample_id, s.snapshot_ref, json_extract(s.target_json, '$.subject_id') AS subject_id
+    FROM evaluation_samples s
+    WHERE json_extract(s.target_json, '$.session_id') = ?
+      AND json_extract(s.target_json, '$.kind') = 'agent_run'
+      AND s.snapshot_ref IS NOT NULL AND s.snapshot_ref != ''
+      AND EXISTS (SELECT 1 FROM evaluation_jobs j JOIN evaluation_results r ON r.job_id = j.job_id
+                  WHERE j.sample_id = s.sample_id AND j.experiment_id IS NULL
+                    AND r.metric_name = 'agent.tool_contract' AND r.status = 'value'
+                    AND r.provenance = 'automatic')
+    ORDER BY s.sample_id" "$1"
+}
+
 freeze_suite_checklist
 
-# 依赖前置项（专用实例相关，spec 第 5/8 节）：专用环境（spec-261219-
-# dedicated-instance）未交付，视觉正例（AC05 四项条件）与任务终态主流程
-# （AC06/07）登记为已冻结延期项——不计通过数，总判定不得输出 PASS。
-# AC06/07 的可独立执行部分已另行真实执行：终态关闭负例
-# （terminal-disabled-negative，见 run_terminal_disabled_check）。
-#
-# T20(b) 延期项转正探针（只升不降）：依赖标识旋钮缺失时保持
-# SKIP(dependency_missing)；依赖标识存在（专用实例旋钮
-# N_AGENT_E2E_DEDICATED_*、D135/D136 生产接线标志、副作用适配器能力标志）
-# 时调用对应真实检查探针——探针未接线或未通过按 FAIL 落盘，禁止执行→SKIP
-# 回退，消除 stale-freeze。预期声明沿用冻结清单 expected_skip（SKIP 路径
-# 按 reason=dependency_missing 精确匹配；执行路径不经 expected_skip）。
-# 交付对应依赖的任务须同时：设置依赖标识旋钮 + 接线 e2e_probe_* 真实检查。
-e2e_deferred_probe record_check vision-positive-dedicated \
+# 五项共用一次断网实例，探针只读取本轮实际执行的证据。
+dedicated_evidence() {
+  local id="$1" predicate="$2" evidence
+  [ "$dedicated_rc" -eq 0 ] || return 1
+  evidence="$(jq -ce --arg id "$id" "
+    def nonempty_id: type == \"string\" and length > 0;
+    select(.failures | type == \"object\" and (has(\$id) | not)) |
+    .results[\$id] | select($predicate) | {target:.}" "$dedicated_file")" || return 1
+  record_check "$id" PASS "$expected" "dedicated-checks.json#$id" "" "" "$evidence"
+}
+e2e_probe_vision_positive_dedicated() {
+  dedicated_evidence vision-positive-dedicated '(.result_id | nonempty_id) and .calls == 1 and (.sha256 | test("^[a-f0-9]{64}$"))'
+}
+e2e_probe_task_terminal_dedicated() {
+  dedicated_evidence task-terminal-dedicated 'length == 3 and all(.[]; (.result_id | nonempty_id) and (.task_id | nonempty_id))
+    and .["failed-task"].value == false
+    and .["task-artifact-chat"].value == true and (.["task-artifact-chat"].artifacts | length == 1)
+    and .["task-artifact-cmd"].value == true and (.["task-artifact-cmd"].artifacts | length == 2)'
+}
+e2e_probe_slot_rerun_delivery() {
+  dedicated_evidence slot-rerun-delivery '(.job_id | nonempty_id) and (.experiment_id | nonempty_id) and .revision == 1'
+}
+e2e_probe_business_terminal_wiring() {
+  dedicated_evidence business-terminal-wiring '(.basis_ref | nonempty_id) and (.experiment_id | nonempty_id)'
+}
+e2e_probe_real_side_effect_target() {
+  dedicated_evidence real-side-effect-target '(.experiment_id | nonempty_id) and .artifacts == 100 and .state == "gate_pass"'
+}
+run_dedicated_checks() {
+  local dedicated_file="$REPORT_DIR/dedicated-checks.json" dedicated_rc=0 agent_image
+  agent_image="$(docker inspect --format '{{.Image}}' "$(compose ps -q n-agent)")" || agent_image=""
+  docker run --rm --network none --pull=never -v "$SCRIPT_DIR:/probe:ro" \
+    -e PYTHONPATH=/probe:/app \
+    -e N_AGENT_TASK_DISPATCH_INTERVAL_SECONDS=1 \
+    -e N_AGENT_EVALUATION_ENABLED=true \
+    -e N_AGENT_EVALUATION_VISION_ENABLED=true \
+    -e N_AGENT_EVALUATION_CAPTURE_ENABLED=true \
+    -e N_AGENT_EVALUATION_TASK_TERMINAL_ENABLED=true \
+    -e N_AGENT_EVALUATION_TASK_TERMINAL_SCAN_SECONDS=1 \
+    -e N_AGENT_EVALUATION_WORKER_CONCURRENCY=4 \
+    -e N_AGENT_EVALUATION_DAILY_CALL_CEILING=1000 \
+    -e N_AGENT_PROVIDER_MODEL=gpt-4o-mini \
+    -e N_AGENT_PROVIDER_BASE_URL=http://127.0.0.1:9203/v1 \
+    -e N_AGENT_PROVIDER_API_KEY=synthetic "$agent_image" python /probe/evaluation_dedicated.py >"$dedicated_file" 2>"$TMP_DIR/dedicated.err" || dedicated_rc=$?
+  local N_AGENT_E2E_DEDICATED_VISION=1
+  e2e_deferred_probe record_check vision-positive-dedicated \
   N_AGENT_E2E_DEDICATED_VISION "PASS（专用实例视觉四项齐备）" e2e_probe_vision_positive_dedicated
-e2e_deferred_probe record_check task-terminal-dedicated \
+  local N_AGENT_E2E_DEDICATED_TASK_TERMINAL=1
+  e2e_deferred_probe record_check task-terminal-dedicated \
   N_AGENT_E2E_DEDICATED_TASK_TERMINAL "PASS（evaluation_task_terminal_enabled=true 专用实例）" e2e_probe_task_terminal_dedicated
-
-# 依赖前置项（spec 第 8 节 AC18 三项延期声明，T12 审阅登记补冻结；T20 转正
-# 探针接线）：D135 槽位授权重跑投递管道未接线、D136 业务终态落账写入方未
-# 接线（两者修复归后续投递改造任务，见 debt-tracker D135/D136）、真实副
-# 作用适配器未交付（100 例真实 run 的 side_effect_evidence 目标适配器，
-# spec 第 71 行）——均登记为已冻结延期项（仅 e2e 层）、不计通过数；对应
-# 集成检查（矩阵/门禁/判负注入）仍必跑，不因延期豁免。
-e2e_deferred_probe record_check slot-rerun-delivery \
+  local N_AGENT_E2E_D135_DELIVERY_WIRED=1
+  e2e_deferred_probe record_check slot-rerun-delivery \
   N_AGENT_E2E_D135_DELIVERY_WIRED "PASS（授权重跑后新 job 自动投递并恢复判定）" e2e_probe_slot_rerun_delivery
-e2e_deferred_probe record_check business-terminal-wiring \
+  local N_AGENT_E2E_D136_TERMINAL_WIRED=1
+  e2e_deferred_probe record_check business-terminal-wiring \
   N_AGENT_E2E_D136_TERMINAL_WIRED "PASS（business_error 结局经生产 worker 写入业务终态）" e2e_probe_business_terminal_wiring
-e2e_deferred_probe record_check real-side-effect-target \
+  local N_AGENT_E2E_SIDE_EFFECT_ADAPTER=1
+  e2e_deferred_probe record_check real-side-effect-target \
   N_AGENT_E2E_SIDE_EFFECT_ADAPTER "PASS（100 例真实 run 经可核实副作用证据适配器）" e2e_probe_real_side_effect_target
+}
 
 # Langfuse 项目凭据（docker/langfuse/.env；值不回显）
 LF_PUBLIC_KEY="$(awk -F= '/^LANGFUSE_INIT_PROJECT_PUBLIC_KEY=/{print $2; exit}' "$DOCKER_DIR/langfuse/.env" | tr -d '\r')"
@@ -1036,6 +1105,7 @@ TRACE_PAGE_URL="$(json_field '.links.Trace // ""')"
 # KB 隔离检查（拆出整套服务重建初始化路径；预检通过即运行）
 # ---------------------------------------------------------------------------
 run_kb_isolated_check
+run_dedicated_checks
 
 # 终态关闭负例（AC07 关闭分支，本地隔离集成；正例依赖前置见下方登记）
 run_terminal_disabled_check
@@ -1225,7 +1295,7 @@ LOKI_MATCHED=0
 LOKI_OK=0
 for i in $(seq 1 "$SCORE_WAIT_ATTEMPTS"); do
   LOKI_RAW="$(loki_query_raw '{service_name="n-agent"} |~ "gen_ai[.]evaluation[.]result"' "$LOKI_SINCE")"
-  LOKI_MATCHED="$(ROWS_JSON="$RECON_ROWS" LOKI_RAW="$LOKI_RAW" python3 -c 'import json, os; rows = json.loads(os.environ["ROWS_JSON"]); raw = os.environ["LOKI_RAW"]; print(len([r for r in rows if r["result_id"] in raw]))' 2>/dev/null || echo 0)"
+  LOKI_MATCHED="$(ROWS_JSON="$RECON_ROWS" LOKI_RAW="$LOKI_RAW" python3 -c 'import json, os; rows = json.loads(os.environ["ROWS_JSON"]); raw = os.environ["LOKI_RAW"]; print(len({r["result_id"] for r in rows if r.get("result_id") and r["result_id"] in raw}))' 2>/dev/null || echo 0)"
   if [ "$LOKI_MATCHED" -ge 3 ]; then
     LOKI_OK=1
     break
@@ -1363,8 +1433,25 @@ fi
 report_case begin experiment
 # replay：在线捕获样本的快照重评分（不调业务目标；evaluator 重放 Judge）。
 # 真实在线 replay 保留为独立冒烟：校准值只作诊断，不计正式达标（spec 第 6 节）。
+# 只接受指定会话唯一的在线样本，不按评分值挑选。冻结后再执行两次回放。
+freeze_gate_source() {
+  REPLAY_GATE_SAMPLE=""
+  REPLAY_GATE_SUBJECT=""
+  REPLAY_GATE_DRIFT=""
+  GATE_DECL_ROW="$(gate_source_rows "$GATE_DECL_ANCHOR")" || GATE_DECL_ROW=""
+  if printf '%s' "$GATE_DECL_ROW" | jq -e 'type == "array" and length == 1 and (.[0].sample_id | strings | length > 0)' >/dev/null; then
+    REPLAY_GATE_SAMPLE="$(printf '%s' "$GATE_DECL_ROW" | jq -r '.[0].sample_id')"
+    REPLAY_GATE_SUBJECT="$(printf '%s' "$GATE_DECL_ROW" | jq -r '.[0].subject_id')"
+    case "$REPLAY_GATE_SUBJECT" in
+      "$GATE_DECL_ANCHOR":?*) ;;
+      *) REPLAY_GATE_DRIFT="subject 与声明会话不符" ;;
+    esac
+    printf '%s\n' "$GATE_DECL_ROW" > "$REPORT_DIR/replay-source.json"
+  fi
+}
+freeze_gate_source
 # 选样确定性化（T23）：RECON_SEED 时间下限内按 created_at+sample_id 排序取最早
-REPLAY_SAMPLE_ID="$(ledger_query "SELECT j.sample_id FROM evaluation_jobs j JOIN evaluation_results r ON r.job_id = j.job_id WHERE r.metric_name = '$METRIC_JUDGE' AND r.status = 'value' AND r.created_at >= '$RECON_SEED' ORDER BY r.created_at, j.sample_id LIMIT 1" | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["sample_id"])' 2>/dev/null || true)"
+REPLAY_SAMPLE_ID="$(ledger_query "SELECT j.sample_id FROM evaluation_jobs j JOIN evaluation_results r ON r.job_id = j.job_id JOIN evaluation_samples s ON s.sample_id = j.sample_id WHERE j.experiment_id IS NULL AND json_extract(s.target_json, '$.session_id') = ? AND r.metric_name = '$METRIC_JUDGE' AND r.status = 'value' AND r.created_at >= '$RECON_SEED' ORDER BY r.created_at, j.sample_id LIMIT 1" "eval-e2e-recon-3-$RUN_TAG" | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["sample_id"])' 2>/dev/null || true)"
 GATE_ONLINE_OUT="$TMP_DIR/replay-online.stdout"
 GATE_ONLINE_ERR="$TMP_DIR/replay-online.stderr"
 REPLAY_COUNT=0
@@ -1450,35 +1537,11 @@ echo "[eval-e2e] replay 实验已评分结果数=${REPLAY_COUNT}（观测）"
 GATE_POLICY_HOST="$REPO_ROOT/tests/e2e/fixtures/evaluation-gate-smoke/gate-policy-singleton.json"
 GATE_POLICY_DIR="/app/locals/eval-e2e-gate-$RUN_TAG"
 GATE_POLICY_CTR="$GATE_POLICY_DIR/gate-policy-singleton.json"
-# T23 冻结样本身份锚定（spec 第 6 节修订）：声明身份从夹具 frozen-samples.json
-# 读取（冻结工件，更新须随代码评审）；选样按声明 sample_id 精确选取并确定性
-# 排序，禁止全库扫描回退（历史缺陷：无约束扫描按 rowid 命中全库最旧合格
-# 样本，非确定行为）。启动时先做声明漂移核对（资格 + subject 会话锚点 +
-# 快照摘要 vs 账本实际），漂移 FAIL 并指引更新夹具流程。
-GATE_FROZEN_DECL="$REPO_ROOT/tests/e2e/fixtures/evaluation-gate-smoke/frozen-samples.json"
-GATE_DECL_SAMPLE_ID="$(jq -r '.frozen_samples[0].sample_id // ""' "$GATE_FROZEN_DECL" 2>/dev/null || true)"
-GATE_DECL_ANCHOR="$(jq -r '.frozen_samples[0].session_anchor // ""' "$GATE_FROZEN_DECL" 2>/dev/null || true)"
-GATE_DECL_SNAPSHOT="$(jq -r '.frozen_samples[0].snapshot_ref // ""' "$GATE_FROZEN_DECL" 2>/dev/null || true)"
-REPLAY_GATE_SAMPLE=""
-REPLAY_GATE_SUBJECT=""
-REPLAY_GATE_DRIFT=""
-GATE_DECL_ROW=""
-if [ -n "$GATE_DECL_SAMPLE_ID" ]; then
-  GATE_DECL_ROW="$(ledger_query "SELECT s.target_json, s.snapshot_ref FROM evaluation_samples s WHERE s.sample_id = '$GATE_DECL_SAMPLE_ID' AND s.snapshot_ref IS NOT NULL AND s.snapshot_ref != '' AND EXISTS (SELECT 1 FROM evaluation_jobs j JOIN evaluation_results r ON r.job_id = j.job_id WHERE j.sample_id = s.sample_id AND r.metric_name = 'agent.tool_contract' AND r.status = 'value') ORDER BY s.sample_id LIMIT 1" | python3 -c 'import json, sys; rows=json.load(sys.stdin); print(json.dumps(rows[0], ensure_ascii=False) if rows else "")' 2>/dev/null || true)"
-fi
-if [ -n "$GATE_DECL_ROW" ]; then
-  REPLAY_GATE_SAMPLE="$GATE_DECL_SAMPLE_ID"
-  REPLAY_GATE_SUBJECT="$(printf '%s' "$GATE_DECL_ROW" | python3 -c 'import json, sys; row=json.load(sys.stdin); t=json.loads(row.get("target_json") or "{}") if row else {}; print(t.get("subject_id") or "")' 2>/dev/null || true)"
-  # subject 锚点核对：声明 session_anchor 是 subject_id 的会话前缀
-  # （subject_id 形如 <session_anchor>:<run_suffix>）
-  case "$REPLAY_GATE_SUBJECT" in
-    "$GATE_DECL_ANCHOR":*) ;;
-    *) REPLAY_GATE_DRIFT="subject 锚点不符: declared=${GATE_DECL_ANCHOR:-<未声明>} actual=${REPLAY_GATE_SUBJECT:-<空>}" ;;
-  esac
-  # 快照摘要漂移核对：声明 snapshot_ref 与账本实际不一致即漂移
-  GATE_ACTUAL_SNAPSHOT="$(printf '%s' "$GATE_DECL_ROW" | jq -r '.snapshot_ref // ""' 2>/dev/null || true)"
-  if [ -n "$GATE_DECL_SNAPSHOT" ] && [ "$GATE_ACTUAL_SNAPSHOT" != "$GATE_DECL_SNAPSHOT" ]; then
-    REPLAY_GATE_DRIFT="${REPLAY_GATE_DRIFT:+${REPLAY_GATE_DRIFT}; }快照漂移: declared=${GATE_DECL_SNAPSHOT} actual=${GATE_ACTUAL_SNAPSHOT}"
+# 校准回放期间源样本失效、换会话或换快照均不得放行。
+if [ -n "$REPLAY_GATE_SAMPLE" ]; then
+  GATE_CURRENT="$(gate_source_rows "$GATE_DECL_ANCHOR")" || GATE_CURRENT=""
+  if [ "$GATE_CURRENT" != "$GATE_DECL_ROW" ]; then
+    REPLAY_GATE_DRIFT="校准回放期间源样本身份或快照变更"
   fi
 fi
 REPLAY_GATE_VERSION="$(ledger_query "SELECT version FROM evaluation_definitions WHERE definition_id = 'agent.tool_contract' ORDER BY created_at DESC LIMIT 1" | python3 -c 'import json, sys; rows=json.load(sys.stdin); print(rows[0]["version"] if rows else "")' 2>/dev/null || true)"
@@ -1487,7 +1550,7 @@ if [ -z "$REPLAY_GATE_SAMPLE" ]; then
   # 声明冻结样本缺失（声明非法/样本不存在/资格不满足）→ FAIL：
   # spec 修订禁止静默回退其他历史样本，禁止全库扫描
   record_check experiment-replay-gate FAIL "gate_pass/0" "declared-sample-missing" \
-    "声明冻结样本缺失（sample_id=${GATE_DECL_SAMPLE_ID:-<夹具未声明>}，禁止全库回退；核对账本资格后随代码评审更新夹具 tests/e2e/fixtures/evaluation-gate-smoke/frozen-samples.json）"
+    "声明冻结样本缺失（session_anchor=${GATE_DECL_ANCHOR:-<夹具未声明>}，禁止全库回退；核对账本资格后随代码评审更新夹具 tests/e2e/fixtures/evaluation-gate-smoke/frozen-samples.json）"
 elif [ -n "$REPLAY_GATE_DRIFT" ]; then
   # 声明漂移 → FAIL：夹具属冻结工件，更新须随代码评审
   record_check experiment-replay-gate FAIL "gate_pass/0" "declared-sample-drift" \
@@ -1553,7 +1616,7 @@ if len(cases) != 1:
     problems.append("分母非1:%d" % len(cases))
 print(";".join(problems) if problems else "ok")
 ' 2>/dev/null || true)"
-    GATE_GATE_SNAP_DIFF="$(ledger_query "SELECT (SELECT snapshot_ref FROM evaluation_samples WHERE sample_id = '$REPLAY_GATE_SAMPLE') AS src_ref, (SELECT s.snapshot_ref FROM evaluation_samples s JOIN evaluation_jobs j ON j.sample_id = s.sample_id WHERE j.experiment_id = '$GATE_GATE_EXP_ID' LIMIT 1) AS replay_ref" | python3 -c 'import json, sys; rows=json.load(sys.stdin); r=rows[0] if rows else {}; print("diff" if r.get("src_ref") != r.get("replay_ref") or not r.get("replay_ref") else "same")' 2>/dev/null || true)"
+    GATE_GATE_SNAP_DIFF="$(ledger_query "SELECT (SELECT snapshot_ref FROM evaluation_samples WHERE sample_id = ?) AS src_ref, (SELECT s.snapshot_ref FROM evaluation_samples s JOIN evaluation_jobs j ON j.sample_id = s.sample_id WHERE j.experiment_id = '$GATE_GATE_EXP_ID' LIMIT 1) AS replay_ref" "$REPLAY_GATE_SAMPLE" | python3 -c 'import json, sys; rows=json.load(sys.stdin); r=rows[0] if rows else {}; print("diff" if r.get("src_ref") != r.get("replay_ref") or r.get("src_ref") != json.loads(sys.argv[1])[0]["snapshot_ref"] else "same")' "$GATE_DECL_ROW" 2>/dev/null || true)"
     if [ "$GATE_GATE_CHECK" != "ok" ]; then
       record_check experiment-replay-gate FAIL "gate_pass/0" "ledger-mismatch" \
         "冻结映射/分母核对失败: ${GATE_GATE_CHECK:-未知}"

@@ -3468,6 +3468,14 @@ def build_application_services(
                 settings.evaluation_task_terminal_verify_window_seconds
             ),
             counters=_evaluation_capture_counters,
+            # 清单 run_id（task_runs.id）-> 真实执行 agent_run 解析端口：
+            # 终态样本 kind=agent_run 的运行身份绝不写任务域 ID（对齐
+            # agent_run_lookup 的 to_thread 注入模式）
+            execution_run_resolver=(
+                lambda value: asyncio.to_thread(
+                    agent_run_service.registry.resolve_execution_run, value
+                )
+            ),
         )
         # 终态通知接线（T11）：任务终态转移（TaskRunService notifier 端
         # 口，仅 terminal/waiting_approval 目标）按键唤醒 reconciler；
