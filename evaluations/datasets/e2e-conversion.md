@@ -10,14 +10,16 @@ agent-e2e-scenarios 是 schema 2 场景数据集（转换规则 e2e-conversion-v
 
 版本 4（R4）累计 12 道题：R3 十题加上 cli-weather-chat 与 acp-weather-chat，两题此前因 HTTP 评估无法验证入口协议而被排除，随场景执行器接入真实 CLI 与 ACP 通道解除排除。cli-weather-chat 经真实 n-agent CLI 子进程执行，cli_channel 断言核对来源、Gateway 会话绑定、每步退出码与输出；acp-weather-chat 经 n-agent acp stdio 入口走 initialize→authenticate→session/new→session/prompt，protocol_sequence 断言核对四阶段，tool_succeeded 核对 web_fetch 真实执行。通道会话证据按 retain_evidence_default 保留，进程资源及时释放；rubric 中协议/工具条款由确定性断言权威核验，agent.scenario_quality 只评回答内容（Judge 证据槽不含协议/工具证据，见债务 D112）。
 
+版本 5（R5）累计 12 道题：题集合与 R4 相同，内容按当前源样例全量重转，修复 R4 内容落后于源的问题（R4 曾只刷新 source_sha256 而未重转内容，溯源失真）。随源变化同步三处：browser-login-pod 目标站点换为 phototts.niean.name；memory-mem0-chat 期望事实对齐为西瓜（独立别名 mem0-e2e-test-v5，v2–v4 继续使用 mem0-e2e-test 和樱桃）；rag-nkb-chat rubric 收紧为"必须原样引用原文，不得添加原文之外的断言或推断（如断言仅包含标题和链接）"。题目集合不变，不新增确定性断言类型。
+
 ## 数据集
 
 - 入口：evaluations/datasets/agent-e2e-v1/manifest.json，版本 1。
-- 场景集：evaluations/datasets/agent-e2e-scenarios/1/manifest.json（版本 1，R1 四题）、2/manifest.json（版本 2，R2 七题）、3/manifest.json（版本 3，R3 十题）与 4/manifest.json（版本 4，R4 十二题），schema 2。
+- 场景集：evaluations/datasets/agent-e2e-scenarios/1/manifest.json（版本 1，R1 四题）、2/manifest.json（版本 2，R2 七题）、3/manifest.json（版本 3，R3 十题）、4/manifest.json（版本 4，R4 十二题）与 5/manifest.json（版本 5，R5 十二题内容刷新，当前最新），schema 2。
 - 来源：tests/e2e/conversations/multimodal-vision-chat.json 的 m1，manifest.source 记录源文件 SHA-256；不继承原会话 ID。
 - 输入：保留原提问和原图片。fixtures/chat-multimodal-1.png 是源 PNG 的逐字节副本；messages 中内联同一图片的 data URL，现有执行器可直接发送，不需要额外加载附件。
 - 标准：保留原人工参考描述“正确描述图片内容：简洁的 App/网页界面截图，含标题\"有什么我能帮你的吗？\"与\"对话/工作\"分段选择器（对话为选中态）”，通过 expected_output.expectation 进入 Judge 的 reference。
-- 评分：使用 agent.answer_correctness 的实验定义，以参考描述核对回答；不以模型的完成自述替代质量评分，不声称验证工具实际执行或入口协议。场景集使用 agent.scenario_assertions（确定性断言）与 agent.scenario_quality（逐轮语义评分）。
+- 评分：使用 agent.answer_correctness 正本定义（依赖参考答案，仅进实验目标），以参考描述核对回答；不以模型的完成自述替代质量评分，不声称验证工具实际执行或入口协议。场景集使用 agent.scenario_assertions（确定性断言，预设 v2）与 agent.scenario_quality（逐轮语义评分，预设 v3）。清单只声明指标名，提交时按部署环境注册表选择各指标最新版本。
 
 图片及参考描述已人工核对。数据集 hash 冻结输入、来源标记和标准；fixture_sha256 校验附件。改变题目、图片或标准应创建新版本，不覆盖已发布版本。源 E2E 后续变化时，来源一致性测试会提示重新审核，不自动更新基准。
 
@@ -44,14 +46,14 @@ agent-e2e-scenarios 是 schema 2 场景数据集（转换规则 e2e-conversion-v
 
 在 Docker 中运行；目标模型必须支持图片输入，已配置 N_AGENT_EVALUATION_ENABLED、N_AGENT_EVALUATION_AGENT_BASE_URL 和独立 Judge Provider，评估 worker 可工作。运行时选择的目标模型由现有服务配置决定，数据集不切换模型或启用工具。
 
-当前 Dockerfile 不自动打包 evaluations/，Compose 也未挂载该目录。先从项目根目录将数据集拷入容器的 /tmp（也可自行只读挂载数据集）。{app_container} 替换为业务容器 ID 或名称，experiment-v1 须与注册表中的实验评分定义版本一致。总闸关闭、执行器未接线或 Judge 未配置时，先完成部署配置。
+当前 Dockerfile 不自动打包 evaluations/，Compose 也未挂载该目录。先从项目根目录将数据集拷入容器的 /tmp（也可自行只读挂载数据集）。{app_container} 替换为业务容器 ID 或名称，v2 须与注册表中 agent.answer_correctness 的最新版本一致（提交实验只接受最新版本）。总闸关闭、执行器未接线或 Judge 未配置时，先完成部署配置。
 
 ```sh
 docker cp evaluations/datasets/agent-e2e-v1 {app_container}:/tmp/agent-e2e-v1
 docker exec {app_container} n-agent evaluate run \
   --dataset /tmp/agent-e2e-v1 \
   --name e2e-vision-before \
-  --evaluator agent.answer_correctness@experiment-v1
+  --evaluator agent.answer_correctness@v2
 ```
 
 变更后保持同一数据集和评分定义，使用另一个实验名称运行。通过评估工作台查看实验、回答与正确性结果，对比前后差异。工具清单、系统提示词、目标模型和 Judge 等配置应记录并核对；只有目标改动，才适合将差异归因于该改动。

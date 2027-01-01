@@ -24,6 +24,17 @@ SCRIPT = ROOT / "docker" / "config-export.sh"
 HELPER = ROOT / "docker" / "config_bundle_files.py"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _bundle_python(tmp_path_factory):
+    # Skip version-manager shims for repeated CLI calls. Per-test stubs
+    # still prepend their own bin directory or replace PATH entirely.
+    bin_dir = tmp_path_factory.mktemp("bundle-python")
+    (bin_dir / "python3").symlink_to(sys.executable)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+        yield
+
+
 def test_legacy_embedded_observability_compose_is_rejected_before_apply():
     import importlib.util
     spec = importlib.util.spec_from_file_location("bundle_stack_guard", HELPER)

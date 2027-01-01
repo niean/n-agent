@@ -1276,6 +1276,14 @@
             sliced.pageItems.map((group) => {
               const item = group.latest;
               const actions = el('div', 'row-actions');
+              // 发起实验入口在列表操作列（详情左侧）；仅 agent_run 目标提供，
+              // 弹窗内自行拉取数据集并按 id/version 预选
+              if (executions && item.target_kind === 'agent_run') {
+                actions.appendChild(actionButton('发起实验', () => {
+                  executions.openCreate(
+                    { dataset_id: item.dataset_id, dataset_version: item.dataset_version }, token);
+                }));
+              }
               actions.appendChild(actionButton('详情',
                 () => openDatasetDetail(item.dataset_id, item.dataset_version)));
               if (group.history.length) {
@@ -1336,13 +1344,7 @@
         box.appendChild(content);
         frame.form.appendChild(box);
       });
-      const actions = formActions(frame.form, '关闭');
-      if (executions && data.target_kind === 'agent_run') {
-        actions.appendChild(actionButton('发起实验', () => {
-          closeBackdrop(frame.backdrop);
-          executions.openCreate(data, token);
-        }));
-      }
+      // 详情 Modal 无底部按钮：关闭走头部 ×，发起实验入口在列表操作列
       mountDetailModal(frame);
     } catch (err) {
       if (token !== renderToken) return;

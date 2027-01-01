@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import json
 import logging
 import uuid
@@ -2662,3 +2663,19 @@ def _read_wiring_user_version(db_path: str) -> int:
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
     finally:
         conn.close()
+
+
+def test_published_scenario_memory_bindings_match_server_facts():
+    from app.application.evaluation_scenario import binding_drift_reasons
+    from app.main import _SCENARIO_MEMORY_FACTS
+
+    hashes = {
+        alias: hashlib.sha256(fact.encode("utf-8")).hexdigest()
+        for alias, fact in _SCENARIO_MEMORY_FACTS.items()
+    }
+    root = Path(__file__).resolve().parents[1] / "evaluations/datasets/agent-e2e-scenarios"
+    for version in ("2", "3", "4", "5"):
+        manifest = json.loads((root / version / "manifest.json").read_text(encoding="utf-8"))
+        for case in manifest["cases"]:
+            if case["case_id"] in {"memory-file-chat", "memory-mem0-chat"}:
+                assert binding_drift_reasons(case, hashes) == [], (version, case["case_id"])

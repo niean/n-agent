@@ -27,7 +27,14 @@ def test_python_m_cli_help():
     assert "n-agent" in result.stdout or "usage" in result.stdout.lower()
 
 
-def test_cli_subcommands_help_available():
+def test_cli_subcommands_help_available(monkeypatch, capsys):
+    from importlib import import_module
+
+    cli = import_module("app.interfaces.cli.main")
+    # The -m smoke test covers process startup. Keep logging, warning filters
+    # and plugin registry writes out of these built-in help checks.
+    monkeypatch.setattr(cli, "_configure_cli_env", lambda: None)
+    monkeypatch.setattr("app.main.collect_plugin_cli_commands", lambda: [])
     for cmd in (
         "provider",
         "knowledge",
@@ -41,14 +48,10 @@ def test_cli_subcommands_help_available():
         "logs",
         "browser-host",
     ):
-        result = subprocess.run(
-            [sys.executable, "-m", "app.interfaces.cli", cmd, "--help"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        assert result.returncode == 0, f"{cmd} --help failed: {result.stderr}"
-        assert cmd in result.stdout.lower() or "usage" in result.stdout.lower()
+        code = cli.main([cmd, "--help"])
+        captured = capsys.readouterr()
+        assert code == 0, f"{cmd} --help failed: {captured.err}"
+        assert cmd in captured.out.lower() or "usage" in captured.out.lower()
 
 
 def test_sessions_browse_flag_registered():

@@ -131,7 +131,9 @@ def test_aggregate_cli_consumes_verdict_blob_and_flattens_single_verdict(tmp_pat
     h2 = [line for line in markdown.splitlines() if line.startswith("## ")]
     assert h2 == ["## 结果汇总", "## 结果详情", "## 重试记录"]
     summary = markdown.split("## 结果详情")[0]
-    assert "判定：FAIL；必需 19；通过 18；失败 1；阻断 0" in summary
+    # 判定块按约定不附任何计数（PROJECT.md E2E 结果展示约定）
+    assert "判定：FAIL" in summary
+    assert "必需 19" not in summary and "通过 18" not in summary
     assert "依赖清单" not in summary and "应评指标覆盖" not in summary, (
         "结果汇总只保留单一判定结论行，不渲染依赖清单/覆盖等扩展行")
     detail = markdown.split("## 结果详情\n\n")[1].split("## 重试记录\n\n")[0]
@@ -297,10 +299,11 @@ def test_result_md_h2_sections_exact_order_and_leftover_inside_details(tmp_path)
     markdown = (tmp_path / "result.md").read_text()
     h2 = [line for line in markdown.splitlines() if line.startswith("## ")]
     assert h2 == ["## 结果汇总", "## 结果详情", "## 重试记录"]
-    # 结果汇总：单一结论与必需计数另列，不混入用例统计表；不渲染依赖清单/
+    # 结果汇总：单一判定结论块不附任何计数；不渲染依赖清单/
     # 覆盖/宏平均等扩展行（异常原因只进终端与 report.json）
     summary = markdown.split("## 结果详情")[0]
-    assert "判定：BLOCKED；必需 19；通过 18；失败 0；阻断 1" in summary
+    assert "判定：BLOCKED" in summary
+    assert "必需 19" not in summary and "通过 18" not in summary
     assert "依赖清单" not in summary and "必需缺失" not in summary
     assert "应评指标覆盖" not in summary and "宏平均" not in summary
     assert "| - |" in summary, "用例统计表仍在结果汇总节"

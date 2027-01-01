@@ -12,6 +12,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -546,7 +547,6 @@ DOCKER_STUB = r'''#!/usr/bin/env python3
 """命令记录桩：仿真 guard/verify 只读命令与环境初始化只读查询，记录全部调用。"""
 import json
 import os
-import pathlib
 import sys
 
 log_path = os.environ["DOCKER_STUB_LOG"]
@@ -567,7 +567,7 @@ project = os.environ.get("DOCKER_STUB_GUARD_PROJECT", "n-agent")
 containers = json.loads(os.environ.get("DOCKER_STUB_GUARD_CONTAINERS", "[]"))
 mounts = json.loads(os.environ.get("DOCKER_STUB_GUARD_MOUNTS", "[]"))
 drift = os.environ.get("DOCKER_STUB_DRIFT", "")
-if drift and pathlib.Path(drift).exists():
+if drift and os.path.exists(drift):
     containers = [list(c) for c in containers] + [["intruder-extra-1", 8123]]
 
 
@@ -576,10 +576,10 @@ def stub_container_id():
     标记存在时为易手后的外部实例（T22 两段式身份注入）。"""
     cid = os.environ.get("DOCKER_STUB_CONTAINER_ID", "stub-cid-1")
     flip = os.environ.get("DOCKER_STUB_ID_FLIP", "")
-    if flip and pathlib.Path(flip).exists():
+    if flip and os.path.exists(flip):
         cid = os.environ.get("DOCKER_STUB_CONTAINER_ID_FLIPPED", "stub-cid-2")
     handover = os.environ.get("DOCKER_STUB_ID_HANDOVER", "")
-    if handover and pathlib.Path(handover).exists():
+    if handover and os.path.exists(handover):
         cid = os.environ.get("DOCKER_STUB_CONTAINER_ID_HANDOVER", "stub-cid-3")
     return cid
 
@@ -605,8 +605,8 @@ if argv[0] == "compose":
 
 if argv[0] == "inspect":
     if "--format" in argv:
-        fixture = pathlib.Path(os.environ["DOCKER_STUB_INSPECT"])
-        data = json.loads(fixture.read_text(encoding="utf-8"))
+        with open(os.environ["DOCKER_STUB_INSPECT"], encoding="utf-8") as fixture:
+            data = json.load(fixture)
         fmt = argv[argv.index("--format") + 1]
         if "{{json .Mounts}}" in fmt:
             print(json.dumps(data["Mounts"]))
@@ -781,6 +781,8 @@ class WiringSandbox:
         self.tmp = tmp_path
         self.bin = tmp_path / "stub-bin"
         self.bin.mkdir(parents=True)
+        # 只暴露 pytest 使用的解释器，避免启动系统 Python 或引入宿主 PATH。
+        (self.bin / "python3").symlink_to(sys.executable)
         _write_executable(self.bin / "docker", DOCKER_STUB)
         _write_executable(self.bin / "node", NODE_STUB)
         self.log = tmp_path / "stub-log"

@@ -178,6 +178,57 @@ const controller = context.NAGENT.evaluationExecutions.createController({ api, e
     && n.parentElement.className === 'providers-form__actions').handlers.click();
   api.getExecutionCapabilities = realExecCaps;
 
+  // 场景数据集必需指标默认覆盖（预检 required_metrics 契约）：默认勾选
+  // 除推荐兜底链正本外，还须覆盖选中数据集全部 case 的必需指标，否则
+  // 默认态预检整单不可运行（全部 case 报"必需指标未覆盖"）
+  api.getExecutionCapabilities = async () => ({ ready: capabilitiesReady, judge_ready: capabilitiesReady,
+    self_judge: true, judge_model: 'current-model',
+    definitions: [
+      { definition_id: 'agent.answer_correctness', definition_version: 'v2', metric_name: 'agent.answer_correctness', method: 'llm_judge', judge_model: 'current-model', executable: true },
+      { definition_id: 'agent.scenario_assertions', definition_version: 'v2', metric_name: 'agent.scenario_assertions', method: 'deterministic', judge_model: null, executable: true },
+      { definition_id: 'agent.scenario_quality', definition_version: 'v3', metric_name: 'agent.scenario_quality', method: 'llm_judge', judge_model: 'legacy-model', executable: true },
+      { definition_id: 'agent.scenario_quality', definition_version: 'v2', metric_name: 'agent.scenario_quality', method: 'llm_judge', judge_model: 'current-model', executable: true },
+    ] });
+  const scenarioDatasets = [
+    { dataset_id: 'agent-e2e-v1', dataset_version: '1', dataset_hash: 'c'.repeat(64), target_kind: 'agent_run', case_count: 2, status: 'valid' },
+    { dataset_id: 'agent-e2e-v1', dataset_version: '2', dataset_hash: 'd'.repeat(64), target_kind: 'agent_run', case_count: 1, status: 'valid' },
+  ];
+  api.listDatasets = async () => ({ items: scenarioDatasets });
+  api.getDataset = async (id, version) => ({ dataset_id: id, dataset_version: version, cases: version === '1'
+    ? [
+      { case_id: 'case-a', scenario: { required_metrics: { '质量核验': 'agent.scenario_quality', '断言核验': 'agent.scenario_assertions' } } },
+      { case_id: 'case-b', scenario: null },
+    ]
+    : [] });
+  await controller.openCreate(null, 1);
+  const scenarioForm = find(document.body, n => n.tag === 'form');
+  const scenarioChecked = findAll(scenarioForm, n => n.tag === 'input' && n.type === 'checkbox').filter(c => c.checked);
+  assert.equal(scenarioChecked.length, 3, '默认勾选覆盖必需指标：正本推荐 + 两个必需指标定义');
+  assert.ok(scenarioChecked.some(c => /scenario_quality \/ v2/.test(c.parentElement.textContent)),
+    '必需指标定义优先当前 Judge 匹配版本');
+  assert.ok(scenarioChecked.some(c => /scenario_assertions/.test(c.parentElement.textContent)),
+    '确定性必需指标同样默认勾选');
+  // 切换数据集版本后默认勾选随该版本必需指标重算
+  const scenarioSelect = find(scenarioForm, n => n.name === 'dataset');
+  scenarioSelect.value = '1';
+  scenarioSelect.handlers.change();
+  await new Promise(resolve => setImmediate(resolve));
+  const switchedChecked = findAll(scenarioForm, n => n.tag === 'input' && n.type === 'checkbox').filter(c => c.checked);
+  assert.equal(switchedChecked.length, 2, '版本 2 无必需指标时保留正本推荐与全部确定性评分器');
+  assert.ok(switchedChecked.some(c => /scenario_assertions/.test(c.parentElement.textContent)),
+    '确定性评分器零 Judge 成本，默认勾选不依赖必需指标');
+  scenarioSelect.value = '0';
+  scenarioSelect.handlers.change();
+  await new Promise(resolve => setImmediate(resolve));
+  const restoredChecked = findAll(scenarioForm, n => n.tag === 'input' && n.type === 'checkbox').filter(c => c.checked);
+  assert.equal(restoredChecked.length, 3, '切回版本 1 后必需指标默认覆盖恢复');
+  await scenarioForm.handlers.submit({preventDefault(){}});
+  assert.equal(submissions.length, 4);
+  assert.equal(submissions[3].evaluator_set.length, 3, '提交评分器集合覆盖必需指标');
+  api.listDatasets = () => ({ items: [dataset] });
+  delete api.getDataset;
+  api.getExecutionCapabilities = realExecCaps;
+
   phase='completed'; await controller.openDetail('execution-one',1);
   assert.ok(document.body.textContent.includes('执行完成'));
   assert.ok(document.body.textContent.includes('已登记保留'), '详情展示保留账目状态');

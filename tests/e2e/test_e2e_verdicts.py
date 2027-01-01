@@ -9,6 +9,7 @@ diagnostic_macro_value）与父层重算。
 import importlib.util
 import json
 import subprocess
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -917,6 +918,17 @@ def sched_run(sandbox, specs=None, extra_env=None, suite="all"):
     return sandbox.run("run.sh", (suite,), env=env)
 
 
+@pytest.fixture(scope="module")
+def default_sched_run(tmp_path_factory):
+    """同一入口的默认调度只运行一次，供只读合同断言共享。故障注入仍用独立沙箱。"""
+    @cache
+    def run(entry):
+        sandbox = sched_sandbox(tmp_path_factory.mktemp(f"sched-{entry}"))
+        return sandbox, sched_run(sandbox, suite=entry)
+
+    return run
+
+
 def sched_verdict(sandbox):
     report_dir, _ = sandbox.manifests()[0]
     blob = json.loads((report_dir / "verdict.json").read_text(encoding="utf-8"))
@@ -954,9 +966,8 @@ def test_parent_v3_scheduler_continues_after_subsuite_failure(tmp_path):
 
 
 # (b) all 判定 PASS 退出 0（v3 单层，无双层 verdict 字段）
-def test_parent_v3_parent_exit_zero_only_when_verdict_pass(tmp_path):
-    sandbox = sched_sandbox(tmp_path)
-    result = sched_run(sandbox)
+def test_parent_v3_parent_exit_zero_only_when_verdict_pass(default_sched_run):
+    sandbox, result = default_sched_run("all")
     assert result.returncode == 0, result.stdout + result.stderr
     _, blob = sched_verdict(sandbox)
     assert blob["verdict"] == "PASS"
@@ -1087,9 +1098,8 @@ def test_parent_v3_garbage_report_is_execution_fault(tmp_path):
 
 
 # 补充验收：先落 incomplete，显式完成后原子发布；异常中断保留现场不发布
-def test_parent_v3_incomplete_marker_until_atomic_publish(tmp_path):
-    sandbox = sched_sandbox(tmp_path / "published")
-    result = sched_run(sandbox)
+def test_parent_v3_incomplete_marker_until_atomic_publish(tmp_path, default_sched_run):
+    sandbox, result = default_sched_run("all")
     assert result.returncode == 0, result.stdout + result.stderr
     report_dir, _ = sched_verdict(sandbox)
     assert (report_dir / "report.json").exists()
@@ -1276,9 +1286,8 @@ def entry_checklist(sandbox):
 
 @pytest.mark.parametrize("entry", ("all", "all-with-evaluation",
                                    "evaluation-e2e", "evaluation-reconciliation"))
-def test_parent_v3_entry_checklist_frozen_per_entry(tmp_path, entry):
-    sandbox = sched_sandbox(tmp_path / entry)
-    result = sched_run(sandbox, suite=entry)
+def test_parent_v3_entry_checklist_frozen_per_entry(default_sched_run, entry):
+    sandbox, result = default_sched_run(entry)
     assert result.returncode == 0, result.stdout + result.stderr
     _, doc = entry_checklist(sandbox)
     assert doc["digest"]
@@ -1347,9 +1356,8 @@ def test_parent_v3_sensitive_markers_never_persisted(tmp_path):
 # 直跑入口（evaluation-e2e）与编排入口走同一 v3 契约：单一 verdict、真实套
 # 件名（PARENT_SUITE 透传），PASS 时退出 0（原 delivery NOT_EVALUATED 概念
 # 随双层判定废除）
-def test_parent_v3_direct_entry_single_verdict_pass_exit_zero(tmp_path):
-    sandbox = sched_sandbox(tmp_path)
-    result = sched_run(sandbox, suite="evaluation-e2e")
+def test_parent_v3_direct_entry_single_verdict_pass_exit_zero(default_sched_run):
+    sandbox, result = default_sched_run("evaluation-e2e")
     assert result.returncode == 0, result.stdout + result.stderr
     _, blob = sched_verdict(sandbox)
     assert blob["verdict"] == "PASS"
@@ -1370,9 +1378,8 @@ def test_parent_v3_direct_entry_single_verdict_pass_exit_zero(tmp_path):
     ("artifacts", "artifacts"),
     ("otel-e2e", "otel_e2e"),
 ))
-def test_parent_v3_single_suite_entry_contract(tmp_path, entry, expected_suite):
-    sandbox = sched_sandbox(tmp_path / entry)
-    result = sched_run(sandbox, suite=entry)
+def test_parent_v3_single_suite_entry_contract(default_sched_run, entry, expected_suite):
+    sandbox, result = default_sched_run(entry)
     assert result.returncode == 0, result.stdout + result.stderr
     _, doc = entry_checklist(sandbox)
     assert doc["digest"] and doc["suite"] == entry
@@ -1411,9 +1418,8 @@ ENTRY_CHILD_STEMS = {
 
 
 @pytest.mark.parametrize("entry", SEVEN_ENTRIES)
-def test_parent_v3_seven_entries_single_verdict_v3_contract(tmp_path, entry):
-    sandbox = sched_sandbox(tmp_path / entry.replace("-", "_"))
-    result = sched_run(sandbox, suite=entry)
+def test_parent_v3_seven_entries_single_verdict_v3_contract(default_sched_run, entry):
+    sandbox, result = default_sched_run(entry)
     assert result.returncode == 0, result.stdout + result.stderr
     report_dir, _ = sandbox.manifests()[0]
     # 入口清单：v3、无 layer 字段、套件名真实

@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -160,6 +161,7 @@ class Sandbox:
         self.tmp_path = tmp_path
         self.bin_dir = tmp_path / "stub bin"
         self.bin_dir.mkdir(parents=True)
+        (self.bin_dir / "python3").symlink_to(sys.executable)
         _write_executable(self.bin_dir / "docker", DOCKER_STUB)
         self.log = tmp_path / "docker-stub.log"
         self._fixture_seq = 0

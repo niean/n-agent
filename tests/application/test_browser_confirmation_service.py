@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 
@@ -110,10 +110,17 @@ def test_mismatched_nagent_does_not_consume():
 # ---------------------------------------------------------------------------
 
 
-def test_expired_token_rejected():
+@pytest.fixture
+def clock():
+    with patch("app.application.browser_confirmation_service.datetime") as clock:
+        clock.now.return_value = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        yield clock
+
+
+def test_expired_token_rejected(clock):
     svc = BrowserConfirmationService(ttl_seconds=1)
     token = svc.issue("POST", "/p", "bsess-1", "nagent-1", "actor-1")
-    time.sleep(1.2)
+    clock.now.return_value += timedelta(seconds=1)
     assert svc.consume(token, "POST", "/p", "bsess-1", "nagent-1", "actor-1") is False
 
 
@@ -229,11 +236,11 @@ async def test_concurrent_async_double_consume_only_one_succeeds():
 # ---------------------------------------------------------------------------
 
 
-def test_cleanup_expired_removes_old_tokens():
+def test_cleanup_expired_removes_old_tokens(clock):
     svc = BrowserConfirmationService(ttl_seconds=1)
     svc.issue("POST", "/p", "bsess-1", "nagent-1", "actor-1")
     assert svc.outstanding_count() == 1
-    time.sleep(1.2)
+    clock.now.return_value += timedelta(seconds=1)
     removed = svc.cleanup_expired()
     assert removed == 1
     assert svc.outstanding_count() == 0

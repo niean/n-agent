@@ -24,7 +24,7 @@
     { tab: 'observations-sessions', path: '/observations/sessions', label: '会话', parentTab: 'observations' },
     { tab: 'observations-modules', path: '/observations/modules', label: '组件', parentTab: 'observations' },
     { tab: 'observations-otel', path: '/observations/otel', label: 'OTel', parentTab: 'observations' },
-    { tab: 'evaluations', label: '评估', parent: true, children: ['evaluations-overview', 'evaluations-datasets', 'evaluations-evaluators', 'evaluations-experiments', 'evaluations-results', 'evaluations-annotations'] },
+    { tab: 'evaluations', label: '评估', parent: true, children: ['evaluations-overview', 'evaluations-evaluators', 'evaluations-datasets', 'evaluations-experiments', 'evaluations-results', 'evaluations-annotations'] },
     { tab: 'evaluations-overview', path: '/evaluations', label: '概览', parentTab: 'evaluations' },
     { tab: 'evaluations-datasets', path: '/evaluations/datasets', label: '数据集', parentTab: 'evaluations' },
     { tab: 'evaluations-evaluators', path: '/evaluations/evaluators', label: '评估器', parentTab: 'evaluations' },

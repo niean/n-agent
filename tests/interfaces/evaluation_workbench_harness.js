@@ -2083,6 +2083,39 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     assert.equal(disabledHistory.length, 1, 'ds-solo 单版本置灰');
     disabledHistory.forEach(btn => assert.equal(btn.disabled, true, '置灰按钮声明 disabled'));
     assert.ok(findButton('详情', datasetTable), '详情按钮保持可点击');
+    // 发起实验入口移至列表操作列、详情左侧：agent_run latest 行提供（4 行），
+    // retrieval latest 行（ds-num latest=4）不提供；容器内顺序 发起实验 -> 详情 -> 历史
+    const launchButtons = findAll(datasetTable, node => node.tag === 'button' && node.textContent === '发起实验');
+    assert.equal(launchButtons.length, 4, 'agent_run latest 行提供发起实验入口');
+    const detailButtonsInRows = findAll(datasetTable, node => node.tag === 'button' && node.textContent === '详情');
+    assert.equal(detailButtonsInRows.length, 5, '五行的详情按钮保留');
+    launchButtons.forEach(btn => {
+      const actions = btn.parentElement;
+      assert.equal(actions.className, 'row-actions', '发起实验按钮位于操作列容器');
+      assert.equal(actions.children.indexOf(btn) < actions.children.indexOf(
+        actions.children.find(c => c.tag === 'button' && c.textContent === '详情')), true,
+        '发起实验位于详情左侧');
+    });
+    const numActions = findAll(numRow, node => node.className === 'row-actions')[0];
+    assert.ok(numActions, 'ds-num 行有操作列容器');
+    assert.ok(!numActions.children.some(c => c.textContent === '发起实验'),
+      'retrieval latest 行不提供发起实验入口');
+
+    // G1b2) 列表发起实验点击：打开发起实验弹窗并按 latest id/version 预选
+    api.getExecutionCapabilities = async () => ({ ready: true, judge_ready: true, self_judge: true,
+      judge_model: 'current-model',
+      definitions: [{ definition_id: 'agent.answer_correctness', definition_version: 'v1',
+        metric_name: 'agent.answer_correctness', judge_model: 'current-model', executable: true }] });
+    launchButtons[0].handlers.click();
+    await flush();
+    const createForm = find(body, node => node.tag === 'form');
+    assert.ok(createForm, '列表发起实验打开弹窗');
+    const datasetSelect = find(createForm, node => node.name === 'dataset');
+    const picked = datasetSelect.children[Number(datasetSelect.value)];
+    assert.ok(/ds-multi \/ v10/.test(picked.textContent), '预选列表行 dataset_id/version');
+    find(createForm, node => node.tag === 'button' && node.textContent === '取消'
+      && node.parentElement.className === 'providers-form__actions').handlers.click();
+    delete api.getExecutionCapabilities;
   }
 
   // G1c) 历史 Modal：仅老版本/新到旧/无新请求/详情类弹窗生命周期
@@ -2124,6 +2157,12 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       && node.className.split(/\s+/).includes('modal-backdrop')
       && /数据集详情/.test(node.textContent));
     assert.ok(detailBackdrop, 'openDatasetDetail 打开独立详情 Modal');
+    // 详情 Modal 底部按钮移除：无 providers-form__actions 容器，仅保留头部 ×
+    assert.equal(findAll(detailBackdrop, node => node.className === 'providers-form__actions').length, 0,
+      '详情 Modal 不渲染底部按钮容器');
+    assert.equal(findAll(detailBackdrop, node => node.tag === 'button'
+      && (node.textContent === '关闭' || node.textContent === '发起实验')).length, 0,
+      '详情 Modal 无底部关闭/发起实验按钮');
     find(detailBackdrop, node => node.textContent === '×' && node.handlers.click).handlers.click();
     assert.equal(anyBackdrop(), undefined, '详情 Modal 已关闭，body 无残留弹窗');
     api.getDataset = realGetDataset;

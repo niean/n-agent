@@ -99,22 +99,78 @@
       if (recommended < 0) recommended = definitions.findIndex(item => item.metric_name === 'agent.answer_correctness');
       definitions.forEach((item, index) => {
         const check = document.createElement('input'); check.type = 'checkbox';
-        check.checked = index === recommended;
-        const label = el('label', 'policy-item');
-        label.append(check, el('span', 'policy-v', item.metric_name + ' / ' + item.definition_version));
+        // 默认勾选基线：推荐兜底链正本 + 全部确定性评分器（零 Judge 调用
+        // 成本）；其余 llm_judge 指标默认不选，由用户按需勾选（每个
+        // llm_judge 评分器线性放大 Judge 调用成本）。
+        check.checked = index === recommended || item.method === 'deterministic';
+        // 名称在左、checkbox 在右并垂直居中：挂 evaluations-checkbox-label
+        // 覆盖 .providers-form label 的 flex-direction:column（否则 checkbox
+        // 被 column 布局拉伸到整行宽、堆叠在名称上方）；文本 span 复用
+        // evaluations-filter__label，flex:1 撑满剩余宽度使 checkbox 右缘成线
+        // （与目标类型多选组同范式，样式全部复用共享类）。
+        const label = el('label', 'evaluations-checkbox-label');
+        label.append(el('span', 'evaluations-filter__label', item.metric_name + ' / ' + item.definition_version), check);
         choices.appendChild(label); checks.push({ check, item });
       });
       own.form.append(blockTitle('评分器'), choices, filterItem('重复次数', replicates));
+      // 场景数据集必需指标默认覆盖（预检 required_metrics 契约）：默认勾选
+      // 除推荐兜底链正本与全部确定性评分器外，还须覆盖选中数据集全部
+      // case 的必需指标定义（同指标多版本时 Judge 匹配优先，其次无 Judge
+      // 的确定性定义），否则默认态预检整单不可运行（全部 case 报
+      // "必需指标未覆盖"）。
+      const pickForMetric = metricName => {
+        const candidates = definitions.filter(item => item.executable && item.metric_name === metricName);
+        return candidates.find(item => item.judge_model === caps.judge_model)
+          || candidates.find(item => !item.judge_model)
+          || candidates[0];
+      };
+      const baselineChecked = () => {
+        const checked = new Set();
+        if (recommended >= 0) checked.add(recommended);
+        definitions.forEach((item, index) => {
+          if (item.executable && item.method === 'deterministic') checked.add(index);
+        });
+        return checked;
+      };
+      const applyRequiredDefaults = async () => {
+        const selected = datasets[Number(dataset.value)];
+        if (!selected || typeof api.getDataset !== 'function') return;
+        const wantId = selected.dataset_id, wantVersion = selected.dataset_version;
+        try {
+          const detail = await api.getDataset(wantId, wantVersion);
+          if (!isCurrent(token) || seq !== generation) return;
+          const current = datasets[Number(dataset.value)];
+          if (!current || current.dataset_id !== wantId || current.dataset_version !== wantVersion) return;
+          const names = new Set();
+          (detail.cases || []).forEach(item => {
+            const scenario = item && typeof item === 'object' && !Array.isArray(item) ? item.scenario : null;
+            const requiredMap = scenario && typeof scenario === 'object' && !Array.isArray(scenario)
+              ? scenario.required_metrics : null;
+            if (requiredMap && typeof requiredMap === 'object' && !Array.isArray(requiredMap)) {
+              Object.values(requiredMap).forEach(value => { if (typeof value === 'string') names.add(value); });
+            }
+          });
+          const checked = baselineChecked();
+          names.forEach(name => {
+            const pick = pickForMetric(name);
+            if (pick) checked.add(definitions.indexOf(pick));
+          });
+          checks.forEach((entry, index) => { entry.check.checked = checked.has(index); });
+        } catch (failure) {
+          // 数据集详情不可得时保持推荐兜底链默认勾选，预检会给出明确阻塞原因
+        }
+      };
       const estimate = el('div', 'evaluations-note');
       const updateEstimate = () => {
         const selected = datasets[Number(dataset.value)];
         hash.value = selected ? selected.dataset_hash : '';
         estimate.textContent = selected ? '预计执行 ' + selected.case_count + ' × ' + replicates.value + ' 项；另有评分模型调用。' : '暂无可执行的有效数据集。';
       };
-      dataset.addEventListener('change', updateEstimate);
+      dataset.addEventListener('change', () => { updateEstimate(); void applyRequiredDefaults(); });
       replicates.addEventListener('input', updateEstimate);
       updateEstimate();
       own.form.appendChild(estimate);
+      await applyRequiredDefaults();
       // plan T5：只读预检（valid != runnable；无副作用，不登记、不运行）
       const preflightNote = el('div', 'evaluations-note', '尚未预检。');
       const preflightError = el('div', 'error-state');

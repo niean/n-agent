@@ -1144,7 +1144,7 @@ def test_topbar_refactor_introduces_topnav_mount_and_scoped_tab(tmp_path):
         'chat', 'sessions', 'scheduled-tasks', 'tasks', 'memory',
         'tools', 'tools-knowledge', 'tools-mcp', 'tools-skill', 'tools-plugin', 'tools-builtin',
         'executors', 'sandbox', 'executors-host', 'browser', 'artifacts', 'models', 'platforms',
-        'observations', 'observations-sessions', 'observations-modules', 'observations-otel', 'evaluations', 'evaluations-overview', 'evaluations-datasets', 'evaluations-evaluators', 'evaluations-experiments', 'evaluations-results', 'evaluations-annotations',
+        'observations', 'observations-sessions', 'observations-modules', 'observations-otel', 'evaluations', 'evaluations-overview', 'evaluations-evaluators', 'evaluations-datasets', 'evaluations-experiments', 'evaluations-results', 'evaluations-annotations',
         'security',
         'security-overview', 'security-sessions', 'security-memory', 'security-sandbox',
     ]
@@ -1152,7 +1152,7 @@ def test_topbar_refactor_introduces_topnav_mount_and_scoped_tab(tmp_path):
         '/chat', '/sessions', '/scheduled-tasks', '/tasks', '/memory',
         '/tools/knowledge', '/tools/mcp', '/tools/skill', '/tools/plugin', '/tools/builtin',
         '/sandbox', '/executors/host', '/browser', '/artifacts', '/models', '/platforms',
-        '/observations/sessions', '/observations/modules', '/observations/otel', '/evaluations', '/evaluations/datasets', '/evaluations/capabilities', '/evaluations/executions', '/evaluations/session-scores', '/evaluations/annotations',
+        '/observations/sessions', '/observations/modules', '/observations/otel', '/evaluations', '/evaluations/capabilities', '/evaluations/datasets', '/evaluations/executions', '/evaluations/session-scores', '/evaluations/annotations',
         '/security',
         '/security/sessions', '/security/memory', '/security/sandbox',
     ]
@@ -2216,6 +2216,31 @@ def test_select_control_shared_dropdown_contract():
     )
     assert "dataset.className = 'select-control'" in executions, (
         'evaluation-executions.js 数据集下拉必须接入 .select-control'
+    )
+
+
+def test_modal_header_sticky_close_button_contract():
+    """Modal 关闭按钮（modal-close ×）固定在弹窗右上角，不随弹窗纵向滚动移动。
+    滚动容器是 .modal-dialog（max-height + overflow-y: auto），.modal-header
+    必须 sticky 置顶，并以负外边距抵消父容器（.providers-form /
+    .tools-schema-content）的 20px 内边距实现通栏白色背景，滚过内容不得从
+    头部两侧露出。内边距不同的容器（移动端 session-search 表单 16px）须
+    同步抵消。所有 modal 一律复用共享 .modal-header/.modal-close 结构。"""
+    styles = (STATIC_DIR / 'styles.css').read_text()
+    header_rule = next(
+        line for line in styles.splitlines() if line.startswith('.modal-header {')
+    )
+    for fragment in (
+        'position: sticky',
+        'top: 0',
+        'z-index: 1',
+        'margin: -20px -20px 0',
+        'padding: 20px 20px 4px',
+        'background: var(--color-bg-white)',
+    ):
+        assert fragment in header_rule, f'.modal-header 缺少 sticky 头部合同片段: {fragment}'
+    assert '.session-search-modal__form .modal-header' in styles, (
+        'session-search 移动端 16px 内边距必须同步抵消 sticky 头部负外边距'
     )
 
 

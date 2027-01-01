@@ -214,7 +214,7 @@ def test_mem0_synthetic_fact_transformation_recorded(result):
     binding = scenario["bindings"][alias]
     assert "个人" not in binding["material"]
     assert binding["sha256"] == hashlib.sha256(
-        "喜欢樱桃".encode("utf-8")
+        "喜欢西瓜".encode("utf-8")
     ).hexdigest()
     assert scenario["source"]["source_case_id"] == source["id"]
 

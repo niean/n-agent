@@ -12,9 +12,14 @@ from app.infrastructure.observability import logging as obs
 
 @pytest.fixture(autouse=True)
 def empty_context():
+    # Other tests may bootstrap logging in this worker. Start without body
+    # restoration and restore the worker's sanitizer and limit on teardown.
+    previous, limit = obs._sanitizer, obs._content_max_bytes
+    obs.prepare_sanitizer(None)
     if hasattr(obs, "configure_execution_context"):
         configure(None)
     yield
+    obs.prepare_sanitizer(previous, max_bytes=limit)
     if hasattr(obs, "configure_execution_context"):
         configure(None)
 

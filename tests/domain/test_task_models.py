@@ -457,8 +457,8 @@ ALLOWED_TRANSITIONS = {
     "current,target",
     [
         (current, target)
-        for current, targets in ALLOWED_TRANSITIONS.items()
-        for target in targets
+        for current, targets in sorted(ALLOWED_TRANSITIONS.items(), key=lambda item: str(item[0]))
+        for target in sorted(targets, key=str)
     ],
 )
 def test_state_transition_allowed_edges(current, target):

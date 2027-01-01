@@ -46,7 +46,7 @@ assert.ok(evaluationsParent && evaluationsParent.parent === true, 'evaluations m
 // 先 JSON 归一成宿主 realm 普通数组再比较，勿删归一步骤。
 // results 行移出循环数组：线上评估子域顶导拆为三项，由下方专属断言块覆盖。
 assert.deepEqual(JSON.parse(JSON.stringify(evaluationsParent.children)), [
-  'evaluations-overview', 'evaluations-datasets', 'evaluations-evaluators',
+  'evaluations-overview', 'evaluations-evaluators', 'evaluations-datasets',
   'evaluations-experiments', 'evaluations-results', 'evaluations-annotations',
 ], 'six-menu children order');
 assert.ok(!evaluationsParent.children.includes('evaluations-review'), 'review must not be a sidebar child');

@@ -113,10 +113,10 @@ _CASE_RULES: Mapping[str, Mapping[str, Any]] = {
         "extra_transformations": ["file_1 逻辑别名映射到专用隔离文件记忆项目（首轮前绑定）"],
     },
     "memory-mem0-chat": {
-        "result_contains": "樱桃",
-        "options_alias": "mem0-e2e-test",
+        "result_contains": "西瓜",
+        "options_alias": "mem0-e2e-test-v5",
         "binding_material": "mem0-namespace:e2e-synthetic-facts",
-        "binding_fact": "喜欢樱桃",
+        "binding_fact": "喜欢西瓜",
         "extra_transformations": [
             "mem0 原个人事实改为同文案的合成测试事实（专用测试命名空间，不读取用户个人记忆）",
         ],

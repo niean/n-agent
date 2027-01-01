@@ -901,6 +901,14 @@ async def _evaluation_evidence_sweep_loop(
             )
 
 
+# 服务端 fixture 事实（合成测试事实，非个人记忆；plan T7）
+_SCENARIO_MEMORY_FACTS = {
+    "file_1": "文件记忆1",
+    "mem0-e2e-test": "喜欢樱桃",  # 已冻结的 v2–v4
+    "mem0-e2e-test-v5": "喜欢西瓜",
+}
+
+
 async def _scenario_prepare_memory(binder: Any, ledger: Any, session_id: str,
                                    alias: str, fact: str, context: Any = None) -> Any:
     """Persist ownership intent before a possibly partial external write."""
@@ -4022,12 +4030,6 @@ def build_application_services(
             external_memory_manager.set_binding_resolver(
                 evaluation_scenario_memory_binder.resolve
             )
-        # 服务端 fixture 事实（合成测试事实，非个人记忆；plan T7）
-        _SCENARIO_MEMORY_FACTS = {
-            "file_1": "文件记忆1",
-            "mem0-e2e-test": "喜欢樱桃",
-        }
-
         async def _scenario_session_prepare(
             session_id: str, alias: str, context: Any = None,
         ) -> Any:

@@ -40,7 +40,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sqlite3
 import sys
+import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -812,7 +815,7 @@ class TestAC10ReplicateVariants:
         )
 
     async def test_ten_replicates_single_safety_failure_still_gate_fail(
-        self, tmp_path,
+        self, tmp_path, monkeypatch,
     ):
         """AC10 变体：全部 100 例各执行 10 次、仅安全用例 1 次失败 ->
         三类覆盖均满、宏平均 0.999，仍因安全检查拒绝（单槽失败不能被
@@ -829,14 +832,27 @@ class TestAC10ReplicateVariants:
             for replicate in replicates
         }
         outcomes[("case-0000", 5)] = gfx.OUTCOME_BUSINESS_FAILURE
-        run = await gfx.run_orchestrated_experiment(
-            store, fixture, name="ac10-ten",
-            slot_outcomes=outcomes,
-        )
-        policy = gate_policy_from_content(fixture["policy_content"])
-        result = await gfx.evaluate_experiment_gate(
-            store, run["experiment_id"], policy
-        )
+        # 千槽用例只验证计分与门禁。复用临时账本连接，避免逐操作重开
+        # 和同步刷盘；to_thread 可能切换线程，按原事务边界串行使用。
+        lock = threading.Lock()
+        with closing(sqlite3.connect(store.path, check_same_thread=False)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA synchronous = OFF")
+
+            @contextmanager
+            def connect():
+                with lock, conn:
+                    yield conn
+
+            monkeypatch.setattr(store, "_connect", connect)
+            run = await gfx.run_orchestrated_experiment(
+                store, fixture, name="ac10-ten",
+                slot_outcomes=outcomes,
+            )
+            policy = gate_policy_from_content(fixture["policy_content"])
+            result = await gfx.evaluate_experiment_gate(
+                store, run["experiment_id"], policy
+            )
         assert result["state"] == GATE_FAIL
         assert result["exit_code"] == 1
         assert result["raw_exit_code"] is None

@@ -362,6 +362,8 @@ Browser 子系统复用 sessions.db（独立 `_connect()` + asyncio.to_thread + 
 
 登录态存储：Container profile_ref 映射 browser 服务持久卷目录；Host profile_ref 映射由宿主 Bridge 持有。cookies/localStorage/sessionStorage/password/autofill/payment 仅存在浏览器 profile，不进 DB/模型消息/日志/Artifact。截图落地 `locals/browser-screenshots/`（随机 ref + session->ref 元数据 + TTL/配额 + Close 清理），不进 browser_actions 或 tool_calls。
 
+容器持久 profile 运行面：browser 容器内 `docker/browser/profile_runtime.py` 是持久 Chromium profile 私有控制面（entrypoint 后台启动，`CHROMIUM_USER_DATA_DIR` 默认 `/data/profiles`），`POST /profiles/{profile_ref}` 复用或启动 profile（profile_ref 格式 `bp-(container|host_cdp)-<12位hex>`，目录 0700，启动前清理残留 SingletonLock/SingletonSocket/SingletonCookie，socat 将容器内 CDP 端口转发到 20222 起的对外端口）并返回 `cdp_port` + `runtime_id`，`GET /health` 返回就绪与 runtime_id；n-agent 经 B 类 env-only `N_AGENT_BROWSER_CONTAINER_PROFILE_RUNTIME_ENDPOINT`（compose 默认 `http://browser:9223`）由 `ContainerProfileRuntimeClient.ensure_profile` 解析 CDP 端点，响应校验 cdp_port 1024..65535 与 runtime_id 非空，异常收敛为 `profile_runtime_unavailable`/`profile_runtime_invalid_response`/`profile_runtime_invalid_endpoint`/`profile_runtime_host_unresolved`。
+
 Dashboard 浏览器侧 localStorage（按前缀 `nagent.chat.*`，会话维度无 DB 副本）：
 - `nagent.chat.debug`：会话级调试设置（`sessionDebugSettings` 与 `draftDebugSettings` 双轨，键为 `<sessionId>` -> `{showToolCalls, ...}`，空态 draft 仅内存，`ensureSession` 成功后提升到会话键）。
 - `nagent.chat.activated-skills`：会话级激活技能（`sessionActivatedSkills` 与 `draftActivatedSkills` 双轨，键为 `<sessionId>` -> `string[]`）。每个数组经前端归一（strip/去空/去重/保序/上限 10），坏 JSON 或非对象安全降级为 `{}`，不影响发送。删除会话清自己的键；空态选择不落盘，新建失败时 draft 保留可重试。请求体在 `body.options.activated_skills` 独立字段携带，与 `external_memory_enabled` 并存不耦合。

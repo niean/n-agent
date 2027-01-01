@@ -982,14 +982,22 @@ def test_total_queued_and_in_flight_capacity_is_bounded(
 
 
 def test_concurrent_create_submissions_share_bounded_admission(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executable = tmp_path / "Chrome"
     profiles = tmp_path / "profiles"
     _secure_file(executable)
     _secure_root(profiles)
+    release = threading.Event()
+    both_submitted = threading.Event()
+
+    class GatedChromium:
+        async def connect_over_cdp(self, endpoint: str) -> FakeBrowser:
+            await asyncio.to_thread(release.wait, 5)
+            raise RuntimeError("target_unavailable")
+
     playwright = FakePlaywright()
-    playwright.chromium = HungChromium()
+    playwright.chromium = GatedChromium()
     popen_count = 0
     first_popen = threading.Event()
 
@@ -1010,7 +1018,7 @@ def test_concurrent_create_submissions_share_bounded_admission(
         HostChromeControllerConfig(
             profile_root=profiles,
             chrome_executable=executable,
-            startup_timeout_seconds=0.15,
+            startup_timeout_seconds=5,
             max_queued_tasks=1,
             max_in_flight_tasks=1,
         ),
@@ -1018,6 +1026,20 @@ def test_concurrent_create_submissions_share_bounded_admission(
         playwright_factory=lambda: FakePlaywrightStarter(playwright),
         platform_system=lambda: "Darwin",
     )
+    # create_target serializes submissions under its lifecycle lock. Wait
+    # for both permits to be held before testing the third request.
+    submit = controller._submit_raw
+    submitted = 0
+
+    def track_submission(coro: Any) -> Any:
+        nonlocal submitted
+        future = submit(coro)
+        submitted += 1
+        if submitted == 2:
+            both_submitted.set()
+        return future
+
+    monkeypatch.setattr(controller, "_submit_raw", track_submission)
     outcomes: list[Any] = []
 
     def create(ref: str) -> None:
@@ -1036,11 +1058,12 @@ def test_concurrent_create_submissions_share_bounded_admission(
     try:
         for worker in workers:
             worker.start()
-        assert first_popen.wait(timeout=0.5)
-        time.sleep(0.03)
+        assert both_submitted.wait(timeout=5)
+        assert first_popen.wait(timeout=5)
         assert popen_count == 1
         with pytest.raises(RuntimeError, match="host_bridge_busy"):
             controller.create_target("bp-host_cdp-aabbccddeeff")
+        release.set()
         for worker in workers:
             worker.join(timeout=1)
         assert len(outcomes) == 2
@@ -1048,6 +1071,7 @@ def test_concurrent_create_submissions_share_bounded_admission(
             isinstance(item, RuntimeError) for item in outcomes
         )
     finally:
+        release.set()
         controller.shutdown()
 
 

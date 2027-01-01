@@ -241,7 +241,7 @@ class TestIndexHtml:
         assert '/evaluations/experiments"' not in item_m.group(0)
 
     def test_sidebar_evaluation_children_order_and_review_removed(self) -> None:
-        """六子链接顺序 = 概览、数据集、评估器、实验、结果、人工标注；
+        """六子链接顺序 = 概览、评估器、数据集、实验、结果、人工标注；
         旧"待复核"链接从左导移除（routeConfig 兼容保留）。"""
         content = _read("index.html")
         submenu_m = re.search(
@@ -252,11 +252,11 @@ class TestIndexHtml:
         submenu = submenu_m.group(1)
         tabs = re.findall(r'data-tab="(evaluations-[^"]*)"', submenu)
         assert tabs == [
-            "evaluations-overview", "evaluations-datasets", "evaluations-evaluators",
+            "evaluations-overview", "evaluations-evaluators", "evaluations-datasets",
             "evaluations-experiments", "evaluations-results", "evaluations-annotations",
         ], f"评估左导子链接顺序不符: {tabs}"
         labels = re.findall(r'sidebar__item-label">([^<]*)</span>', submenu)
-        assert labels == ["概览", "数据集", "评估器", "实验评估", "线上评估", "人工标注"], labels
+        assert labels == ["概览", "评估器", "数据集", "实验评估", "线上评估", "人工标注"], labels
         assert 'data-tab="evaluations-review"' not in content
         assert 'href="/evaluations/review"' not in content
 

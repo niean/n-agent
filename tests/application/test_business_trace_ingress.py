@@ -603,7 +603,7 @@ async def test_gateway_cancel_event_is_not_an_execution_failure(sdk):
     assert named(exporter, "gateway.handle_message").attributes["nagent.gateway.outcome"] == "cancelled"
 
 
-@pytest.mark.parametrize("operation", list(ts._BUSINESS_OPERATIONS) + ["schedule.execute"])
+@pytest.mark.parametrize("operation", sorted(ts._BUSINESS_OPERATIONS) + ["schedule.execute"])
 def test_entry_details_are_identical_in_span_and_completion_log(sdk, monkeypatch, operation):
     from app.application.telemetry_details import project_details
     _, exporter = sdk

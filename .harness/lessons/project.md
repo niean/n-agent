@@ -1010,6 +1010,12 @@ AI 自主维护，人工可通过提示或建议触发新增/修正。
 - 教训：跨边界句柄标识必须单源权威——以持久化侧（DB）签发的 token 为准，消费方（dispatcher）采纳传入值而非自造；服务方法"返回成功"前必须对账 DB 权威状态（状态机服务不能只信下游返回值，CAS 收敛+有界重试是竞态窗口的标准收口）；终态机要有迟到写守卫（终态后任何 finish 只收敛 run 行+审计事件，不改任务状态不触发通知）；fake 不得与真实实现独立选择会巧合对齐的约定，fake 必须镜像真实权威分配（本次把 FakeRegistry token 改为 claimtok- 风格消除巧合）。
 - 来源：2026-12-31 会话"E2E artifacts-workbench 失败修复"（cancel 收敛三层缺陷）。
 
+### P117: 身份修复会暴露被身份缺陷掩盖的语义分支冲突，修复后必须复测下游语义分支
+现象：任务终态评估样本修复 run 身份（task_runs.id 解析为 agent_runs.id）后，运行评分综合分从误判的 value 变为 unscored/task_internal，终态链权威判分（综合分=终态判分值）在所有评分视图中不可见。
+根因：身份缺陷（终态样本 run_id 写成 task_runs.id）使评分投影查不到 run 行（run=None），偶然绕过 weighted_score.score_run 的 task_worker 早退分支，终态快照分支得以执行；身份修复后 run 行可查，早退分支无条件先于终态快照分支返回，把终态权威判分遮蔽为 task_internal——文档契约（终态快照：综合分=终态判分值）成为死代码，且被身份缺陷掩盖了整段时间。
+教训：修复身份类缺陷（ID 写错/解析失败）不能只验证身份本身归位，必须复测依赖该身份做分支判定的下游语义（此例：评分投影按 execution_kind 分类）。领域分支契约存在多形态证据优先级时（专用证据形态 vs 运行类别判定），分支顺序要显式声明优先级并用绑定真实运行形态的测试锁定（test_terminal_evidence_snapshot_beats_task_internal_round），不能只用 run={} 的理想形态测试。
+来源：fix-bug 2027-01-01"任务终态评估样本 run_id 任务域 ID 错挂"复测发现。
+
 ### P116: 采集与计分两层的适用性裁决必须同源对齐，task_bound 正向改判遇恒跳过指标会永久"证据不足"
 
 - 现象：dashboard 会话内任务引擎 run（execution_kind=task_worker/task_judge）线上评估综合分全部显示"证据不足"，且 capture 适用性块已判 not_applicable、结果行为 skipped not_applicable，形态自洽却互斥。同日第二批现象：任务终态快照样本（subject task:{task_id}，仅承载 task_success+副作用证据，无回答/检索/工具调用）综合分同样"证据不足"——计分推理按普通快照形状把"无回答证据"判成 relevance/faithfulness/tool_contract 缺证。
