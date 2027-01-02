@@ -14,6 +14,7 @@
 |---------|---------|---------|
 | Slash Command | 用户通过 slash command 触发 | 直接执行 |
 | 显式指定 | 用户明确指定已注册 Workflow/Skill 名称（含治理类 Workflow） | 直接路由到对应 Workflow/Skill |
+| 极简任务 | 用户声明极简任务，或单文件单点、无行为变化且无需构建或测试的变更。两者均须通过 Workflow 适用范围检查 | Workflow: 执行极简任务 |
 | 功能迭代 | 人工下发功能需求或修改代码 | Workflow: 迭代功能 |
 | 功能精调 | 人工下发简单需求或功能精调 | Workflow: 精调功能 |
 | Bug修复 | Bug修复或异常行为修复 | Workflow: 修复Bug |
@@ -33,13 +34,14 @@
 
 ## Workflow 执行
 
-1. 读取定义：立即读取对应的 Workflow 文件（如 `.harness/framework/workflows/iterate-feature.md`）
+1. 读取定义：立即读取对应的 Workflow 文件。未定义 Phase 的 Workflow 直接按文件中的执行和输出规则完成任务，跳过下列第 2 至 4 项。
 2. 按 Phase 顺序执行：不跳过、不简化、不改编、不拆分、不合并
 3. 遵守 `[GATE]` 门禁（见下方 GATE 规则），在 GATE 点等待用户确认后再继续
 4. 按 Phase 定义的消息输出格式输出，不简化、不改动
 
 ## Agent 执行检查
 
+- 无 Phase 时，在任务执行前后进行以下角色和产出检查。
 - Orchestrator 在 Phase 开始前读取执行 Agent 定义，核对职责、LLMs、Skills、行为边界、上下文、委派等全部适用约束；执行 Agent 在操作前复核，Orchestrator 在 Phase 结束时核对产出。
 - Workflow/Orchestrator 分配的直接 Skill 调用须由 Agent 的 `## Skills` 名称或分类覆盖；Skill 内部声明的依赖由该 Skill 管理。
 - 不符合约束时停止相关操作或 Phase 流转，报告不符合项及规则来源，不自动扩充能力或放宽约束。
@@ -50,12 +52,18 @@ Workflow 可在明确声明的扩展点调用 `.harness/hooks/` 下的项目自�
 
 ### after-finish Hook
 
-- 支持在 Workflow 最后一个 Phase 成功结束后执行自定义收尾命令，配置开关通过 `sh .harness/framework/scripts/get-config.sh hooks.afterFinish.enabled` 获取，统一入口为 `.harness/hooks/after-finish.sh`
-- Hook 仅在 Workflow 明确声明时执行；当前适用 Workflow：`iterate-feature`、`refine-feature`、`fix-bug`
-- 配置缺失或开关为 `false` 时返回 `hook: disabled`，不得检查或执行脚本
-- Hook 文件不存在时视为未定义，直接跳过；不得因为未定义 Hook 中断或降级 Workflow
-- Hook 文件存在时执行：`sh .harness/hooks/after-finish.sh`
-- Hook 失败不回滚已完成 Phase；必须在最终输出中标注失败命令和退出码，等待用户决策
+仅在 Workflow 明确声明且满足其触发条件时，于主流程成功完成后执行一次（分阶段时以最后一个 Phase 成功结束为准）。先从项目根目录调用 `sh .harness/framework/scripts/get-config.sh hooks.afterFinish.enabled`，按以下规则记录 `hook` 状态：
+
+| 状态 | 判定与处理 |
+|------|------------|
+| `disabled` | 配置读取成功且返回 `false`（含配置缺失时的默认值），不得检查或执行脚本 |
+| `skipped` | 返回 `true`，但 `.harness/hooks/after-finish.sh` 不存在，直接跳过，不中断或降级 Workflow |
+| `executed` | 返回 `true`，确认脚本为普通可读文件后执行 `sh .harness/hooks/after-finish.sh`，退出码为 0 |
+| `failed` | 配置读取失败、文件检查失败（含脚本存在但不是普通可读文件）或脚本退出码非 0 |
+
+声明此 Hook 的 Workflow 在最终结果及收尾检查点（如有）中按「业务结果 → 状态 → hook」展示。业务结果按流程列出，无独立业务字段时从状态开始。`状态` 表示主流程结果，`hook` 固定为最后一个字段。未满足触发条件时显示 `hook: 未触发`，不读取开关。触发后才使用上表中的四种状态。
+
+Hook 失败不回滚已完成的工作，也不改变主流程状态。此时显示 `状态: 完成, hook: failed`，另行标注失败命令和退出码，等待用户决策。
 
 ## Skill 执行
 
@@ -74,7 +82,9 @@ GATE 管控 Phase 间流转，不管控 Phase 内部操作。Phase 内部的确�
 
 ## 消息输出格式
 
-任务开始时声明类型和架构，每个 Phase 使用标题 + 角色标注 + 正文的三行结构。格式如下：
+无 Phase 的 Workflow 直接按其结果模板输出，省略任务声明、角色标注、进度清单和检查点。
+
+分阶段的 Workflow 在任务开始时声明类型和架构，每个 Phase 使用标题 + 角色标注 + 正文的三行结构。格式如下：
 
 ```
 任务类型：功能需求；调度架构：多Agent
@@ -127,10 +137,11 @@ Third Review 是 Workflow 内部的通用 Skill，用于在主流程模型产出
 
 ## Workflows（端到端编排）
 
-编排多个 Agent 角色完成端到端目标，含 GATE 门禁和反馈环路。详细定义见 `.harness/framework/workflows/` 目录。
+Workflow 可直接执行，也可按 Phase 编排，按需设置 GATE 和反馈环路。详细定义见 `.harness/framework/workflows/` 目录。
 
 | Workflow | 文件 |
 |----------|------|
+| 执行极简任务 | .harness/framework/workflows/run-minimal-task.md |
 | 迭代功能 | .harness/framework/workflows/iterate-feature.md |
 | 精调功能 | .harness/framework/workflows/refine-feature.md |
 | 修复Bug | .harness/framework/workflows/fix-bug.md |
@@ -188,7 +199,7 @@ Skill 只定义"做什么"和"怎么做"，不声明自身的触发时机；调�
 
 ## 上下文管理
 
-- 首次加载（Task 首条消息）分层加载知识库：
+- 首次加载（Task 首条消息）分层加载知识库。执行极简任务时跳过以下索引和必读步骤，转入其他 Workflow 时按首次加载规则执行：
   1. 必读：读取 PROJECT.md "知识库目录"声明的所有目录，每个 .md 文件的首行 `<!-- SUMMARY: ... -->` 注释，建立全局索引
   2. 必读：完整读取项目概览文档 + 文件映射文档
   3. 按需：根据任务类型完整读取相关文件（见 PROJECT.md "任务类型加载矩阵"）
@@ -239,7 +250,7 @@ AI 通过 `.harness/specs/` 和 `.harness/plans/` 自主管理设计文档和实
 ### 技术债管理
 
 - 新引入的技术债必须在本次任务中解决，禁止拖延
-- 新发现的技术债必须立即写入 `plans/debt-tracker.md`（获得 ID），有 plan 时在计划文件中引用该 ID；无 plan 场景（fix-bug/精调功能/治理/文档）来源计划填 N/A
+- 新发现的技术债必须立即写入 `plans/debt-tracker.md`（获得 ID），有 plan 时在计划文件中引用该 ID；无 plan 场景（执行极简任务/修复Bug/精调功能/治理/文档）来源计划填 N/A
 - 格式：表格（ID/描述/优先级/来源计划/发现时间/状态）
 
 ## 知识回填规则
@@ -272,7 +283,7 @@ AI 自主维护教训库，人工可通过提示或建议触发新增/修正。
   scripts/
     get-config.sh      -- Harness 运行配置统一读取与默认值入口
   agents/              -- Agent 角色模板（Orchestrator、Designer、Planner、Coder、Reviewer）
-  workflows/           -- Workflow 端到端编排（迭代功能、修复Bug、迭代文档）
+  workflows/           -- Workflow 端到端编排（执行极简任务、迭代功能、精调功能、修复Bug、迭代文档及治理类）
     harness-ops/       -- Harness 运维类 Workflow（治理代码-人工、治理技能-人工）
   skills/              -- Skill 定义
     harness/           -- Harness 核心 Skill

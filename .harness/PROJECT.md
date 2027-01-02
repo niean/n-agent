@@ -14,6 +14,8 @@ N-Agent 是一款类 Hermes 的本地 Agent 产品，让个人开发者以低成
 
 ## 知识库目录
 
+执行极简任务时跳过 SUMMARY 索引和任务类型加载矩阵，仅按需读取相关文件。转入其他 Workflow 时按首次加载规则执行。
+
 首次加载时需建立 SUMMARY 索引的目录：
 - `.harness/knowledge/`
 - `.harness/prd/`（除 .harness/prd/03-prd-specs.md）
@@ -21,7 +23,7 @@ N-Agent 是一款类 Hermes 的本地 Agent 产品，让个人开发者以低成
 
 ## 任务类型加载矩阵
 
-首次加载时，根据任务类型选择性读取知识库文件（所有文件首行 SUMMARY 始终必读）：
+适用本矩阵的任务首次加载时，根据任务类型选择性读取知识库文件（所有文件首行 SUMMARY 始终必读）：
 
 | 任务类型 | 必读（完整读取） | 按需读取 |
 |---------|----------------|---------|
@@ -253,7 +255,7 @@ app/                          -- Python 应用代码
 ```
 Layer 0   AGENTS.md -> FRAMEWORK.md（通用规范+注册表） + PROJECT.md（项目配置+规则摘要）
 Layer 1   framework/agents/（5个角色: Orchestrator/Designer/Planner/Coder/Reviewer）
-Layer 1.5 framework/workflows/（迭代功能/修复Bug/迭代文档 + harness-ops/治理类）
+Layer 1.5 framework/workflows/（执行极简任务/迭代功能/精调功能/修复Bug/迭代文档 + harness-ops/治理类）
 Layer 2   framework/skills/（harness/ 核心Skill + harness-ops/ 运维Skill + superpowers/ 方法论）
 Layer 3   framework/skills/harness/subskills/（扫描模板）
 数据层    knowledge/（权威知识） + prd/（产品文档，AI只读） + guides/（方法论） + lessons/（教训）

@@ -78,10 +78,9 @@ Workflow Progress:
 
 ## Phase 7: 任务总结
 - Agent: Orchestrator
-- 执行顺序：`Skill: 归档任务文件`（输入：Phase 2 spec 文件路径 + Phase 3 plan 文件路径）-> `Skill: 总结任务` -> Phase 7 结束 -> 执行 after-finish Hook -> 提醒人工验收 -> 结束任务，在同一条回复中完成
-- after-finish Hook：调用 `sh .harness/framework/scripts/get-config.sh hooks.afterFinish.enabled`；输出 `false` 时返回 `hook: disabled` 且不检查 Hook，输出 `true` 时若 `.harness/hooks/after-finish.sh` 存在且为普通可读文件，执行 `sh .harness/hooks/after-finish.sh`，文件不存在返回 `hook: skipped`。配置 getter、文件或 Hook 执行失败不回滚 Phase 7，但必须在最终输出中标注失败命令和退出码
+- 执行顺序：`Skill: 归档任务文件`（输入：Phase 2 spec 文件路径 + Phase 3 plan 文件路径）-> `Skill: 总结任务` -> Phase 7 结束 -> 按统一规则执行 after-finish Hook -> 提醒人工验收 -> 结束任务，在同一条回复中完成
 
-检查点：`[Phase 7 任务总结] 归档: spec+plan, hook: disabled/skipped/executed/failed, 状态: 完成`
+检查点：`[Phase 7 任务总结] 归档: spec+plan, 状态: 完成, hook: {Hook 状态}`
 
 ---
 
