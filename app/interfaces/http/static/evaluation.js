@@ -529,9 +529,10 @@
     return btn;
   }
 
-  function externalLink(href, label) {
-    // 与 observations-otel.js 外链同款 otel-link 类 + noopener 约束
-    const a = el('a', 'otel-link', label || href);
+  function externalLink(href, label, className) {
+    // 与 observations-otel.js 外链同款 + noopener 约束；默认 otel-link 类，
+    // 可传 className（如 'btn'）对齐操作列按钮样式（document-table 内无下划线）
+    const a = el('a', className || 'otel-link', label || href);
     a.href = href;
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
@@ -602,9 +603,12 @@
 
   function formActions(form, cancelLabel, submitLabel) {
     const actions = el('div', 'providers-form__actions');
-    const cancelBtn = actionButton(cancelLabel, () => closeBackdrop(currentBackdropOf(form)));
-    cancelBtn.type = 'button';
-    actions.appendChild(cancelBtn);
+    if (cancelLabel) {
+      // 项目 FE 规范：Modal 底部禁用「关闭」按钮；取消语义用「取消」标签
+      const cancelBtn = actionButton(cancelLabel, () => closeBackdrop(currentBackdropOf(form)));
+      cancelBtn.type = 'button';
+      actions.appendChild(cancelBtn);
+    }
     if (submitLabel) {
       const submitBtn = el('button', 'btn btn--primary', submitLabel);
       submitBtn.type = 'submit';
@@ -1373,7 +1377,6 @@
         ];
       }),
     )));
-    formActions(frame.form, '关闭');
     mountDetailModal(frame);
   }
 
@@ -1631,7 +1634,7 @@
         const rows = sliced.pageItems.map((item) => {
           const detailBtn = el('div', 'row-actions');
           if (canNavigateExperiment(item.experiment_id)) {
-            detailBtn.appendChild(actionButton('详情', () => goToExperiment(item.experiment_id)));
+            detailBtn.appendChild(actionButton('实验详情', () => goToExperiment(item.experiment_id)));
             detailBtn.appendChild(experimentResultsLink(item.experiment_id));
             // 对比基线入口：列表行直接发起与基线对比（沿用既有对比弹窗）；
             // 详情页底部不再提供操作按钮，与合法 ID 行守卫保持一致
@@ -2281,16 +2284,29 @@
     // loadSessionTitles 跨模块缓存 Promise，解析晚于切换/重渲染时旧渲染
     // 不得把旧 items 追加回 DOM（与列表响应同等的过期防护）
     if (token !== renderToken || seq !== viewRequestSeq[seqKey]) return;
-    const rows = items.map((item) => [
-      resultSessionCell(item, sessionTitles),
-      resultExperimentCell(item.experiment_id),
-      item.metric_name,
-      formatScoreValue(item.typed_value),
-      statusBadge(resultState(item)),
-      item.provenance,
-      formatTime(item.created_at),
-      actionButton('详情', () => openResultModal(item.result_id)),
-    ]);
+    const rows = items.map((item) => {
+      // Langfuse 会话直达入口（自评分详情弹窗移入操作列）：session_id 与
+      // Langfuse sessionId 同源，经单源 helper 拼接；无 session_id 不渲染，
+      // 禁止回落 List 误导
+      const actions = el('div', 'row-actions');
+      actions.appendChild(actionButton('详情', () => openResultModal(item.result_id)));
+      const itemLangfuseUrl = typeof langfuseSessionUrl === 'function'
+        ? langfuseSessionUrl(item.session_id) : '';
+      if (itemLangfuseUrl) {
+        // 与同列「详情」按钮样式一致：btn 类在 document-table 内为无下划线文本按钮
+        actions.appendChild(externalLink(itemLangfuseUrl, 'Langfuse', 'btn'));
+      }
+      return [
+        resultSessionCell(item, sessionTitles),
+        resultExperimentCell(item.experiment_id),
+        item.metric_name,
+        formatScoreValue(item.typed_value),
+        statusBadge(resultState(item)),
+        item.provenance,
+        formatTime(item.created_at),
+        actions,
+      ];
+    });
     dataBody.appendChild(scrollTable(table(
       ['来源会话', '实验', '指标', '评分',
         { label: '状态', tip: '质量不通过/通过来自判定；评估失败/跳过为执行态；数值表示无门禁判定' },
@@ -2981,9 +2997,6 @@
         formatTime(m.created_at),
       ]),
     )));
-    const actions = el('div', 'providers-form__actions');
-    actions.appendChild(actionButton('关闭', () => closeBackdrop(frame.backdrop)));
-    frame.form.appendChild(actions);
     mountDetailModal(frame);
   }
 
@@ -3012,7 +3025,17 @@
     const sessionTitles = await loadSessionTitles();
     kv.appendChild(kvRow('来源会话', resultSessionCell({ session_id: target.session_id, target_service: target.service }, sessionTitles)));
     kv.appendChild(kvRow('Run ID', target.run_id || '—'));
-    kv.appendChild(kvRow('实验', resultExperimentCell(detail.job && detail.job.experiment_id)));
+    // 实验行用 otel-link 纯链接跳评分明细：值区不放 btn 背景框样式；
+    // 守卫与 experimentResultsLink 消费侧一致，非法 ID 回落纯文本
+    const experimentId = (detail.job && detail.job.experiment_id) || '';
+    if (canNavigateExperiment(experimentId)) {
+      const expLink = el('a', 'otel-link', experimentId);
+      expLink.href = '/evaluations/experiment-results?experiment_id='
+        + encodeURIComponent(experimentId);
+      kv.appendChild(kvRow('实验', expLink));
+    } else {
+      kv.appendChild(kvRow('实验', experimentId));
+    }
     kv.appendChild(kvRow('指标', result.metric_name));
     kv.appendChild(kvRow('来源', result.provenance));
     kv.appendChild(kvRow('状态', statusBadge(resultState(result))));
@@ -3042,21 +3065,7 @@
           d.attempt_count,
         ]),
       )));
-      // Langfuse 会话详情直达：session_id 与 Langfuse sessionId 同源
-      // （langfuse_sink target_fields.sessionId），经单源 helper 拼接；
-      // run 粒度等无 session_id 的评分不渲染入口，禁止回落 List 误导。
-      const sessionLangfuseUrl = typeof langfuseSessionUrl === 'function'
-        ? langfuseSessionUrl(target.session_id) : '';
-      if (sessionLangfuseUrl) {
-        const langfuseRow = document.createElement('div');
-        langfuseRow.appendChild(externalLink(sessionLangfuseUrl, '查看 Langfuse 会话'));
-        form.appendChild(langfuseRow);
-      }
-      // M3c：不可变历史 vs 本地 latest 口径
-      form.appendChild(el('div', 'evaluations-note',
-        'Langfuse Score 为不可变历史投影；本地 latest 以 supersedes 链为准。'
-        + 'pending/retry_wait/dead_letter 为投递等待，unlinked 为目标无真实'
-        + '身份（不创建悬空 Score），verified 为已核实送达。'));
+      // Langfuse 会话直达入口已移至评分明细列表操作列（Langfuse 链接）
       // 可重试投递（dead_letter/retry_wait/disabled）提供重试入口
       const retryable = deliveries.find(
         (d) => ['dead_letter', 'retry_wait', 'disabled'].indexOf(d.status) >= 0,
@@ -3078,9 +3087,6 @@
       }
     }
 
-    const actions = el('div', 'providers-form__actions');
-    actions.appendChild(actionButton('关闭', () => closeBackdrop(frame.backdrop)));
-    form.appendChild(actions);
     mountDetailModal(frame);
   }
 
@@ -3712,7 +3718,6 @@
         }),
       )));
     }
-    formActions(frame.form, '关闭');
     mountDetailModal(frame);
   }
 
@@ -3763,7 +3768,6 @@
       closeBackdrop(frame.backdrop);
       return openEvaluatorCreate(definition);
     }));
-    actions.appendChild(actionButton('关闭', () => closeBackdrop(frame.backdrop)));
     form.appendChild(actions);
     mountDetailModal(frame);
   }
@@ -4712,7 +4716,7 @@
     const errorLine = el('div', 'error-state');
     errorLine.hidden = true;
     form.appendChild(errorLine);
-    const actions = formActions(form, '关闭', '提交标注');
+    const actions = formActions(form, null, '提交标注');
     const submitBtn = actions.querySelector('button[type="submit"]');
     if (!context.can_submit) submitBtn.disabled = true;
 

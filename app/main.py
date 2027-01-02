@@ -2259,11 +2259,56 @@ def build_application_services(
         _scenario_workspace_file_deleter = _ScenarioWorkspaceFileDeleter(
             settings.workspace_root
         )
+        # spec 6.1：未知归属回查端口（只查不建）。unknown 账目经回查
+        # 收敛到 owned/released；未接线时 release 阶段 fail-closed 使
+        # 执行单永久 failed（resource_release_failed）。memory_locator
+        # 经闭包晚绑定 binder（组合根后段创建）；binder 未建（评估停用）
+        # 时按 ScenarioMemoryError fail-closed。
+        from app.infrastructure.evaluation.scenario_adapters import (
+            ScenarioResourceProber,
+        )
+        from app.infrastructure.evaluation.scenario_memory import (
+            ScenarioMemoryError as _ScenarioProberMemoryError,
+        )
+
+        async def _scenario_cli_session_links(conversation_id: str) -> list:
+            from app.domain.gateway import GatewaySessionKey
+            from app.domain.session import SessionSource
+
+            session_key = GatewaySessionKey(
+                SessionSource.CLI.value, str(conversation_id),
+                display_name=str(conversation_id),
+            )
+            links = await gateway_registry.list_session_links(session_key)
+            return [str(link.session_id) for link in links or []]
+
+        async def _scenario_session_exists(session_id: str) -> bool:
+            return await memory_store.get_session(str(session_id)) is not None
+
+        def _scenario_memory_locator(session_id: str, alias: str):
+            fact = _SCENARIO_MEMORY_FACTS.get(alias)
+            if fact is None:
+                raise _ScenarioProberMemoryError(
+                    f"未知场景记忆别名: {alias!r}"
+                )
+            binder = evaluation_scenario_memory_binder
+            if binder is None:
+                raise _ScenarioProberMemoryError(
+                    "场景记忆绑定未装配，无法回查 memory_binding 归属"
+                )
+            return binder.locate(str(session_id), str(alias), fact)
+
+        _scenario_resource_prober = ScenarioResourceProber(
+            cli_links_reader=_scenario_cli_session_links,
+            session_reader=_scenario_session_exists,
+            memory_locator=_scenario_memory_locator,
+        )
         evaluation_scenario_resource_ledger = ScenarioResourceLedger(
             evaluation_scenario_resource_store,
             stopper=_scenario_active_stopper,
             file_deleter=_scenario_workspace_file_deleter,
             evidence_deleter=_scenario_evidence_deleter,
+            prober=_scenario_resource_prober,
             evidence_retention_seconds=float(
                 settings.evaluation_evidence_retention_days * 86400
             ),

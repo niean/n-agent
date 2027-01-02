@@ -124,10 +124,6 @@
     label.appendChild(textarea);
     form.appendChild(label);
 
-    const actions = ui.el('div', 'providers-form__actions');
-    actions.append(button('关闭', 'btn', closeCodeModal));
-    form.appendChild(actions);
-
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
     document.body.appendChild(backdrop);
@@ -161,10 +157,6 @@
     const body = ui.el('div', 'sandbox-detail-modal-body');
     body.appendChild(buildHistoryDetail(it));
     form.appendChild(body);
-
-    const actions = ui.el('div', 'providers-form__actions');
-    actions.append(button('关闭', 'btn', closeHistoryDetailModal));
-    form.appendChild(actions);
 
     dialog.appendChild(form);
     backdrop.appendChild(dialog);

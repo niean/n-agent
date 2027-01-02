@@ -347,6 +347,15 @@ except Exception as exc:
 PY
 }
 
+# 仅父调度器在首个套件前清理一次，避免后续套件删除本轮数据。
+# 详细日志由清理脚本保存，避免在终端输出保留会话的标题。
+if ! bash "$SCRIPT_DIR/cleanup_test_data.sh" >/dev/null; then
+  detail="E2E 启动前清理失败：cleanup_test_data.sh，详见 locals/harness_tmp/cleanup-*.log"
+  echo "$detail" >&2
+  e2e_record_fault "execution" "" "$detail"
+  exit 2
+fi
+
 for case_script in "${CASE_SCRIPTS[@]}"; do
   suite_name="$(basename "$case_script")"
   suite_stem="$(basename "$case_script" .sh)"

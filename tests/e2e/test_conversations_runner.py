@@ -3885,7 +3885,8 @@ class TestOrchestrationReplay:
         assert attempts[0]["messages"][0]["traces"][0]["trace_id"] == "1" * 32
         assert attempts[1]["messages"][0]["traces"][0]["trace_id"] == "2" * 32
 
-    def test_all_pass_exit_zero_and_report(self, tmp_path, capsys):
+    def test_all_pass_exit_zero_and_report(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setenv("N_AGENT_E2E_KEEP", "0")
         ds = tmp_path / "ds"
         ds.mkdir()
         _write_case(ds)
@@ -3973,7 +3974,8 @@ class TestOrchestrationReplay:
         assert report["cases"][0]["verdict"] == "FAIL"
         assert report["cases"][0]["messages"][0]["reason"] == "rubric 不满足"
 
-    def test_cleanup_failure_exit_three(self, tmp_path, capsys):
+    def test_cleanup_failure_exit_three(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setenv("N_AGENT_E2E_KEEP", "0")
         ds = tmp_path / "ds"
         ds.mkdir()
         _write_case(ds)
@@ -3989,7 +3991,9 @@ class TestOrchestrationReplay:
         report = _run_report(tmp_path, tmp_path / "reports")
         assert report["cleanup"]["failed"][0]["reason"] == "DELETE http 500"
 
-    def test_keep_skips_cleanup_but_writes_report(self, tmp_path, capsys):
+    @pytest.mark.parametrize("flags", [[], ["--keep"]])
+    def test_keep_skips_cleanup_but_writes_report(self, tmp_path, capsys, flags, monkeypatch):
+        monkeypatch.delenv("N_AGENT_E2E_KEEP", raising=False)
         ds = tmp_path / "ds"
         ds.mkdir()
         _write_case(ds)
@@ -3997,7 +4001,7 @@ class TestOrchestrationReplay:
         cleaner = _FakeCleaner()
         deps = _orch_deps(tmp_path, driver=driver, cleaner=cleaner)
         code = cr.main(["--dataset-dir", str(ds), "--report-dir",
-                        str(tmp_path / "reports"), "--keep"], deps=deps)
+                        str(tmp_path / "reports"), *flags], deps=deps)
         assert code == 0
         assert cleaner.calls == []
         report = _run_report(tmp_path, tmp_path / "reports")
@@ -4084,7 +4088,8 @@ class TestSuiteScopedIdentity:
 
 
 class TestOrchestrationRetry:
-    def test_second_attempt_pass_marks_case_passed(self, tmp_path, capsys):
+    def test_second_attempt_pass_marks_case_passed(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setenv("N_AGENT_E2E_KEEP", "0")
         ds = tmp_path / "ds"
         ds.mkdir()
         _write_case(ds)
@@ -4209,7 +4214,8 @@ class TestOrchestrationWorkspacePrecheck:
         assert code == 0
         assert "/chat/tasks" in driver.paths("post")
 
-    def test_workspace_file_recorded_in_manifest_for_cleanup(self, tmp_path):
+    def test_workspace_file_recorded_in_manifest_for_cleanup(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("N_AGENT_E2E_KEEP", "0")
         ds = tmp_path / "ds"
         ds.mkdir()
         (ds / "a.json").write_text(json.dumps(_case(**self._task_case())),
@@ -4557,7 +4563,8 @@ class TestOrchestrationLock:
 
 class TestOrchestrationInterrupt:
     def test_keyboard_interrupt_persists_manifest_and_cleans_once(
-            self, tmp_path, capsys):
+            self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setenv("N_AGENT_E2E_KEEP", "0")
         ds = tmp_path / "ds"
         ds.mkdir()
         _write_case(ds, "a.json")
@@ -5028,6 +5035,7 @@ class TestTaskArtifactLinkWiring:
 
     def test_ledger_env_triggers_pre_cleanup_check(self, tmp_path,
                                                    monkeypatch):
+        monkeypatch.setenv("N_AGENT_E2E_KEEP", "0")
         ledger = tmp_path / "evaluations.db"
         ledger.touch()
         order = []

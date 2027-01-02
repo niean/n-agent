@@ -1601,7 +1601,7 @@ Langfuse 实现见 docker/observability/langfuse-config.py 与 langfuse-collecto
 
 ## 模式五十四：E2E 清理责任分层（框架本轮 vs 存量兜底）
 
-两套清理互不替代：框架清理（conversations_runner 等套件的 manifest 唯一权威 + 本轮清理）只负责本轮运行产物，不得越权清理存量；`tests/e2e/cleanup_test_data.sh` 负责存量兜底，可重复执行（第二次运行为 no-op），日志落 `locals/harness_tmp/cleanup-<时间戳>.log`：
+两套清理互不替代：框架清理（conversations_runner 等套件的 manifest 唯一权威 + 本轮清理）只负责本轮运行产物，不得越权清理存量；`tests/e2e/cleanup_test_data.sh` 由 `run.sh` 在首个套件前统一执行一次，负责清理历史非标准会话和关联资源，可重复执行（第二次运行为 no-op），日志落 `locals/harness_tmp/cleanup-<时间戳>.log`：
 
 - ① 会话清理：保留 Title 前缀为 `标准:` 的会话，其余经应用接口 `DELETE /chat/sessions/{id}` 删除（触发 runs/messages 级联与评估账本 tombstone 级联）；会话 ID 先做正则校验防注入。
 - ①b 附带资源孤儿行直清（D171）：DELETE 级联未覆盖的 session-keyed 表（usage_records/compression_stats/sandbox_execution_history/sandbox_released_history/scheduled_task_executions/scheduled_tasks 等）按 `session_id != '' AND session_id NOT IN (SELECT id FROM sessions)` 清理；浏览器登记簿仅直清已关闭孤儿会话，非关闭状态保留并告警；delegations 仅删除实时父会话已不存在且全部成员终态的父关联。

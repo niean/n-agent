@@ -94,12 +94,6 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-# N_AGENT_E2E_KEEP=1 等价于 --keep：由 run.sh 统一编排时无法向套件传参，
-# 通过环境变量透传"本次执行保留测试会话及其对应的所有资源"的要求。
-if [ "$MODE" = "replay" ] && [ "$SEEN_KEEP" -eq 0 ] && [ "${N_AGENT_E2E_KEEP:-0}" = "1" ]; then
-  SEEN_KEEP=1
-fi
-
 if [ "$SEEN_CLEANUP" -eq 1 ] && { [ "$SEEN_ONLY" -eq 1 ] || [ "$SEEN_KEEP" -eq 1 ] || [ "$SEEN_BASE_URL" -eq 1 ] || [ "$SEEN_MAX_RETRIES" -eq 1 ] || [ "$SEEN_PARALLEL" -eq 1 ]; }; then
   echo "conversations.sh: --cleanup-only 与 --base-url/--only/--keep/--max-retries/--parallel 互斥" >&2
   exit 2
@@ -439,7 +433,11 @@ if [ "$MODE" = "replay" ]; then
     --base-url "$BASE_URL"
   )
   [ "$SEEN_ONLY" -eq 1 ] && RUNNER_ARGS+=(--only "$ONLY_VALUE")
-  [ "$SEEN_KEEP" -eq 1 ] && RUNNER_ARGS+=(--keep)
+  if [ "$SEEN_KEEP" -eq 1 ] || [ "${N_AGENT_E2E_KEEP:-1}" != "0" ]; then
+    RUNNER_ARGS+=(--keep)
+  else
+    EXEC_ENV+=(-e N_AGENT_E2E_KEEP=0)
+  fi
   [ "$SEEN_MAX_RETRIES" -eq 1 ] && RUNNER_ARGS+=(--max-retries "$MAX_RETRIES_VALUE")
   [ "$SEEN_PARALLEL" -eq 1 ] && RUNNER_ARGS+=(--parallel "$PARALLEL_VALUE")
 else

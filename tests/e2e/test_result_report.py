@@ -563,6 +563,7 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
     for name in ("run.sh", "result_report.py", "trace_report.py", "tempo_query.py",
                  "e2e_verdicts.py", "new_run_id.sh"):
         shutil.copy2(Path(__file__).with_name(name), scripts)
+    (scripts / "cleanup_test_data.sh").write_text("exit 0\n")
     (scripts / "environment.sh").write_text(
         'e2e_environment() { :; }\n'
         '# T2 预检接线桩：本测试只覆盖 run.sh 聚合逻辑，不触发真实 guard\n'

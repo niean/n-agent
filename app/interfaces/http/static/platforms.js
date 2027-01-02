@@ -256,16 +256,6 @@
       sessionsWrap.appendChild(renderSessionTable(sessions.items || []));
       sessionsLabel.appendChild(sessionsWrap);
       form.appendChild(sessionsLabel);
-
-      const actions = document.createElement('div');
-      actions.className = 'providers-form__actions';
-      const closeBtn = document.createElement('button');
-      closeBtn.type = 'button';
-      closeBtn.className = 'btn';
-      closeBtn.textContent = '关闭';
-      closeBtn.addEventListener('click', closeDetailModal);
-      actions.appendChild(closeBtn);
-      form.appendChild(actions);
     } catch (err) {
       form.textContent = '';
       form.appendChild(header);
@@ -273,15 +263,6 @@
       error.className = 'error-state';
       error.textContent = '加载失败: ' + (err && err.message ? err.message : err);
       form.appendChild(error);
-      const actions = document.createElement('div');
-      actions.className = 'providers-form__actions';
-      const closeBtn = document.createElement('button');
-      closeBtn.type = 'button';
-      closeBtn.className = 'btn';
-      closeBtn.textContent = '关闭';
-      closeBtn.addEventListener('click', closeDetailModal);
-      actions.appendChild(closeBtn);
-      form.appendChild(actions);
     }
   }
 

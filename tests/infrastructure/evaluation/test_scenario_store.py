@@ -275,3 +275,35 @@ async def test_active_execution_heartbeat_protects_its_older_resource_leases(tmp
     await store.register_intent(_intent(execution_id=execution["execution_id"]), now=100)
     assert await store.list_stalled_executions(now=1010) == []
     assert await store.list_stalled_executions(now=1100) == [execution["execution_id"]]
+
+
+def test_same_state_transition_updates_error_code(tmp_path):
+    """同态重入（unknown->unknown 补记 manual_attention）必须更新
+    error_code，不得被幂等重放吞掉——回查不可达时人工介入标记唯一
+    落点就是这次迁移。"""
+    store = SQLiteScenarioResourceStore(str(tmp_path / "eval.db"))
+
+    async def main():
+        record = await store.register_intent(_intent(), now=1000.0)
+        token = record["owner_token"]
+        rid = record["resource_id"]
+        await store.transition(
+            rid, token, state="unknown",
+            error_code="side_effect_outcome_unknown", now=1001.0,
+        )
+        updated = await store.transition(
+            rid, token, state="unknown", error_code="manual_attention",
+            now=1002.0,
+        )
+        assert updated["error_code"] == "manual_attention"
+        # 参数全同的重放仍幂等（不报错、不改状态）
+        replayed = await store.transition(
+            rid, token, state="unknown", error_code="manual_attention",
+            now=1003.0,
+        )
+        assert replayed["error_code"] == "manual_attention"
+        assert replayed["state"] == "unknown"
+
+    import asyncio
+
+    asyncio.run(main())

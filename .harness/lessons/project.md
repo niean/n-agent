@@ -1022,3 +1022,10 @@ AI 自主维护，人工可通过提示或建议触发新增/修正。
 - 根因：两层裁决未同源——capture 侧 applicability 判定对常规采样硬编码 task_success=not_applicable（任务质量权威评估在任务终态链，目标是任务本身，不经本采集路径）；计分侧 _task_applicability 对 task_run_id 绑定 run 以正向证据先行改判 applicable=True，要求存在任务指标值，而该值在任何采样子样本中永远不存在，task_worker/task_judge run 综合分必然 insufficient。
 - 教训：同一指标的"是否适用"裁决在采集层与计分层必须同源或显式声明覆盖关系；计分侧的正向证据改判只能用于"本应有值但缺失"的场景，不能用于"权威评估在别处"的场景——后者按用途分流：内部机制轮判 unscored/task_internal 排除均值，专用证据形态（终态快照）按唯一权威口径计值、其余指标显式 not_applicable，均不得落入通用缺证推理；计分侧识别专用证据形态用内容键（task_facts/verification_scope）而非 target 元数据；新增投影期口径（reason 码）要同步前端 SCORE_REASON_LABELS 与 04-data-boundaries 契约条目。
 - 来源：2027-01-01 会话"task-run/task-judge 综合分证据不足修复"（task_internal 投影口径）。
+
+### P118: 设计声明的恢复端口必须随主链路接线，"等待回查收敛"无回查端口即永久死锁
+
+- 现象：评估实验执行单评分全部完成后 phase=failed（resource_release_failed），且连续两单同因失败；账本中 unknown 资源（acp_process/cli_conversation/memory_binding）与 owned workspace_file 永不收敛，跨重启由停滞恢复循环反复处理仍失败。
+- 根因：场景资源账本按 spec 6.1 设计了"副作用结果未知 -> 登记 unknown -> 幂等键回查收敛"的恢复端口（ResourceProber），CLI/ACP 适配器也按此契约把失败标 unknown 并注释"等待回查收敛"，但组合根组装 ScenarioResourceLedger 时从未注入 prober——resolve_unknown 无 prober 时只能保持 unknown 并计 cleanup_failed，release 阶段 fail-closed 判 resource_release_failed，执行单永久 failed。叠加缺陷：store._transition 同态重放守卫把 unknown->unknown（补记 manual_attention）的 error_code 更新当幂等重放吞掉，人工介入标记也写不进去。
+- 教训：设计里声明"等待 X 收敛"的链路，上线前必须核对 X 是否真实接线（端口存在 ≠ 端口已注入组合根）；fail-closed 语义会让未接线的恢复端口表现为"永久失败"而非显式报错，验收要覆盖"副作用未知后能否终态收敛"的完整闭环而非只看单步标记；同态状态迁移若靠 error_code 区分语义，幂等重放守卫必须允许同态 error_code 更新；fake 注入 prober 的单测与生产无 prober 的组装可以同时全绿，组装接线要有断言端口非 None 的装配级测试。
+- 来源：2027-01-02 会话"评估执行 0b8c3a0d 执行失败修复"（resource_release_failed 根因）。

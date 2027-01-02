@@ -120,9 +120,17 @@ class ScenarioResourceLedger:
                 record["resource_id"], record["owner_token"], state="unknown",
                 error_code="manual_attention", now=self._clock(),
             )
-        finding = await self._prober.probe(
-            self._intent_of(record)
-        )
+        try:
+            finding = await self._prober.probe(
+                self._intent_of(record)
+            )
+        except Exception:
+            # 回查失败（后端不可达等）按 fail-closed：保持 unknown 并补记
+            # manual_attention，不把查询失败伪装成"确认未创建"
+            return await self._store.transition(
+                record["resource_id"], record["owner_token"], state="unknown",
+                error_code="manual_attention", now=self._clock(),
+            )
         if finding is None:
             return await self._store.transition(
                 record["resource_id"], record["owner_token"], state="released",

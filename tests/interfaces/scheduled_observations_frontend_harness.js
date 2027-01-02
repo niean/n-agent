@@ -400,11 +400,11 @@ async function scenario5() {
     '5: modal pre holds full output/error plain text');
   ok(textOf(backdrop).indexOf('执行时间: 2026-09-16 10:03:04') !== -1, '5: modal shows 执行时间 (UTC+8)');
   ok(!!findOne(backdrop, (n) => (n.className || '').indexOf('badge') !== -1), '5: modal shows status badge');
-  ok(!!findOne(backdrop, (n) => n.className === 'providers-form__actions'), '5: modal has standard actions');
+  ok(!findOne(backdrop, (n) => n.className === 'providers-form__actions'), '5: modal has no bottom actions (close via header x only)');
   closeBtn.click();
   await flush();
   ok(!findOne(env.body, (n) => n.className === 'modal-backdrop'), '5: modal closed without residue');
-  // 详情 modal: 多行 HTML 文本逐字呈现; 空白处点击不退出, 仅 × / 关闭 按钮退出
+  // 详情 modal: 多行 HTML 文本逐字呈现; 空白处点击不退出, 仅头部 × 退出（底部禁用关闭按钮）
   findButton(rowCells(rows[3])[5], '详情').click();
   await flush();
   const backdrop2 = findOne(env.body, (n) => n.className === 'modal-backdrop');
@@ -416,9 +416,9 @@ async function scenario5() {
   backdrop2.dispatch('click', { target: backdrop2, preventDefault() {} });
   await flush();
   ok(!!findOne(env.body, (n) => n.className === 'modal-backdrop'), '5: backdrop click does NOT close modal');
-  findButton(backdrop2, '关闭').click();
+  findOne(backdrop2, (n) => n.className === 'modal-close').click();
   await flush();
-  ok(!findOne(env.body, (n) => n.className === 'modal-backdrop'), '5: 关闭 button closes modal');
+  ok(!findOne(env.body, (n) => n.className === 'modal-backdrop'), '5: header x closes modal');
   // styles.css pre rules + detail body rule (Node stub does not compute CSS)
   const css = fs.readFileSync(STYLES_CSS, 'utf8');
   const preRuleMatch = css.match(/(^|\})\s*pre\s*\{([^}]*)\}/);

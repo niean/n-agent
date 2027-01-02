@@ -128,7 +128,7 @@ cleanup() {
     python3 "$report_tool" "$report" comparison-error "成本探测部署还原失败，详见运行日志" || true
     result=1
   fi
-  if [ "$started" = 1 ]; then
+  if [ "$started" = 1 ] && [ "${N_AGENT_E2E_KEEP:-1}" = 0 ]; then
     # Stop any interrupted exec first: it must not race cleanup and recreate
     # its session. Restart only this disposable probe, then replay its manifest.
     if docker stop --time 1 "$name" >/dev/null 2>&1 \
@@ -295,7 +295,7 @@ docker network connect n-kb_default "$name" 2>/dev/null || true
 docker start "$name" >/dev/null
 started=1
 result=0
-docker exec "$name" python /tests/otel_langfuse_comparison.py /reports "$run_id" || result=$?
+docker exec -e N_AGENT_E2E_KEEP="${N_AGENT_E2E_KEEP:-1}" "$name" python /tests/otel_langfuse_comparison.py /reports "$run_id" || result=$?
 if [ -f "$report/comparison/comparison.json" ]; then
   python3 "$report_tool" "$report" comparison comparison/comparison.json
   published=1

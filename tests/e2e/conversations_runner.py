@@ -3623,7 +3623,7 @@ def reconcile_evaluation(report, *, ledger_path, effective_config=None,
 # 前置检查 -> 逐消息回放（task_api 走 POST /chat/tasks；runner_action_after
 # 执行浏览器动作）-> 发送前快照差集采集工具证据 -> 确定性检查 -> Judge（任务
 # 依赖消息先完成任务等待与副作用验证再判定）-> 会话级 side_effects 验证（含
-# memory-file 锁定核对）] -> 写初始 report.json -> 默认清理（--keep 跳过）
+# memory-file 锁定核对）] -> 写初始 report.json -> 默认保留（仅 N_AGENT_E2E_KEEP=0 时清理）
 # -> 合并 cleanup.deleted/failed/exemptions 原子重写 -> compute_exit_code。
 #
 # 依赖注入（RunnerDeps）使宿主单测以 fake 覆盖全编排路径：driver/cli/acp/
@@ -3712,7 +3712,7 @@ def parse_cli_args(argv):
                         help="服务 base URL（默认 http://127.0.0.1:8201）")
     parser.add_argument("--only", default=None, help="逗号分隔用例 id（默认全部）")
     parser.add_argument("--keep", action="store_true",
-                        help="回放后保留测试数据，不自动清理")
+                        help="回放后保留测试数据（默认），覆盖 N_AGENT_E2E_KEEP=0")
     parser.add_argument("--max-retries", type=int, default=None,
                         help="用例失败后最大重试次数（默认 2；任一尝试通过"
                              "即判该用例通过；0 表示不重试）")
@@ -3731,6 +3731,7 @@ def parse_cli_args(argv):
             parser.error("--cleanup-only 与 --only/--keep/--dataset-dir/"
                          "--max-retries/--parallel 互斥")
     else:
+        args.keep = args.keep or os.getenv("N_AGENT_E2E_KEEP") != "0"
         if not args.dataset_dir or not args.report_dir:
             parser.error("回放模式必须提供 --dataset-dir 与 --report-dir")
     if args.max_retries is None:
@@ -4814,7 +4815,7 @@ def _run_replay_locked(args, deps):
     # 初始报告先落盘，清理结果随后并入重写。
     _write_report(report_path, report, secrets_)
 
-    # 默认清理（--keep 跳过，预期保留不算清理失败）；异常兜底同样走此路径。
+    # 默认保留（仅 N_AGENT_E2E_KEEP=0 时清理，预期保留不算清理失败）；异常兜底同样走此路径。
     cleanup_failed = False
     if args.keep:
         report["cleanup"]["kept"] = True

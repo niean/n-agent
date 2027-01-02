@@ -84,8 +84,8 @@ context.window = context;
 vm.runInNewContext(fs.readFileSync('app/interfaces/http/static/evaluation-executions.js', 'utf8'), context);
 const controller = context.NAGENT.evaluationExecutions.createController({ api, el, actionButton, disabledButton,
   pagerBar, LIST_PAGE_SIZE, navigatePath: path => navigations.push(path),
-  buildFrame: title => { const backdrop = el('div','modal-backdrop'); const form = el('form','providers-form'); const closeBtn = actionButton('关闭', () => backdrop.remove()); backdrop.append(form,closeBtn); return {backdrop, form, closeBtn}; },
-  formActions: (form, cancel, submit) => { const actions = el('div','providers-form__actions'); actions.append(actionButton(cancel, () => form.parentElement.remove())); if (submit) { const b=actionButton(submit,()=>{}); b.type='submit'; b.className='btn btn--primary'; actions.append(b); } form.append(actions); return actions; },
+  buildFrame: title => { const backdrop = el('div','modal-backdrop'); const form = el('form','providers-form'); const closeBtn = actionButton('×', () => backdrop.remove()); backdrop.append(form,closeBtn); return {backdrop, form, closeBtn}; },
+  formActions: (form, cancel, submit) => { const actions = el('div','providers-form__actions'); if (cancel) actions.append(actionButton(cancel, () => form.parentElement.remove())); if (submit) { const b=actionButton(submit,()=>{}); b.type='submit'; b.className='btn btn--primary'; actions.append(b); } form.append(actions); return actions; },
   mountDetailModal: frame => document.body.append(frame.backdrop), closeBackdrop: node => node.remove(),
   filterItem: (name, control) => { const label=el('label','evaluations-filter__item',name); label.append(control); return label; },
   blockTitle: title => el('div','evaluations-block-title', title),

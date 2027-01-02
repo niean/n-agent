@@ -81,26 +81,31 @@ def test_artifacts_tab_container_unique_and_default_hidden():
 
 
 def test_nav_order_artifacts_below_executors_in_tabconfig():
-    """management-navigation.js: 制品是执行器完整分组之后的一级入口。"""
+    """management-navigation.js: 制品收纳为其它左导一级父项的二级入口。"""
     src = NAV_JS.read_text(encoding="utf-8")
     assert "'artifacts'" in src or '"artifacts"' in src, "artifacts tab not in tabConfig"
     assert "/artifacts" in src, "artifacts path not in tabConfig"
     assert "制品" in src, "artifacts label '制品' not in tabConfig"
     assert src.index("tab: 'executors'") < src.index("tab: 'sandbox'") \
         < src.index("tab: 'executors-host'") < src.index("tab: 'browser'") \
-        < src.index("tab: 'artifacts'") < src.index("tab: 'models'"), \
-        "tabConfig order must be executors -> sandbox -> executors-host -> browser -> artifacts -> models"
+        < src.index("tab: 'models'") < src.index("tab: 'other'") \
+        < src.index("tab: 'artifacts'") < src.index("tab: 'platforms'"), \
+        "tabConfig order must be executors -> sandbox -> executors-host -> browser -> models -> other -> artifacts -> platforms"
     for tab in ("sandbox", "executors-host", "browser"):
         start = src.index("tab: '" + tab + "'")
         end = src.index("},", start)
         assert "parentTab: 'executors'" in src[start:end], f"{tab} must remain an executors child"
-    artifacts_start = src.index("tab: 'artifacts'")
-    artifacts_end = src.index("},", artifacts_start)
-    assert "parentTab" not in src[artifacts_start:artifacts_end], "artifacts must remain a top-level entry"
+    for tab in ("artifacts", "platforms"):
+        start = src.index("tab: '" + tab + "'")
+        end = src.index("},", start)
+        assert "parentTab: 'other'" in src[start:end], f"{tab} must be an 其它 child entry"
+    # 制品/平台页同工具子页面范式：无共享顶导（topnavConfig 无 other 条目）。
+    assert "other: [" not in src, "其它 subdomain must not have a topnav (tools-children pattern)"
+    assert src.count("topnavParent: 'other'") == 0, "artifacts/platforms must not carry topnavParent 'other'"
 
 
 def test_nav_order_artifacts_below_executors_in_index_html_sidebar():
-    """index.html sidebar: 制品位于完整执行器分组之后、模型之前。"""
+    """index.html sidebar: 制品/平台收纳为模型之后的其它父项二级子菜单。"""
     html = INDEX_HTML.read_text(encoding="utf-8")
     group_start = html.index('data-tab-group="executors"')
     group_open = html.rfind('<div', 0, group_start)
@@ -115,13 +120,32 @@ def test_nav_order_artifacts_below_executors_in_index_html_sidebar():
         else:
             depth += 1
     assert group_end is not None, "executors group must have a matching closing div"
+    other_start = html.index('data-tab-group="other"')
+    other_open = html.rfind('<div', 0, other_start)
+    depth = 0
+    other_end = None
+    for match in re.finditer(r'</?div\b[^>]*>', html[other_open:]):
+        if match.group(0).startswith('</'):
+            depth -= 1
+            if depth == 0:
+                other_end = other_open + match.end()
+                break
+        else:
+            depth += 1
+    assert other_end is not None, "其它 group must have a matching closing div"
     artifacts_index = html.index('data-tab="artifacts"')
-    assert group_start < group_end < artifacts_index < html.index('data-tab="models"'), \
-        "sidebar order must be executors group -> artifacts -> models"
+    assert group_start < group_end < html.index('data-tab="models"') \
+        < other_start < artifacts_index < html.index('data-tab="platforms"') \
+        < other_end < html.index('data-tab-group="observations"'), \
+        "sidebar order must be executors group -> models -> 其它 group(制品, 平台) -> observations"
     group_html = html[group_open:group_end]
     assert group_html.index('data-tab="sandbox"') < group_html.index('data-tab="executors-host"') \
         < group_html.index('data-tab="browser"')
     assert 'data-tab="artifacts"' not in group_html
+    other_html = html[other_open:other_end]
+    assert other_html.index('data-tab="artifacts"') < other_html.index('data-tab="platforms"'), \
+        "其它 submenu must list 制品 before 平台"
+    assert 'data-submenu-of="other"' in other_html, "其它 submenu container missing"
 
 
 def test_artifacts_nav_item_hidden_by_default_in_index_html():
@@ -130,13 +154,15 @@ def test_artifacts_nav_item_hidden_by_default_in_index_html():
     html = INDEX_HTML.read_text(encoding="utf-8")
     # Find the sidebar anchor with data-tab="artifacts".
     nav_match = re.search(
-        r'<a class="sidebar__item"[^>]*data-tab="artifacts"[^>]*>.*?</a>',
+        r'<a class="sidebar__item[^"]*"[^>]*data-tab="artifacts"[^>]*>.*?</a>',
         html, re.DOTALL,
     )
     assert nav_match is not None, "artifacts sidebar nav item not found in index.html"
     opening = nav_match.group(0)
     assert "hidden" in opening, \
         "artifacts nav item must be hidden by default (probe-gated reveal)"
+    assert "sidebar__item--child" in opening, \
+        "artifacts nav item must be a child entry under 其它"
 
 
 def test_artifacts_lifecycle_in_app_js():

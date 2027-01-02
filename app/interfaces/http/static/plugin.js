@@ -264,14 +264,6 @@
     body.appendChild(depSection);
     form.appendChild(body);
 
-    const actions = ui.el('div', 'providers-form__actions');
-    const closeAction = ui.el('button', 'btn');
-    closeAction.type = 'button';
-    closeAction.textContent = '关闭';
-    closeAction.addEventListener('click', () => backdrop.remove());
-    actions.appendChild(closeAction);
-    form.appendChild(actions);
-
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
     document.body.appendChild(backdrop);

@@ -351,7 +351,7 @@ def test_static_assets_contain_expected_logic(tmp_path):
     assert summary_entry_tabs == [
         'chat', 'scheduled-tasks', 'sessions', 'tasks', 'memory',
         'tools-knowledge', 'tools-mcp', 'tools-skill', 'tools-plugin', 'tools-builtin',
-        'sandbox', 'executors-host', 'browser', 'artifacts', 'models', 'platforms',
+        'sandbox', 'executors-host', 'browser', 'models', 'artifacts', 'platforms',
         'observations-sessions', 'observations-modules', 'security-overview',
     ], f"summary ENTRIES order mismatch: {summary_entry_tabs}"
     # T6: 定时任务观测页前端接线（容器唯一 + 脚本顺序 + app.js 模块映射）
@@ -1039,7 +1039,7 @@ def test_static_pages_use_shared_modal_instead_of_native_confirm():
 
 def test_detail_modals_do_not_close_on_backdrop_click():
     """详情 Modal 不做 backdrop click 关闭（项目约定，evaluation.js mountDetailModal
-    注释书面化），仅保留 .modal-close / 关闭按钮路径；表单类 Modal（providers-form /
+    注释书面化），仅保留 .modal-close（头部 ×）路径；表单类 Modal（providers-form /
     来源筛选）按约定保留 backdrop click 关闭，故各文件剩余监听数即表单 Modal 数。"""
     expected_backdrop_close_counts = {
         'observations.js': 0,
@@ -1061,6 +1061,31 @@ def test_detail_modals_do_not_close_on_backdrop_click():
             f"{name} backdrop click 关闭监听数应为 {expected}（详情 Modal 禁止 backdrop "
             f"click 关闭，仅表单 Modal 保留），实际 {count}"
         )
+
+
+def test_modal_bottom_close_button_forbidden():
+    """Modal 底部禁用「关闭」按钮（项目 FE 规范）：右上角 .modal-close（×）与全局
+    ESC（management-navigation.js closeTopModal）已覆盖全部关闭路径，底部「关闭」
+    与之重复。底部动作区只保留业务动作；表单取消语义用「取消」标签。
+    静态扫描：禁止以按钮文案（非 aria-label）形式创建「关闭」。"""
+    forbidden_patterns = (
+        "actionButton('关闭'",      # evaluation.js
+        "button('关闭'",            # sandbox/knowledge/external-memory*/scheduled-tasks-observations
+        "textContent = '关闭'",     # artifacts/platforms/plugin/sessions/host
+        "formActions(form, '关闭'", # evaluation.js 详情类 formActions 调用
+        "actionsFor(own, '关闭'",   # evaluation-executions.js
+    )
+    offenders = []
+    for path in sorted(STATIC_DIR.glob('*.js')):
+        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            if 'aria-label' in line:
+                continue  # 头部 × 的 aria-label「关闭」是合法无障碍标注
+            if any(pattern in line for pattern in forbidden_patterns):
+                offenders.append(f'{path.name}:{lineno}')
+    assert not offenders, (
+        'Modal 底部「关闭」按钮违反 FE 规范（关闭统一走头部 × 与全局 ESC），'
+        f'违规位置: {", ".join(offenders)}'
+    )
 
 
 def test_row_actions_columns_use_cell_wrapper_not_direct_td():
@@ -1152,7 +1177,7 @@ def test_index_html_links_assets(tmp_path):
     )
     for asset in assets:
         assert asset in html, f"index.html missing reference to {asset}"
-    for tab in ('对话', '会话', '记忆', '工具', '沙盒', '模型', '观测', '任务', '平台', '知识', 'MCP', 'Skill', 'Plugin', 'Builtin', '组件'):
+    for tab in ('对话', '会话', '记忆', '工具', '沙盒', '模型', '其它', '观测', '任务', '平台', '知识', 'MCP', 'Skill', 'Plugin', 'Builtin', '组件'):
         assert tab in html, f"index.html missing menu label {tab}"
     for path in ('/chat', '/sessions', '/memory', '/tools/knowledge', '/tools/mcp', '/tools/skill', '/tools/plugin', '/tools/builtin', '/sandbox', '/models', '/observations/sessions', '/observations/modules', '/platforms', '/scheduled-tasks'):
         assert f'href="{path}"' in html, f"index.html missing nav href {path}"
@@ -1162,6 +1187,7 @@ def test_index_html_links_assets(tmp_path):
         < html.index('data-tab-group="tools"')
         < html.index('href="/sandbox"')
         < html.index('href="/models"')
+        < html.index('data-tab-group="other"')
         < html.index('href="/platforms"')
         < html.index('data-tab-group="observations"')
     )
@@ -1244,7 +1270,7 @@ def test_topbar_refactor_introduces_topnav_mount_and_scoped_tab(tmp_path):
     expected_data_tabs = [
         'chat', 'sessions', 'scheduled-tasks', 'tasks', 'memory',
         'tools', 'tools-knowledge', 'tools-mcp', 'tools-skill', 'tools-plugin', 'tools-builtin',
-        'executors', 'sandbox', 'executors-host', 'browser', 'artifacts', 'models', 'platforms',
+        'executors', 'sandbox', 'executors-host', 'browser', 'models', 'other', 'artifacts', 'platforms',
         'observations', 'observations-sessions', 'observations-modules', 'observations-otel', 'evaluations', 'evaluations-overview', 'evaluations-evaluators', 'evaluations-datasets', 'evaluations-experiments', 'evaluations-results', 'evaluations-annotations',
         'security',
         'security-overview', 'security-sessions', 'security-memory', 'security-sandbox',
@@ -1252,7 +1278,7 @@ def test_topbar_refactor_introduces_topnav_mount_and_scoped_tab(tmp_path):
     expected_hrefs = [
         '/chat', '/sessions', '/scheduled-tasks', '/tasks', '/memory',
         '/tools/knowledge', '/tools/mcp', '/tools/skill', '/tools/plugin', '/tools/builtin',
-        '/sandbox', '/executors/host', '/browser', '/artifacts', '/models', '/platforms',
+        '/sandbox', '/executors/host', '/browser', '/models', '/artifacts', '/platforms',
         '/observations/sessions', '/observations/modules', '/observations/otel', '/evaluations', '/evaluations/capabilities', '/evaluations/datasets', '/evaluations/executions', '/evaluations/session-scores', '/evaluations/annotations',
         '/security',
         '/security/sessions', '/security/memory', '/security/sandbox',
@@ -1261,6 +1287,28 @@ def test_topbar_refactor_introduces_topnav_mount_and_scoped_tab(tmp_path):
     assert sidebar_data_tabs == expected_data_tabs, f"sidebar data-tab set changed: {sidebar_data_tabs}"
     sidebar_hrefs = _re.findall(r'href="([^"]*)"', sidebar_html)
     assert sidebar_hrefs == expected_hrefs, f"sidebar href set changed: {sidebar_hrefs}"
+
+    # 左导分隔符契约：对话|会话、任务|记忆、其它|观测 共三处 .sidebar__divider，
+    # 分别落在对应菜单项之间。
+    divider_positions = [m.start() for m in _re.finditer(r'class="sidebar__divider"', sidebar_html)]
+    assert len(divider_positions) == 3, \
+        f"sidebar must have exactly 3 dividers (got {len(divider_positions)})"
+    assert sidebar_html.index('href="/chat"') < divider_positions[0] < sidebar_html.index('href="/sessions"'), \
+        "first divider must sit between 对话 and 会话"
+    assert sidebar_html.index('href="/tasks"') < divider_positions[1] < sidebar_html.index('href="/memory"'), \
+        "second divider must sit between 任务 and 记忆"
+    assert sidebar_html.index('href="/platforms"') < divider_positions[2] < sidebar_html.index('data-tab-group="observations"'), \
+        "third divider must sit between 其它 and 观测"
+    # 其它 父项收纳制品/平台：制品保持 probe-gated hidden 默认态
+    other_group_match = _re.search(r'<div class="sidebar__group" data-tab-group="other">(.*?)</div>\s*</div>', sidebar_html, _re.DOTALL)
+    assert other_group_match, "其它 sidebar group not found"
+    other_group_html = other_group_match.group(1)
+    assert 'data-submenu-of="other"' in other_group_html, "其它 submenu missing"
+    artifacts_child = _re.search(r'<a class="sidebar__item sidebar__item--child"[^>]*data-tab="artifacts"[^>]*>', other_group_html)
+    assert artifacts_child, "artifacts must be a child item under 其它"
+    assert 'hidden' in artifacts_child.group(0), "artifacts child nav must stay hidden by default"
+    assert _re.search(r'<a class="sidebar__item sidebar__item--child"[^>]*data-tab="platforms"', other_group_html), \
+        "platforms must be a child item under 其它"
 
     # 6) styles.css 含 .topnav__item--active（无 border-bottom/底边条）、.topnav__scroll、.topbar__reserved
     assert '.topnav__item--active' in css, "styles.css missing .topnav__item--active"
@@ -1437,7 +1485,7 @@ def test_collapsed_sidebar_tooltips_cover_every_top_level_item(tmp_path):
     )
     assert items == [
         '对话', '会话', '定时任务', '任务', '记忆', '工具', '执行器',
-        '制品', '模型', '平台', '观测', '评估', '安全',
+        '模型', '其它', '观测', '评估', '安全',
     ]
 
     tooltip_body = _js_function_body(nav_js, 'applySidebarTooltips')
@@ -2027,17 +2075,25 @@ def test_artifacts_static_assets_and_wiring(tmp_path):
     assert html.index('/static/artifacts.js') < html.index('/static/app.js'), \
         "artifacts.js must load before app.js"
 
-    # Nav order in tabConfig source: executors group -> artifacts -> models.
+    # Nav order in tabConfig source: executors group -> models -> other(制品/平台).
     assert nav_js.index("tab: 'executors'") < nav_js.index("tab: 'sandbox'") \
         < nav_js.index("tab: 'executors-host'") < nav_js.index("tab: 'browser'") \
-        < nav_js.index("tab: 'artifacts'") < nav_js.index("tab: 'models'"), \
-        "tabConfig order must be executors -> sandbox -> executors-host -> browser -> artifacts -> models"
+        < nav_js.index("tab: 'models'") < nav_js.index("tab: 'other'") \
+        < nav_js.index("tab: 'artifacts'") < nav_js.index("tab: 'platforms'"), \
+        "tabConfig order must be executors -> sandbox -> executors-host -> browser -> models -> other -> artifacts -> platforms"
     assert '制品' in nav_js, "artifacts label '制品' missing from tabConfig"
+    # 制品/平台页同工具子页面范式：无共享顶导（topnavConfig 无 other 子域条目），
+    # 页头仅显示标题；左导高亮由 parentTab: 'other' 驱动子菜单展开。
+    assert "topnavParent: 'other'" not in nav_js, "other subdomain must not have a topnav"
+    assert "parentTab: 'other'" in nav_js, "artifacts/platforms must stay 其它 children"
+    assert nav_js.index("tab: 'other', label: '其它', parent: true") < nav_js.index("parentTab: 'other'"), \
+        "other parent entry must precede its children"
 
-    # Nav item hidden by default in sidebar (probe-gated reveal).
-    nav_item = _re.search(r'<a class="sidebar__item"[^>]*data-tab="artifacts"[^>]*>', html)
+    # Nav item hidden by default in sidebar (probe-gated reveal, child item under 其它).
+    nav_item = _re.search(r'<a class="sidebar__item[^"]*"[^>]*data-tab="artifacts"[^>]*>', html)
     assert nav_item is not None, "artifacts sidebar nav item not found"
     assert 'hidden' in nav_item.group(0), "artifacts nav must be hidden by default"
+    assert 'sidebar__item--child' in nav_item.group(0), "artifacts nav must be a child item under 其它"
 
     # app.js lifecycle wiring.
     assert 'artifacts: false' in app_js, "artifacts not in initialized map"

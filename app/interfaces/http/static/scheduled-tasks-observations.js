@@ -276,13 +276,9 @@
     body.appendChild(detailSection('错误', preText(execution.error)));
     form.appendChild(body);
 
-    const actions = el('div', 'providers-form__actions');
-    actions.appendChild(button('关闭', 'btn', closeModal));
-    form.appendChild(actions);
-
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
-    // 项目规范：详情 modal 不响应空白处点击，仅经 × / 关闭 按钮显式退出。
+    // 项目规范：详情 modal 不响应空白处点击，关闭统一经头部 × 与全局 ESC（底部禁用关闭按钮）。
     document.body.appendChild(backdrop);
     closeBtn.focus();
     modalBackdrop = backdrop;

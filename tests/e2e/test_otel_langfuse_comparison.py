@@ -216,7 +216,12 @@ def test_cleanup_requires_readback_and_is_idempotent(tmp_path):
     assert calls == [None]
 
 
-def test_failed_business_call_cleans_before_returning_and_retains_trace(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cleanup_requested", [False, True])
+def test_failed_business_call_retains_trace(tmp_path, monkeypatch, cleanup_requested):
+    if cleanup_requested:
+        monkeypatch.setenv("N_AGENT_E2E_KEEP", "0")
+    else:
+        monkeypatch.delenv("N_AGENT_E2E_KEEP", raising=False)
     m = module()
     events = []
     trace = "a" * 32
@@ -237,8 +242,8 @@ def test_failed_business_call_cleans_before_returning_and_retains_trace(tmp_path
     with pytest.raises(RuntimeError, match="business failed"):
         m.collect_call(runner, tmp_path, "run", data, SimpleNamespace(),
                        SimpleNamespace(trace_url=lambda *args: "http://grafana/trace"), lambda: events.append("save"))
-    assert events == ["business", "cleanup", "save"]
-    assert data["calls"][0]["cleanup"] == "PASS"
+    assert events == (["business", "cleanup", "save"] if cleanup_requested else ["business", "save"])
+    assert data["calls"][0]["cleanup"] == ("PASS" if cleanup_requested else "保留")
     assert data["calls"][0]["trace_id"] == trace
 
 

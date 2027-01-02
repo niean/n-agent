@@ -330,23 +330,12 @@
       });
       entriesLabel.appendChild(entriesDiv);
       form.appendChild(entriesLabel);
-
-      const actions = ui.el('div', 'providers-form__actions');
-      actions.append(
-        button('关闭', 'btn', closeViewProjectForm)
-      );
-      form.appendChild(actions);
     } catch (err) {
       ui.clear(form);
       form.appendChild(header);
       const error = ui.el('div', 'error-state');
       error.textContent = '加载失败: ' + (err && err.message ? err.message : err);
       form.appendChild(error);
-      const actions = ui.el('div', 'providers-form__actions');
-      actions.append(
-        button('关闭', 'btn', closeViewProjectForm)
-      );
-      form.appendChild(actions);
     }
   }
 

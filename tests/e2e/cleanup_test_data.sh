@@ -14,9 +14,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-# 清理参数（hardcode）：保留会话 Title 前缀、API 地址
+# 编排运行沿用隔离预检确认的地址，手动执行保留原本地默认值。
 KEEPER_TITLE_PREFIX='标准:'
-BASE_URL='http://127.0.0.1:8201'
+source "$REPO_ROOT/tests/e2e/environment.sh"
+BASE_URL="$(e2e_resolve_base_url)"
 LOG="$REPO_ROOT/locals/harness_tmp/cleanup-$(date +%Y%m%d-%H%M%S).log"
 
 mkdir -p "$REPO_ROOT/locals/harness_tmp"

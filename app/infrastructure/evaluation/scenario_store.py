@@ -247,7 +247,17 @@ class SQLiteScenarioResourceStore:
             conn.execute("BEGIN IMMEDIATE")
             row = self._leased_row(conn, resource_id, token, now)
             if row["state"] == state:
-                return _row_to_record(row)  # 幂等重放
+                if (
+                    error_code == row["error_code"]
+                    and (
+                        retained_until is None
+                        or retained_until == row["retained_until"]
+                    )
+                ):
+                    return _row_to_record(row)  # 幂等重放（参数全同）
+                # 同态重入（unknown->unknown 补记 manual_attention 等）：
+                # 继续更新错误码，不被幂等重放吞掉
+
             if row["state"] in ("released", "cleanup_failed"):
                 raise EvaluationValidationError(
                     f"终态 {row['state']!r} 不得再迁移"

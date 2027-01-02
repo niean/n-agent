@@ -798,6 +798,10 @@ class WiringSandbox:
             shutil.copy2(E2E_DIR / name, self.e2e / name)
 
     def install_run_sh(self):
+        self.write_script("cleanup_test_data.sh", """
+echo '{"pre_cleanup":true}' >> "$DOCKER_STUB_LOG"
+exit "${STUB_CLEANUP_RC:-0}"
+""")
         shutil.copy2(E2E_DIR / "run.sh", self.e2e / "run.sh")
         for name in ("conversations.sh", "artifacts.sh", "otel_e2e.sh",
                      "evaluation_e2e.sh", "evaluation_reconciliation.sh"):
@@ -903,7 +907,9 @@ class TestRunShIsolationWiring:
         assert guard[0] < env_init[0] < restarts[0]
         verify_after = [i for i in guard if i > restarts[0]]
         assert verify_after, "重启后必须发出身份复核只读命令"
-        assert verify_after[0] < suites[0]
+        cleanups = [i for i, row in enumerate(records) if row.get("pre_cleanup")]
+        assert len(cleanups) == 1
+        assert verify_after[0] < cleanups[0] < suites[0]
         assert [r["suite"] for r in records if "suite" in r] == [
             "conversations.sh", "artifacts.sh", "otel_e2e.sh"]
         # 重启钉定到预检已证明专用的目标
@@ -928,6 +934,17 @@ class TestRunShIsolationWiring:
         assert reverify["matched"] is True
         assert reverify["rebuild_evidence"] == []
 
+    def test_cleanup_failure_blocks_single_suite(self, tmp_path):
+        sandbox = WiringSandbox(tmp_path)
+        sandbox.install_run_sh()
+        env = self._positive_env(sandbox, extra={"STUB_CLEANUP_RC": "1"})
+        result = sandbox.run("run.sh", ("conversations",), env=env)
+        assert result.returncode == 2
+        assert "cleanup_test_data.sh" in result.stderr
+        assert not suite_indices(sandbox.records())
+        report, _ = sandbox.manifests()[0]
+        assert "cleanup_test_data.sh" in (report / "execution-faults.jsonl").read_text()
+
     def test_shared_target_blocks_before_env_init_and_restart(self, tmp_path):
         sandbox = WiringSandbox(tmp_path)
         sandbox.install_run_sh()
@@ -936,6 +953,7 @@ class TestRunShIsolationWiring:
         result = sandbox.run("run.sh", ("all",), env=env)
         assert result.returncode == 2
         _assert_no_writes_or_business(sandbox.records())
+        assert not any(row.get("pre_cleanup") for row in sandbox.records())
         manifests = sandbox.manifests()
         assert len(manifests) == 1
         _, manifest = manifests[0]

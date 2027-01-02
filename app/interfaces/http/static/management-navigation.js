@@ -17,9 +17,11 @@
     { tab: 'sandbox', path: '/sandbox', label: '沙盒', parentTab: 'executors' },
     { tab: 'executors-host', path: '/executors/host', label: '本机', parentTab: 'executors' },
     { tab: 'browser', path: '/browser', label: '浏览器', parentTab: 'executors' },
-    { tab: 'artifacts', path: '/artifacts', label: '制品' },
     { tab: 'models', path: '/models', label: '模型' },
-    { tab: 'platforms', path: '/platforms', label: '平台' },
+    // 其它 左导一级父项：制品/平台收纳为二级子菜单（制品默认 hidden，由 artifacts.js 探测成功后显示）。
+    { tab: 'other', label: '其它', parent: true, children: ['artifacts', 'platforms'] },
+    { tab: 'artifacts', path: '/artifacts', label: '制品', parentTab: 'other' },
+    { tab: 'platforms', path: '/platforms', label: '平台', parentTab: 'other' },
     { tab: 'observations', label: '观测', parent: true, children: ['observations-sessions', 'observations-modules', 'observations-otel'] },
     { tab: 'observations-sessions', path: '/observations/sessions', label: '会话', parentTab: 'observations' },
     { tab: 'observations-modules', path: '/observations/modules', label: '组件', parentTab: 'observations' },
@@ -210,6 +212,7 @@
     executors: 'sandbox',
     security: 'security-overview',
     evaluations: 'evaluations-overview',
+    other: 'artifacts',
   };
 
   function isParent(name) {

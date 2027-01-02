@@ -278,7 +278,7 @@ class TestContainerPathResolution:
             "--dataset-dir", f"{container_repo}/tests/e2e/conversations",
             "--report-dir",
             f"{container_repo}/locals/e2e-reports/{_host_run_id(repo)}",
-            "--base-url", BASE_URL_DEFAULT,
+            "--base-url", BASE_URL_DEFAULT, "--keep",
         ]
         assert execs[0]["env"] == []
         assert execs[0]["container"] == CONTAINER_NAME
@@ -534,6 +534,15 @@ class TestShellArguments:
             "--only", "cli-weather-chat,task-artifact-chat",
             "--keep",
         ]
+
+    def test_explicit_cleanup_reaches_container(self, sandbox, tmp_path):
+        repo, inspect_file, checks, _ = self._ok_repo(sandbox, tmp_path)
+        result = sandbox.run(repo, [], inspect_file=inspect_file, checks=checks,
+                             extra_env={"N_AGENT_E2E_KEEP": "0"})
+        assert result.returncode == 0, result.stderr
+        runner = sandbox.runner_execs()[0]
+        assert "--keep" not in runner["argv"]
+        assert "N_AGENT_E2E_KEEP=0" in runner["env"]
 
     def test_replay_forwards_max_retries(self, sandbox, tmp_path):
         repo, inspect_file, checks, _ = self._ok_repo(sandbox, tmp_path)

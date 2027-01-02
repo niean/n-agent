@@ -236,15 +236,6 @@
     ui.renderLoading(body, '加载会话详情...');
     form.appendChild(body);
 
-    const actions = ui.el('div', 'providers-form__actions');
-    const closeAction = document.createElement('button');
-    closeAction.type = 'button';
-    closeAction.className = 'btn';
-    closeAction.textContent = '关闭';
-    closeAction.addEventListener('click', closeSessionDetailModal);
-    actions.appendChild(closeAction);
-    form.appendChild(actions);
-
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
     document.body.appendChild(backdrop);

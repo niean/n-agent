@@ -93,7 +93,6 @@
         if (!isCurrent(token) || seq !== generation) return;
         const own = buildFrame('发起实验');
         own.form.appendChild(el('div', 'error-state', '加载实验配置失败：' + error.message));
-        actionsFor(own, '关闭');
         mount(own);
         return;
       }

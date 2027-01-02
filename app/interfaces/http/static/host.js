@@ -227,9 +227,6 @@
       body.appendChild(line);
     });
     form.appendChild(body);
-    const actions = ui.el('div', 'providers-form__actions');
-    const close2 = document.createElement('button'); close2.type = 'button'; close2.className = 'btn'; close2.textContent = '关闭'; close2.addEventListener('click', () => backdrop.remove());
-    actions.appendChild(close2); form.appendChild(actions);
     dialog.appendChild(form); backdrop.appendChild(dialog);
     document.body.appendChild(backdrop); closeBtn.focus();
   }

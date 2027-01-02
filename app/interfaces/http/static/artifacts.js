@@ -1288,14 +1288,6 @@
     const body = el('div', 'revisions-modal__body');
     dialog.appendChild(body);
 
-    const foot = el('div', 'revisions-modal__foot');
-    const doneBtn = el('button', 'btn');
-    doneBtn.type = 'button';
-    doneBtn.textContent = '关闭';
-    doneBtn.addEventListener('click', closeRevisionsModal);
-    foot.appendChild(doneBtn);
-    dialog.appendChild(foot);
-
     backdrop.appendChild(dialog);
     closeBtn.addEventListener('click', closeRevisionsModal);
     document.body.appendChild(backdrop);

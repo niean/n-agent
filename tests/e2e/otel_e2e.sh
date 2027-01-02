@@ -996,9 +996,9 @@ PY
   fi
   restore_provider
   stop_fake_llm
-  # N_AGENT_E2E_KEEP=1: 保留本次探针测试会话（e2e-otel-good/fail/cancel-*）
+  # 默认保留本次探针测试会话（e2e-otel-good/fail/cancel-*）
   # 及其对应资源，跳过会话删除。
-  if [ "${N_AGENT_E2E_KEEP:-0}" != "1" ]; then
+  if [ "${N_AGENT_E2E_KEEP:-1}" = "0" ]; then
     for session in "$SESSION_GOOD" "$SESSION_FAIL" "$SESSION_CANCEL"; do
       delete_session "$session"
     done

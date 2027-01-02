@@ -686,8 +686,9 @@ class Runner:
             evidence['cost_details']=[r.get('costDetails') for r in generations]
             evidence['retriever_judge_business']='未验证：此 calculator 业务场景不触发检索或 Goal Mode Judge；专用边界由真实 SDK 单测及合成后端链路验证'
         # Only our owned successful session is eligible for cleanup; failed sessions survive.
-        self.stage='owned session cleanup'
-        request(self.app+'/chat/sessions/'+session,method='DELETE')
+        if os.getenv("N_AGENT_E2E_KEEP") == "0":
+            self.stage='owned session cleanup'
+            request(self.app+'/chat/sessions/'+session,method='DELETE')
         return evidence
 
     def metric_count(self):
@@ -932,6 +933,8 @@ class Runner:
         return {'verified_unique_traces':len(verified)}
 
     def cleanup_sessions(self):
+        if os.getenv("N_AGENT_E2E_KEEP") != "0":
+            return {"kept": True}
         # Migrate only exact historical IDs from this report's business records.
         # Never enumerate all sessions or delete by prefix alone.
         existing={entry['session_id'] for entry in self.manifest.entries()}

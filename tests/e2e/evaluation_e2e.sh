@@ -924,9 +924,9 @@ PY
   # 会话不在环境恢复范围、原 cleanup 从未删除而逐轮残留）；按 RUN_TAG
   # 精确匹配套件自有会话，best-effort 删除不改变退出码；共享账本中关联
   # 评估记录经会话删除传播同步清理。
-  # N_AGENT_E2E_KEEP=1: 保留本次测试会话及其对应资源（含账本中经会话
+  # 默认保留本次测试会话及其对应资源（含账本中经会话
   # 删除传播关联的评估记录），跳过会话删除。
-  if [ "${N_AGENT_E2E_KEEP:-0}" != "1" ]; then
+  if [ "${N_AGENT_E2E_KEEP:-1}" = "0" ]; then
     local sid
     for sid in \
       "eval-e2e-recon-1-$RUN_TAG" "eval-e2e-recon-2-$RUN_TAG" "eval-e2e-recon-3-$RUN_TAG" \

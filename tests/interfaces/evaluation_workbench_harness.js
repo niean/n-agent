@@ -1620,7 +1620,8 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
 
   const beforeClick = body.children.slice();
   calls.length = 0; navigations.length = 0;
-  await findButton('详情', root).handlers.click();
+  // 操作列按钮 270102 已由「详情」更名为「实验详情」
+  await findButton('实验详情', root).handlers.click();
   await flush();
   assert.deepEqual(JSON.parse(JSON.stringify(navigations)),
     ['/evaluations/experiments/exp-1'], '行详情按钮跳实验详情页 URL');
@@ -1739,7 +1740,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   const encodedId = encodeURIComponent('甲?#%2F');
   assert.equal(encodedId, '%E7%94%B2%3F%23%252F', '编码锚定');
   const roundRowBtn = find(root, node => node.tag === 'button'
-    && node.textContent === '详情' && node.handlers.click);
+    && node.textContent === '实验详情' && node.handlers.click);
   assert.ok(roundRowBtn, '特殊字符 ID 行仍提供详情按钮');
   assert.ok(find(root, node => node.tag === 'a'
     && node.href === '/evaluations/experiment-results?experiment_id=' + encodedId),
@@ -2403,20 +2404,16 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   find(backdrop, node => node.textContent === '×' && node.handlers.click).handlers.click();
   assert.equal(historyBackdrop(), undefined, '× 关闭历史 Modal');
   assert.equal(anyBackdrop(), undefined, '× 整节点移除，body 无残留弹窗');
-  // 底部「关闭」合同：formActions 取消按钮存在且点击后历史内容消失。
-  // 桩环境限制：classList.contains 恒 true 使 currentBackdropOf(form) 返回
-  // form 自身，该路径只移除 form、backdrop 外壳仍由 openBackdrop 引用
-  // （真实 DOM 会正确上溯外壳并整节点移除，真实行为由 verify 浏览器验收确认）。
-  // 因此把「关闭」安排为 deactivate 前最后一个弹窗交互，由 deactivate 清壳。
+  // 底部「关闭」禁用合同（项目 FE 规范：Modal 关闭统一走头部 × 与全局 ESC）：
+  // 详情类 Modal 不提供 providers-form__actions 底部动作区与关闭按钮。
   await multiHistoryBtn.handlers.click();
   backdrop = historyBackdrop();
-  const closeBtn = find(backdrop, node => node.tag === 'button'
-    && node.textContent === '关闭' && node.handlers.click);
-  assert.ok(closeBtn, 'providers-form__actions 提供关闭按钮');
-  const callsBeforeClose = calls.length;
-  closeBtn.handlers.click();
-  assert.equal(historyBackdrop(), undefined, '关闭按钮退出 Modal（标题内容已随表单移除）');
-  assert.equal(calls.length, callsBeforeClose, '关闭不产生请求');
+  assert.ok(backdrop, '历史 Modal 可再次打开');
+  assert.equal(findAll(backdrop, node => node.className === 'providers-form__actions').length, 0,
+    '历史 Modal 无底部动作区');
+  assert.equal(find(backdrop, node => node.tag === 'button'
+    && node.textContent === '关闭' && node.handlers.click), undefined,
+    '历史 Modal 无底部关闭按钮');
   // 切离视图清理：deactivate 经 openBackdrop 移除残留外壳
   moduleApi.deactivate();
   assert.equal(historyBackdrop(), undefined, 'deactivate 移除 Modal');
@@ -3080,6 +3077,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       items: [{
         result_id: 'res-g8', metric_name: 'm-1', provenance: 'automatic',
         status: 'value', passed: true, typed_value: 0.9, created_at: '',
+        session_id: 'detail-session',
       }], next_cursor: null,
     });
     api.getResult = async () => ({
@@ -3095,6 +3093,16 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       ],
     });
     await moduleApi.refresh(state('results'));
+    // Langfuse 会话直达入口在评分明细列表操作列（自详情弹窗移入）：
+    // 携带具体 session_id、新标签页打开、noopener
+    const listLangfuseLink = find(root, node => node.tag === 'a'
+      && node.textContent === 'Langfuse');
+    assert.ok(listLangfuseLink, '有来源会话时操作列展示 Langfuse 入口');
+    assert.equal(listLangfuseLink.href,
+      'http://langfuse.localhost/project/n-agent-local-project/sessions/detail-session',
+      'Langfuse 链接携带具体 session_id');
+    assert.equal(listLangfuseLink.target, '_blank', 'Langfuse 会话新标签页打开');
+    assert.equal(listLangfuseLink.rel, 'noopener noreferrer', 'Langfuse 外链保持 noopener');
     await findButton('详情', root).handlers.click();
     await flush();
     const attemptTh = findTh(body, '尝试');
@@ -3108,15 +3116,15 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       .map(node => node.textContent);
     assert.ok(attemptTds.includes('0'), 'attempt_count=0 显示 0');
     assert.ok(attemptTds.includes('-'), 'attempt_count=null 回落 -');
-    // Langfuse 入口直达当前评分的来源会话，不再落到会话 List
-    const langfuseSessionLink = find(body, node => node.tag === 'a'
-      && node.textContent === '查看 Langfuse 会话');
-    assert.ok(langfuseSessionLink, '有来源会话时展示 Langfuse 会话入口');
-    assert.equal(langfuseSessionLink.href,
-      'http://langfuse.localhost/project/n-agent-local-project/sessions/detail-session',
-      'Langfuse 链接携带具体 session_id');
-    assert.equal(langfuseSessionLink.target, '_blank', 'Langfuse 会话新标签页打开');
-    assert.equal(langfuseSessionLink.rel, 'noopener noreferrer', 'Langfuse 外链保持 noopener');
+    // Langfuse 入口已移至列表操作列，详情弹窗不再渲染（按弹窗 frame 范围核对，
+    // 避免命中列表操作列的 Langfuse 链接）
+    const langfuseModalFrame = find(body, node => hasClass(node, 'modal-backdrop')
+      && hasClass(node, 'evaluations-modal')
+      && find(node, inner => inner.tag === 'h4' && inner.textContent === '评分详情'));
+    assert.ok(langfuseModalFrame, '评分详情弹窗已打开');
+    assert.equal(find(langfuseModalFrame, node => node.tag === 'a'
+      && node.textContent === 'Langfuse'), undefined,
+      '详情弹窗不再渲染 Langfuse 会话入口');
     // run 粒度等无 session_id 的评分不渲染误导性 List 入口
     const langfuseBaseGetResult = api.getResult;
     api.getResult = async () => ({
@@ -3132,8 +3140,25 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     await flush();
     await findButton('详情', root).handlers.click();
     await flush();
-    assert.equal(find(body, node => node.tag === 'a' && node.textContent === '查看 Langfuse 会话'), undefined,
-      '无 session_id 时不渲染 Langfuse 会话入口');
+    const noSessionModalFrame = find(body, node => hasClass(node, 'modal-backdrop')
+      && hasClass(node, 'evaluations-modal')
+      && find(node, inner => inner.tag === 'h4' && inner.textContent === '评分详情'));
+    assert.equal(noSessionModalFrame
+      && find(noSessionModalFrame, node => node.tag === 'a' && node.textContent === 'Langfuse'),
+      undefined, '无 session_id 时详情弹窗不渲染 Langfuse 入口');
+    // 列表行无 session_id 时操作列同样不渲染 Langfuse 入口
+    const langfuseBaseListResults = api.listResults;
+    api.listResults = async () => ({
+      items: [{
+        result_id: 'res-run', metric_name: 'm-1', provenance: 'automatic',
+        status: 'value', passed: true, typed_value: 0.9, created_at: '',
+      }], next_cursor: null,
+    });
+    await moduleApi.refresh(state('results'));
+    assert.equal(find(root, node => node.tag === 'a' && node.textContent === 'Langfuse'), undefined,
+      '无 session_id 行操作列不渲染 Langfuse 入口');
+    api.listResults = langfuseBaseListResults;
+    await moduleApi.refresh(state('results'));
     // 恢复 G8c-2 fixture 并重开详情，后续基准 value 用例依赖该 modal 处于打开态
     api.getResult = langfuseBaseGetResult;
     const restoreSessionClose = find(body, node => hasClass(node, 'modal-close') && node.handlers.click);
@@ -5217,7 +5242,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     '弹窗载荷不得注入 img/script 子节点');
   assert.deepEqual(findAll(xssModal, node => node.tag === 'th').map(node => node.textContent),
     ['指标', '值', '状态', '评分来源', '时间'], '弹窗结果表 5 列');
-  find(xssModal, node => node.tag === 'button' && node.textContent === '关闭').handlers.click();
+  find(xssModal, node => node.tag === 'button' && node.textContent === '×').handlers.click();
   await flush();
   assert.equal(findAll(body, node => hasClassName(node, 'modal-backdrop')).length,
     xssBackdropsBefore, '弹窗关闭还原');
@@ -5503,7 +5528,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   await flush();
   assert.equal(calls.length, j14aCallsBefore, 'J14a 打开详情弹窗零新请求');
   find(findAll(body, node => hasClassName(node, 'modal-backdrop')).at(-1),
-    node => node.tag === 'button' && node.textContent === '关闭').handlers.click();
+    node => node.tag === 'button' && node.textContent === '×').handlers.click();
   await flush();
 
   // J14b) 缺少综合分显示未评分，数值零仍显示 0.00。
@@ -5745,7 +5770,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     assert.ok(find(j15Modal, node => node.tag === 'a'
       && node.href === '/observations/sessions/' + encodeURIComponent(j15SessionId)),
       'J15 弹窗保留合法 observations 链接');
-    find(j15Modal, node => node.tag === 'button' && node.textContent === '关闭').handlers.click();
+    find(j15Modal, node => node.tag === 'button' && node.textContent === '×').handlers.click();
     await flush();
   }
 
@@ -7177,7 +7202,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
         v1.body.appendChild(v1.root);
         try {
           await v1.module.activate(v1.state('experiments'));
-          const rowBtn = find(v1.root, n => n.tag === 'button' && n.textContent === '详情' && n.handlers.click);
+          const rowBtn = find(v1.root, n => n.tag === 'button' && n.textContent === '实验详情' && n.handlers.click);
           assert.ok(rowBtn, 'N1 列表行提供详情按钮');
           rowBtn.handlers.click();
           await flush();
@@ -7219,7 +7244,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
         v2.body.appendChild(v2.root);
         try {
           await v2.module.activate(v2.state('experiments'));
-          const detailButtons = findAll(v2.root, n => n.tag === 'button' && n.textContent === '详情' && n.handlers.click);
+          const detailButtons = findAll(v2.root, n => n.tag === 'button' && n.textContent === '实验详情' && n.handlers.click);
           assert.equal(detailButtons.length, 2, 'N2 仅合法 ID 行提供详情按钮');
           const resultLinks = findAll(v2.root, n => n.tag === 'a'
             && typeof n.href === 'string'
@@ -7229,7 +7254,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
           assert.ok(!v2.root.textContent.includes('undefined'), 'N2 无 undefined 文本');
           assert.equal(v2.calls.filter(c => c[0] === 'getExperiment').length, 0, 'N2 列表零详情请求');
           // 带首尾空格 ID：编码导航 -> 解码原值入参
-          const padBtn = findAll(v2.root, n => n.tag === 'button' && n.textContent === '详情' && n.handlers.click)
+          const padBtn = findAll(v2.root, n => n.tag === 'button' && n.textContent === '实验详情' && n.handlers.click)
             .at(-1);
           padBtn.handlers.click();
           assert.deepEqual(v2.navigations, ['/evaluations/experiments/%20pad%20'], 'N2 空格 ID 编码导航');
@@ -7241,7 +7266,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
           v2.navigations.length = 0;
           v2.location.pathname = '/evaluations/experiments';
           await v2.module.refresh(v2.state('experiments'));
-          const capsRow = findAll(v2.root, n => n.tag === 'button' && n.textContent === '详情' && n.handlers.click);
+          const capsRow = findAll(v2.root, n => n.tag === 'button' && n.textContent === '实验详情' && n.handlers.click);
           assert.equal(capsRow.length, 2, 'N2 capabilities 不在列表场景先复位');
         } finally {
           v2.module.deactivate();
@@ -7958,7 +7983,7 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       await waitForL(() => env7.root.textContent.includes('exp-9'), 'R 列表渲染');
       assert.equal(env7.pushCount.value, 0, 'R 列表零 push');
       const rowBtn7 = await waitForL(() => find(env7.root, n => n.tag === 'button'
-        && n.textContent === '详情' && n.handlers.click), 'R 行详情按钮');
+        && n.textContent === '实验详情' && n.handlers.click), 'R 行详情按钮');
       rowBtn7.handlers.click();
       await waitForL(() => env7.location.pathname === '/evaluations/experiments/exp-9', 'R 详情路径');
       await waitForL(() => env7.calls.some(c => c[0] === 'getExperiment' && c[1] === 'exp-9'), 'R 详情请求');

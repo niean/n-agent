@@ -1399,7 +1399,8 @@ class TestRunnerWiring:
             conn.close()
         return db
 
-    def test_reconciliation_before_cleanup_and_passes(self, tmp_path):
+    def test_reconciliation_before_cleanup_and_passes(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("N_AGENT_E2E_KEEP", "0")
         db = self._ledger(tmp_path)
         driver = _EvalConfigDriver()
         code, report = self._run(

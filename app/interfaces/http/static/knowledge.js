@@ -221,10 +221,6 @@
     probeDiv.appendChild(probeLabel);
     form.appendChild(probeDiv);
 
-    const actions = ui.el('div', 'providers-form__actions');
-    actions.append(button('关闭', 'btn', closeKbViewForm));
-    form.appendChild(actions);
-
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
     document.body.appendChild(backdrop);

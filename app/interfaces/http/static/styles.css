@@ -499,7 +499,6 @@ body.modal-open { overflow: hidden; }
 .revisions-modal__head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px 12px; border-bottom: 1px solid var(--color-border-light); }
 .revisions-modal__head h4 { margin: 0; }
 .revisions-modal__body { flex: 1 1 auto; overflow-y: auto; padding: 12px 20px; min-height: 0; }
-.revisions-modal__foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px 16px; border-top: 1px solid var(--color-border-light); }
 .revisions-modal__count { font-size: var(--font-size-sm); color: var(--color-fg-muted); margin-bottom: var(--space-6); }
 /* 版本列表行 */
 .artifacts-revisions__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-6); }
@@ -1204,3 +1203,11 @@ body:not(.sidebar-expanded) .sidebar__item--child.sidebar__item--active { border
 .evaluations-block-title { margin: var(--space-6) 0 var(--space-2); }
 .evaluations-block-title:first-child { margin-top: 0; }
 .evaluations-block-title .panel-title-group { font-size: var(--font-size-sm); font-weight: 600; color: var(--color-fg-muted); }
+/* 详情页分区分隔（执行/实验详情，.evaluations-panel 内 .policy-list 直挂
+   blockTitle 的仅这两个视图，弹窗挂 body 不命中）：默认 blockTitle 仅
+   12px 上距且标题为 12px 灰字，嵌在 0 间距 kv 行中无 section 感；此处
+   建立分隔线+呼吸间距+标题正文色层级，CSS-only，DOM 结构与 harness
+   序列断言不变 */
+.evaluations-panel .policy-list .evaluations-block-title { margin-top: var(--space-8); padding-top: var(--space-6); border-top: 1px solid var(--color-border-light); }
+.evaluations-panel .policy-list .evaluations-block-title:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.evaluations-panel .policy-list .evaluations-block-title .panel-title-group { font-size: var(--font-size-md); color: var(--color-fg-default); }

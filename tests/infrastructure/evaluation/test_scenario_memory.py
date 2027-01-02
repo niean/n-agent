@@ -371,3 +371,81 @@ async def test_prepare_registers_intent_and_ttl_expiry_deletes_binding(tmp_path)
     assert not project_dir.exists()
     assert binder.resolve("eval-exp-x-case-r0-a0", "file_1") is None
     assert deleted and deleted[0]["resource_kind"] == "memory_binding"
+
+
+# ---------------------------------------------------------------------------
+# locate：未知归属回查（spec 6.1，只查不建）
+# ---------------------------------------------------------------------------
+
+
+def test_locate_file_binding_reports_existing_project_dir(tmp_path):
+    binder = _binder(tmp_path)
+    receipt = binder.prepare("sess-lf", "file_1", fact="文件记忆1")
+    ref = binder.locate("sess-lf", "file_1", "文件记忆1")
+    assert ref == receipt["project_dir"]
+    # 未绑定过的会话：空间不存在 -> 未命中
+    assert binder.locate("sess-other", "file_1", "文件记忆1") is None
+
+
+def test_locate_mem0_binding_checks_fact_retrievable_in_namespace(tmp_path):
+    # 命名空间共享存储：同 user_id 的实例读写同一后端事实（模拟 mem0 后端）
+    namespace_facts: dict = {}
+
+    class _SharedNamespaceProvider(_FakeMem0Provider):
+        def __init__(self, config: dict):
+            self.config = dict(config)
+            self.deleted = False
+            self._fail = False
+            self._facts = namespace_facts.setdefault(
+                config.get("user_id"), []
+            )
+
+        @property
+        def facts(self):
+            return self._facts
+
+        def provision(self, fact: str) -> None:
+            self._facts.append(fact)
+
+        def prefetch(self, query: str, *, session_id: str) -> str:
+            return "\n".join(self._facts) if self._facts else ""
+
+    def factory(config: dict) -> _SharedNamespaceProvider:
+        return _SharedNamespaceProvider(config)
+
+    binder = _binder(tmp_path, mem0_factory=factory)
+    binder.prepare("sess-lm", "mem0-e2e-test", fact="喜欢樱桃")
+    user_id = namespace_facts.keys()
+    assert any(k.startswith("eval-") for k in user_id)
+    # 命中：预置事实在专用命名空间可检索
+    located_user_id = next(
+        k for k in namespace_facts if namespace_facts[k]
+    )
+    ref = binder.locate("sess-lm", "mem0-e2e-test", "喜欢樱桃")
+    assert ref == located_user_id
+    # 未命中：同派生规则下无事实的命名空间 -> None
+    assert binder.locate("sess-lx", "mem0-e2e-test", "喜欢樱桃") is None
+
+
+def test_locate_mem0_without_factory_is_blocked(tmp_path):
+    binder = _binder(tmp_path)
+    with pytest.raises(ScenarioMemoryError):
+        binder.locate("sess-lm", "mem0-e2e-test", "喜欢樱桃")
+
+
+def test_locate_does_not_create_or_mutate_spaces(tmp_path):
+    created = []
+
+    def factory(config: dict) -> _FakeMem0Provider:
+        provider = _FakeMem0Provider(config)
+        created.append(provider)
+        return provider
+
+    binder = _binder(tmp_path, mem0_factory=factory)
+    binder.locate("sess-new", "file_1", "文件记忆1")
+    binder.locate("sess-new", "mem0-e2e-test", "喜欢樱桃")
+    # 未命中路径不得创建 file 目录，也不得写入 mem0 事实
+    assert not (tmp_path / "scenario-memory").exists() or not any(
+        (tmp_path / "scenario-memory").iterdir()
+    )
+    assert all(not p.facts for p in created)

@@ -130,8 +130,8 @@ async function run() {
   const btns = collectButtons(dom.root);
   const writeLabels = btns.filter((b) => /刷新|删除|启停|启用|停用|编辑|重载/.test(b));
   assert(writeLabels.length === 0, '无写操作按钮，实际按钮: ' + JSON.stringify(btns));
-  // only "详情" buttons allowed
-  assert(btns.every((b) => b === '详情' || b === '×' || b === '关闭' || b === ''), '仅有详情/关闭按钮');
+  // only "详情" buttons allowed; modal bottom 关闭 is banned (close via header x / ESC)
+  assert(btns.every((b) => b === '详情' || b === '×' || b === ''), '仅有详情按钮');
 
   // 3. enabled:false -> unavailable placeholder, single child
   dom = makeDom('tab-executors-host');

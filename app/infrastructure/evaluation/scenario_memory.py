@@ -140,6 +140,36 @@ class ScenarioMemoryBinder:
             binding = self._bindings.get((session_id, alias))
         return dict(binding["receipt"]) if binding else None
 
+    def locate(self, session_id: str, alias: str, fact: str) -> str | None:
+        """定位绑定空间（只查不建，spec 6.1 未知归属回查端口）。
+
+        file 别名查专用目录存在性；mem0 别名按专用命名空间确定性派生
+        （与 delete 同规则）重建 Provider 并检查预置事实可检索。命中
+        返回空间引用（目录路径/user_id），未命中返回 None；不创建、
+        不删除、不修改任何状态。mem0 工厂未接线时 blocked（fail-closed，
+        拒绝共享空间）。"""
+        if not session_id or not alias or not fact:
+            raise ScenarioMemoryError("session_id/alias/fact 不得为空")
+        kind = self._kind_of(alias)
+        safe = hashlib.sha256(
+            f"{session_id}:{alias}".encode()
+        ).hexdigest()[:16]
+        if kind == "file":
+            project_dir = self._file_root / f"{alias}-{safe}"
+            return str(project_dir) if project_dir.exists() else None
+        if self._mem0_factory is None:
+            raise ScenarioMemoryError(
+                "mem0 隔离回查能力未接线（无专用空间工厂），拒绝共享空间"
+            )
+        config = dict(self._mem0_base_config)
+        config["user_id"] = f"eval-{safe}"
+        config["agent_id"] = f"eval-agent-{safe}"
+        provider = self._mem0_factory(config)
+        found = fact in str(
+            provider.prefetch(fact, session_id=session_id) or ""
+        )
+        return config["user_id"] if found else None
+
     # ------------------------------------------------------------------
     # 内部
     # ------------------------------------------------------------------

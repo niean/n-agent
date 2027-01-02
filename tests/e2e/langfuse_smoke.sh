@@ -39,7 +39,7 @@ container_created=0
 slow_created=0
 (umask 077; printf 'FAIL\n' > "$tmp/cleanup-status.txt")
 result=0
-probe() { docker exec "$name" python /tests/langfuse_smoke.py /reports "$run_id" "$@"; }
+probe() { docker exec -e N_AGENT_E2E_KEEP="${N_AGENT_E2E_KEEP:-1}" "$name" python /tests/langfuse_smoke.py /reports "$run_id" "$@"; }
 # This helper is infrastructure-only Docker Compose orchestration. It never
 # imports or runs N-Agent application code on the host, and never echoes secrets.
 cat > "$tmp/collector.py" <<'PY'

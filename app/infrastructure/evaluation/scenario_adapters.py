@@ -1280,6 +1280,140 @@ class SdkAcpDriver:
         }
 
 
+class ScenarioResourceProber:
+    """场景资源未知归属回查端口（spec 6.1，只查不建）。
+
+    resolve_unknown 依赖本端口把 unknown 账目收敛到 owned/released；
+    未接线时 unknown 永远无法收敛，release 阶段 fail-closed 使执行单
+    永久 failed（resource_release_failed）。组合根注入只读查询端口：
+    CLI 会话链接（Gateway --browse 同键）、服务端会话存在性、场景记忆
+    绑定定位（ScenarioMemoryBinder.locate，只查不建）。
+
+    acp_process 按 /proc 进程身份回查（与 kill 身份纪律同容差）：进程
+    已退出或 PID 已复用 -> 活跃资源不复存在 -> 未命中；进程仍在且启动
+    时刻匹配 -> 命中（external_id 回填 pid 标识，释放走 stopper 身份
+    停止）。查询异常向上抛：调用方 fail-closed 保持 unknown
+    （manual_attention），不把查询失败伪装成"确认未创建"。"""
+
+    def __init__(
+        self,
+        *,
+        cli_links_reader: Callable[[str], Any] | None = None,
+        session_reader: Callable[[str], Any] | None = None,
+        memory_locator: Callable[[str, str], Any] | None = None,
+        alive: Callable[[int], float | None] | None = None,
+    ) -> None:
+        self._cli_links_reader = cli_links_reader
+        self._session_reader = session_reader
+        self._memory_locator = memory_locator
+        self._alive = alive or self._default_alive_start_time
+
+    @staticmethod
+    def _default_alive_start_time(pid: int) -> float | None:
+        import os
+
+        try:
+            return os.stat(f"/proc/{pid}").st_mtime
+        except OSError:
+            return None
+
+    async def probe(self, intent: Any) -> Mapping[str, Any] | None:
+        kind = intent.resource_kind
+        if kind == "acp_process":
+            return self._probe_acp_process(intent)
+        if kind == "cli_conversation":
+            return await self._probe_cli_conversation(intent)
+        if kind == "session":
+            return await self._probe_session(intent)
+        if kind == "memory_binding":
+            return await self._probe_memory_binding(intent)
+        raise RuntimeError(
+            "场景资源回查端口未实现资源类型（manual_attention）: "
+            f"{kind!r}"
+        )
+
+    async def _await_maybe(self, result: Any) -> Any:
+        # 查询端口允许同步或异步实现（组合根闭包为 async，测试替身可为同步）
+        import inspect
+
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    def _probe_acp_process(self, intent: Any) -> Mapping[str, Any] | None:
+        import re
+
+        identity = intent.process_identity
+        if not identity:
+            raise RuntimeError(
+                "acp_process 账目缺少进程身份（manual_attention）"
+            )
+        match = re.match(
+            r"^pid=(\d+):start=(\d+(?:\.\d+)?)$", str(identity)
+        )
+        if match is None:
+            raise RuntimeError(
+                f"acp 进程身份非法（manual_attention）: {identity!r}"
+            )
+        pid = int(match.group(1))
+        registered_start = float(match.group(2))
+        actual_start = self._alive(pid)
+        if actual_start is None or abs(actual_start - registered_start) > 1.0:
+            # 进程已退出或 PID 已复用：登记的活跃资源不复存在
+            return None
+        return {"external_id": f"pid-{pid}", "ref": intent.ref}
+
+    async def _probe_cli_conversation(
+        self, intent: Any,
+    ) -> Mapping[str, Any] | None:
+        if self._cli_links_reader is None:
+            raise RuntimeError(
+                "cli_conversation 回查端口未接线（manual_attention）"
+            )
+        conversation_id = str(intent.ref or "")
+        if not conversation_id:
+            raise RuntimeError(
+                "cli_conversation 账目缺少会话引用（manual_attention）"
+            )
+        links = list(await self._await_maybe(
+            self._cli_links_reader(conversation_id)
+        ) or [])
+        if not links:
+            return None  # 会话确定未创建
+        return {"external_id": str(links[0]), "ref": conversation_id}
+
+    async def _probe_session(self, intent: Any) -> Mapping[str, Any] | None:
+        if self._session_reader is None:
+            raise RuntimeError("session 回查端口未接线（manual_attention）")
+        session_id = str(intent.external_id or "")
+        if not session_id:
+            raise RuntimeError("session 账目缺少会话 ID（manual_attention）")
+        exists = await self._await_maybe(self._session_reader(session_id))
+        if not exists:
+            return None
+        return {"external_id": session_id, "ref": intent.ref}
+
+    async def _probe_memory_binding(
+        self, intent: Any,
+    ) -> Mapping[str, Any] | None:
+        if self._memory_locator is None:
+            raise RuntimeError(
+                "memory_binding 回查端口未接线（manual_attention）"
+            )
+        external_id = str(intent.external_id or "")
+        session_id, _, alias = external_id.partition("|")
+        if not session_id or not alias:
+            raise RuntimeError(
+                "memory_binding 账目身份非法（manual_attention）: "
+                f"{external_id!r}"
+            )
+        ref = await asyncio.to_thread(
+            self._memory_locator, session_id, alias,
+        )
+        if ref is None:
+            return None
+        return {"external_id": external_id, "ref": str(ref)}
+
 
 class ScenarioAcpRunner:
     """真实 ACP 通道适配器（plan T12，spec 5.1）。

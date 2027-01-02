@@ -475,3 +475,53 @@ def test_recover_stalled_adopts_expired_leases_and_skips_active(tmp_path):
     import asyncio
 
     asyncio.run(main())
+
+
+async def test_unknown_resolves_via_prober_and_release_converges(tmp_path):
+    """unknown 账目经回查收敛：未命中 -> released；命中 -> owned 后按
+    保留规则 retained。release 不再因 unknown 永远 cleanup_failed。"""
+    store = SQLiteScenarioResourceStore(str(tmp_path / "eval.db"))
+    gone = "exec-1:case-a:acp_process:gone"
+    found = "exec-1:case-a:cli_conversation:found"
+    prober = _Prober(findings={
+        found: {"external_id": "sess-found"},
+    })
+    ledger = _ledger(store, prober=prober)
+    row_gone = await ledger.register_intent(
+        _intent(business_key=gone, resource_kind="acp_process",
+                process_identity="pid=9:start=1.0")
+    )
+    await ledger.mark_unknown(gone, reason="response lost")
+    row_found = await ledger.register_intent(
+        _intent(business_key=found, resource_kind="cli_conversation",
+                ref="conv-1")
+    )
+    await ledger.mark_unknown(found, reason="response lost")
+    report = await ledger.release_execution("exec-1")
+    # 未命中 -> released；命中 -> owned -> 存储类按保留规则 retained
+    assert report == {"released": 1, "retained": 1, "cleanup_failed": 0}
+    assert (await store.get(row_gone["resource_id"]))["state"] == "released"
+    assert (await store.get(row_found["resource_id"]))["state"] == "retained"
+
+
+async def test_probe_failure_keeps_unknown_fail_closed(tmp_path):
+    """回查端口抛错（mem0 不可达等）按 fail-closed：保持 unknown 并
+    补记 manual_attention，不伪装成未创建，也不让异常炸穿释放循环。"""
+    store = SQLiteScenarioResourceStore(str(tmp_path / "eval.db"))
+
+    class _BoomProber:
+        async def probe(self, intent):
+            raise RuntimeError("probe backend unavailable")
+
+    ledger = _ledger(store, prober=_BoomProber())
+    row = await ledger.register_intent(
+        _intent(business_key="exec-1:case-a:memory_binding:b", 
+                resource_kind="memory_binding",
+                external_id="sess-1|file_1")
+    )
+    await ledger.mark_unknown(row["business_key"], reason="response lost")
+    report = await ledger.release_execution("exec-1")
+    assert report == {"released": 0, "retained": 0, "cleanup_failed": 1}
+    record = await store.get(row["resource_id"])
+    assert record["state"] == "unknown"
+    assert record["error_code"] == "manual_attention"

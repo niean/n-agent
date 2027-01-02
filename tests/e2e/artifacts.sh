@@ -85,9 +85,9 @@ suite_rc=0
   }
 
   cleanup() {
-    # N_AGENT_E2E_KEEP=1: 本次执行要求保留测试会话及其对应的所有资源，
+    # 默认保留测试会话及其对应的所有资源，
     # 跳过任务/制品/工作区文件的删除（仅清理临时目录）。
-    if [ "${N_AGENT_E2E_KEEP:-0}" = "1" ]; then
+    if [ "${N_AGENT_E2E_KEEP:-1}" != "0" ]; then
       rm -rf "$TMP_DIR" 2>/dev/null || true
       return 0
     fi

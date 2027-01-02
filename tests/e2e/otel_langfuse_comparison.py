@@ -879,7 +879,7 @@ def probe_call_guard(call, runner, directory, run_id, reporting, save):
     """collect_call/unknown_call 共享脚手架。
 
     异常时保留已取得的 Trace 证据（Tempo 原始 Span 落盘、trace_url）；退出时
-    清理 owned sessions，清理失败覆盖 cleanup=FAIL 并上抛，随后落盘快照。
+    仅按用户要求清理自有会话，清理失败覆盖 cleanup=FAIL 并上抛，随后落盘快照。
     """
     try:
         yield
@@ -900,8 +900,11 @@ def probe_call_guard(call, runner, directory, run_id, reporting, save):
         raise
     finally:
         try:
-            call["cleanup_evidence"] = cleanup_owned_sessions(directory, run_id, runner.app)
-            call["cleanup"] = "PASS"
+            if os.getenv("N_AGENT_E2E_KEEP") == "0":
+                call["cleanup_evidence"] = cleanup_owned_sessions(directory, run_id, runner.app)
+                call["cleanup"] = "PASS"
+            else:
+                call["cleanup"] = "保留"
         except Exception:
             call["cleanup"] = "FAIL"
             raise
@@ -1142,7 +1145,8 @@ def run_kb_scenarios(support, runner, directory, data, catalog, reporting,
                   verify_expected_trace_total(rows, chain_total))
     totals.append({"trace_id": trace, "expect": str(chain_total),
                    "total": str(trace_cost_total(rows))})
-    support.request(runner.app + "/chat/sessions/" + session, method="DELETE")
+    if os.getenv("N_AGENT_E2E_KEEP") == "0":
+        support.request(runner.app + "/chat/sessions/" + session, method="DELETE")
     cost = data.setdefault("cost", {"coverage": {}, "issues": [], "trace_totals": []})
     cost["issues"].extend(issues)
     cost["trace_totals"].extend(totals)
@@ -1279,7 +1283,9 @@ def run(directory, run_id):
                     + (("；" + detail) if detail else "")
                     + "; " + getattr(runner, "stage", "preflight"))
     finally:
-        if runner:
+        if runner and os.getenv("N_AGENT_E2E_KEEP") != "0":
+            data["cleanup"] = "保留"
+        elif runner:
             try:
                 data["cleanup_evidence"] = cleanup_owned_sessions(directory, run_id, runner.app)
                 data["cleanup"] = "PASS"
