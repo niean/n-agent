@@ -5519,6 +5519,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # 型。Provider 命中/missing/有效供给 host 均在组合根判定，
             # registry 读取异常向上传播由端点按既有系统错误映射）
             judge_supply=_evaluation_judge_supply_projection,
+            # 执行任务列（实验汇总 execute 模式）：experiment_id 反查执行
+            # 行 {execution_id, name}；执行服务未装配时保持 None，列表行
+            # execution 字段为 None
+            execution_lookup=(
+                services.evaluation_execution_service.map_by_experiment_ids
+                if services.evaluation_execution_service is not None
+                else None
+            ),
         )
     if services.evaluation_execution_service is not None:
         from app.interfaces.http.evaluation_execution_routes import register_evaluation_execution_routes

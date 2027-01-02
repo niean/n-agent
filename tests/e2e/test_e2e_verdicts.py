@@ -950,7 +950,7 @@ def test_parent_v3_scheduler_continues_after_subsuite_failure(tmp_path):
     result = sched_run(sandbox, specs)
     assert result.returncode == 2, result.stdout + result.stderr
     assert suite_invocations(sandbox) == [
-        "conversations", "artifacts", "otel_e2e", "evaluation_e2e"], (
+        "conversations", "artifacts", "otel_e2e"], (
         "失败后必须继续调度后续独立检查")
     report_dir, blob = sched_verdict(sandbox)
     assert blob["verdict"] == "FAIL"
@@ -977,7 +977,7 @@ def test_parent_v3_parent_exit_zero_only_when_verdict_pass(default_sched_run):
 def test_parent_v3_parent_blocked_exit_three_preserved_not_upgraded(tmp_path):
     sandbox = sched_sandbox(tmp_path)
     specs = {"evaluation_e2e": {"blocked": True, "exit": 3}}
-    result = sched_run(sandbox, specs)
+    result = sched_run(sandbox, specs, suite="evaluation-e2e")
     assert result.returncode == 3, result.stdout + result.stderr
     report_dir, blob = sched_verdict(sandbox)
     assert blob["verdict"] == "BLOCKED"
@@ -1015,7 +1015,7 @@ def test_parent_v3_child_exit_code_must_match_recomputed_verdict(tmp_path):
 def test_parent_v3_binding_rejects_borrowed_suite_report(tmp_path):
     sandbox = sched_sandbox(tmp_path)
     specs = {"evaluation_e2e": {"freeze_suite": "conversations"}}
-    result = sched_run(sandbox, specs)
+    result = sched_run(sandbox, specs, suite="evaluation-e2e")
     assert result.returncode == 2, result.stdout + result.stderr
     report_dir, blob = sched_verdict(sandbox)
     assert any("套件名不符" in fault["detail"] for fault in blob["faults"])
@@ -1127,15 +1127,15 @@ def test_parent_v3_budget_and_deadline_contract_frozen_and_not_resettable(tmp_pa
     assert result.returncode == 0, result.stdout + result.stderr
     envs = {r["suite_env"]["suite"]: r["suite_env"]
             for r in sandbox.records() if "suite_env" in r}
-    assert set(envs) == {"conversations", "artifacts", "otel_e2e", "evaluation_e2e"}
+    assert set(envs) == {"conversations", "artifacts", "otel_e2e"}
     for entry in envs.values():
         assert entry["budget"] == "7200", "总预算必须为父进程冻结值"
     # 绝对单调截止对全部子套件一致：子进程重置不影响后续派发
     assert envs["conversations"]["deadline"] == envs["otel_e2e"]["deadline"]
-    assert envs["conversations"]["deadline"] == envs["evaluation_e2e"]["deadline"]
+    assert envs["conversations"]["deadline"] == envs["artifacts"]["deadline"]
     assert envs["conversations"]["deadline"] != "123456.0"
     remaining = [float(envs[name]["remaining"])
-                 for name in ("conversations", "artifacts", "otel_e2e", "evaluation_e2e")]
+                 for name in ("conversations", "artifacts", "otel_e2e")]
     assert all(0 < value <= 7200 for value in remaining)
     assert remaining[-1] < remaining[0], "剩余时间随调度单调递减"
 
@@ -1263,14 +1263,15 @@ def test_parent_v3_binding_validation_rejects_escape_and_missing_artifacts(tmp_p
     assert reason is not None and "子结果缺失" in reason
 
 
-# (a) AC16：四入口清单分别冻结；前三者含原三项，仅 all-with-evaluation 与
+# (a) AC16：四入口清单分别冻结；all 仅含对话/制品/OTel（默认不测评估），
+# all-with-evaluation 与 evaluation-e2e 含原三项，仅 all-with-evaluation 与
 # evaluation-reconciliation 含线上会话对账
 ORIGINAL_THREE = ("evaluation-e2e/recon-ledger-results",
                   "evaluation-e2e/experiment-replay",
                   "evaluation-e2e/unlinked-real-run-projection")
 RECON_CHECK = "evaluation_reconciliation/online-session-reconciliation"
 ENTRY_SUITES = {
-    "all": ("conversations", "artifacts", "otel_e2e", "evaluation_e2e"),
+    "all": ("conversations", "artifacts", "otel_e2e"),
     "all-with-evaluation": ("conversations", "artifacts", "otel_e2e",
                             "evaluation_e2e", "evaluation_reconciliation"),
     "evaluation-e2e": ("evaluation_e2e",),
@@ -1294,10 +1295,10 @@ def test_parent_v3_entry_checklist_frozen_per_entry(default_sched_run, entry):
     assert doc["suite"] == entry
     ids = {item["check_id"] for item in doc["items"]}
     assert set(ENTRY_SUITES[entry]) <= ids, "入口清单必须冻结全部参与套件"
-    if entry in ("all", "all-with-evaluation", "evaluation-e2e"):
-        assert set(ORIGINAL_THREE) <= ids, "前三入口必须含原三项"
+    if entry in ("all-with-evaluation", "evaluation-e2e"):
+        assert set(ORIGINAL_THREE) <= ids, "评估入口必须含原三项"
     else:
-        assert not (set(ORIGINAL_THREE) & ids)
+        assert not (set(ORIGINAL_THREE) & ids), "非评估入口不得含原三项"
     if entry in ("all-with-evaluation", "evaluation-reconciliation"):
         assert RECON_CHECK in ids, "该入口必须含线上会话对账"
     else:
@@ -1308,7 +1309,7 @@ def test_parent_v3_entry_checklist_frozen_per_entry(default_sched_run, entry):
 def test_parent_v3_entry_missing_required_check_fails(tmp_path):
     sandbox = sched_sandbox(tmp_path)
     specs = {"evaluation_e2e": {"omit_checks": ["experiment-replay"]}}
-    result = sched_run(sandbox, specs)
+    result = sched_run(sandbox, specs, suite="evaluation-e2e")
     assert result.returncode == 2, result.stdout + result.stderr
     _, blob = sched_verdict(sandbox)
     assert blob["verdict"] == "FAIL"
@@ -1406,7 +1407,7 @@ SEVEN_ENTRIES = ("all", "all-with-evaluation", "conversations", "artifacts",
                  "otel-e2e", "evaluation-e2e", "evaluation-reconciliation")
 
 ENTRY_CHILD_STEMS = {
-    "all": ("conversations", "artifacts", "otel_e2e", "evaluation_e2e"),
+    "all": ("conversations", "artifacts", "otel_e2e"),
     "all-with-evaluation": ("conversations", "artifacts", "otel_e2e",
                             "evaluation_e2e", "evaluation_reconciliation"),
     "conversations": ("conversations",),

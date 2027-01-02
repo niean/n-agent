@@ -262,7 +262,7 @@ class TestIndexHtml:
 
 
 # ---------------------------------------------------------------------------
-# shell 路由（六菜单 + 执行任务/模型独立入口 + review 兼容页 = 十路径）
+# shell 路由（SPA 深链入口，字面路由须先于 catch-all 注册）
 # ---------------------------------------------------------------------------
 
 
@@ -325,6 +325,22 @@ class TestShellRoutes:
             response = client.get(path)
             assert response.status_code == 200, f"missing shell at {path}"
             assert 'id="tab-evaluations"' in response.text, f"shell incomplete at {path}"
+
+    def test_shell_200_for_execution_detail_path(self, tmp_path) -> None:
+        """任务执行详情深链：/evaluations/executions/{execution_id} 返回工作台 shell。"""
+        client = _shell_client(tmp_path)
+        response = client.get("/evaluations/executions/ex-123")
+        assert response.status_code == 200
+        assert response.headers["content-type"].split(";")[0] == "text/html"
+        assert 'id="tab-evaluations"' in response.text
+
+    def test_shell_200_for_experiment_detail_path(self, tmp_path) -> None:
+        """实验详情深链：/evaluations/experiments/{experiment_id} 返回工作台 shell。"""
+        client = _shell_client(tmp_path)
+        response = client.get("/evaluations/experiments/ex-123")
+        assert response.status_code == 200
+        assert response.headers["content-type"].split(";")[0] == "text/html"
+        assert 'id="tab-evaluations"' in response.text
 
 
 # ---------------------------------------------------------------------------

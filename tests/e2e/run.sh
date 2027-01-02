@@ -24,7 +24,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 case "$SUITE" in
-  all) CASE_SCRIPTS=("$SCRIPT_DIR/conversations.sh" "$SCRIPT_DIR/artifacts.sh" "$SCRIPT_DIR/otel_e2e.sh" "$SCRIPT_DIR/evaluation_e2e.sh") ;;
+  all) CASE_SCRIPTS=("$SCRIPT_DIR/conversations.sh" "$SCRIPT_DIR/artifacts.sh" "$SCRIPT_DIR/otel_e2e.sh") ;;
   all-with-evaluation) CASE_SCRIPTS=("$SCRIPT_DIR/conversations.sh" "$SCRIPT_DIR/artifacts.sh" "$SCRIPT_DIR/otel_e2e.sh" "$SCRIPT_DIR/evaluation_e2e.sh" "$SCRIPT_DIR/evaluation_reconciliation.sh") ;;
   artifacts) CASE_SCRIPTS=("$SCRIPT_DIR/artifacts.sh") ;;
   conversations) CASE_SCRIPTS=("$SCRIPT_DIR/conversations.sh") ;;
@@ -44,9 +44,14 @@ source "$(dirname "${BASH_SOURCE[0]}")/environment.sh"
 # restart.sh/compose 重建=compose_override；fake provider 安装/激活与恢复
 # （otel_e2e/evaluation_e2e）=provider_activation；评估 C 类配置 PATCH 与
 # 恢复（evaluation_e2e/evaluation_reconciliation）=evaluation_config_restore。
-# 显式调用方旋钮优先（:= 只补缺省）；声明写种类而端点未核对/为空时 guard
-# 写入前阻断（isolation_failure 非零退出）。
-: "${N_AGENT_E2E_WRITE_KINDS:=compose_override,provider_activation,evaluation_config_restore}"
+# 按入口实际参与的子套件声明（显式调用方旋钮优先，:= 只补缺省）；声明写
+# 种类而端点未核对/为空时 guard 写入前阻断（isolation_failure 非零退出）。
+case "$SUITE" in
+  all-with-evaluation|evaluation-e2e|evaluation-reconciliation)
+    : "${N_AGENT_E2E_WRITE_KINDS:=compose_override,provider_activation,evaluation_config_restore}" ;;
+  *)
+    : "${N_AGENT_E2E_WRITE_KINDS:=compose_override,provider_activation}" ;;
+esac
 export N_AGENT_E2E_WRITE_KINDS
 # 只读隔离预检：先生成 run_id 并独占创建脱敏报告目录，再运行 guard 并把
 # 资源清单 JSON 落 REPORT_DIR；早于 e2e_environment、trap、重建与首个业务
@@ -74,12 +79,12 @@ fi
 export N_AGENT_E2E_REBUILT=1
 
 # ---- T12 入口清单冻结（AC16）：四入口 + 三个直跑单套件入口分别冻结清单
-# （JSON，含 check_id→AC 映射）。all/all-with-evaluation/evaluation-e2e 含
-# 原三项（三元对账/实验/未采样迟到边界）；仅 all-with-evaluation 与
-# evaluation-reconciliation 含线上会话对账。单套件入口（conversations/
-# artifacts/otel-e2e，历史正式入口，usage 行保留）走同一冻结契约，清单为
-# 套件级必需项。判定阶段校验执行套件与必需检查项与冻结清单一致，缺失即
-# 记执行故障（清单缺失应有检查不能通过）。
+# （JSON，含 check_id→AC 映射）。all 含对话/制品/OTel（默认不测评估）；
+# all-with-evaluation/evaluation-e2e 含原三项（三元对账/实验/未采样迟到
+# 边界）；仅 all-with-evaluation 与 evaluation-reconciliation 含线上会话
+# 对账。单套件入口（conversations/artifacts/otel-e2e，历史正式入口，usage
+# 行保留）走同一冻结契约，清单为套件级必需项。判定阶段校验执行套件与
+# 必需检查项与冻结清单一致，缺失即记执行故障（清单缺失应有检查不能通过）。
 ENTRY_ITEMS_FILE="$REPORT_DIR/entry-items.json"
 case "$SUITE" in
   conversations)
@@ -111,11 +116,7 @@ JSON
 [
  {"check_id": "conversations", "required": true, "category": "对话", "ac_ref": "AC14"},
  {"check_id": "artifacts", "required": true, "category": "制品", "ac_ref": "AC06"},
- {"check_id": "otel_e2e", "required": true, "category": "OTel", "ac_ref": "AC01"},
- {"check_id": "evaluation_e2e", "required": true, "category": "评估", "ac_ref": "AC16"},
- {"check_id": "evaluation-e2e/recon-ledger-results", "required": true, "category": "评估证据", "ac_ref": "AC11"},
- {"check_id": "evaluation-e2e/experiment-replay", "required": true, "category": "评估证据", "ac_ref": "AC09"},
- {"check_id": "evaluation-e2e/unlinked-real-run-projection", "required": true, "category": "评估证据", "ac_ref": "AC08"}
+ {"check_id": "otel_e2e", "required": true, "category": "OTel", "ac_ref": "AC01"}
 ]
 JSON
     ENTRY_RECONCILIATION=0

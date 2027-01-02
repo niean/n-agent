@@ -1033,7 +1033,8 @@ class _ManagementHarness:
     Dashboard 约束（无 CORS、同文件错误契约）。"""
 
     def __init__(self, tmp_path: Any, *, judge_supply: Any = None,
-                 session_lookup: Any = None) -> None:
+                 session_lookup: Any = None,
+                 execution_lookup: Any = None) -> None:
         self.store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
         self.evidence_store = LocalEvidenceStore(
             tmp_path / "evidence", self.store
@@ -1096,6 +1097,7 @@ class _ManagementHarness:
             judge_supply=judge_supply,
             agent_run_lookup=run_lookup,
             session_lookup=session_lookup,
+            execution_lookup=execution_lookup,
         )
         self.client = TestClient(self.app)
         self.tmp_path = tmp_path
@@ -1384,6 +1386,108 @@ class TestManagementExperiments:
         assert created["experiment_id"] in ids
         # Mi1：列表行剥离 manifest_json（正文只在详情接口透出）
         assert all("manifest_json" not in row for row in items)
+
+    def test_get_experiment_list_includes_result_count(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        """实验列表行携带 result_count 与 display_status（服务层按账本
+        聚合派生封闭词表，原始 status 保持 created 不回写）。"""
+        created = mgmt.post("/chat/evaluations/experiments", {
+            "dataset_id": "ds-1",
+            "dataset_version": "v1",
+            "dataset_hash": "a" * 64,
+            "target_config": {},
+            "evaluator_set": [
+                {"definition_id": "def-answer-relevance", "definition_version": "v1"},
+            ],
+        }).json()
+        _run(mgmt.store.save_job({
+            "job_id": "job-exp-1",
+            "sample_id": "smp-1",
+            "definition_id": "def-answer-relevance",
+            "definition_version": "v1",
+            "requested_by": "eval-worker",
+            "experiment_id": created["experiment_id"],
+            "status": "succeeded",
+        }))
+        _run(mgmt.store.save_result({
+            "job_id": "job-exp-1",
+            "provenance": "automatic",
+            "metric_name": "answer_relevance",
+            "metric_version": "v1",
+            "status": "value",
+            "typed_value": 0.87,
+            "passed": True,
+            "evidence_hash": "c" * 64,
+        }))
+        resp = mgmt.get("/chat/evaluations/experiments")
+        assert resp.status_code == 200
+        by_id = {row["experiment_id"]: row for row in resp.json()["items"]}
+        row = by_id[created["experiment_id"]]
+        assert row["result_count"] == 1
+        assert row["display_status"] == "已完成"
+        assert row["status"] == "created"
+        assert all(
+            isinstance(row["result_count"], int) for row in by_id.values()
+        )
+
+    def test_get_experiment_list_enriches_execute_execution(
+        self, tmp_path: Any
+    ) -> None:
+        """execute 模式行按 experiment_id 附 execution 反查结果；
+        replay 行与未注入 lookup 时 execution 均为 None。"""
+
+        async def lookup(experiment_ids: list) -> dict:
+            return {
+                experiment_id: {
+                    "execution_id": "exec-" + experiment_id,
+                    "name": "评估实验 2027-01-02 21:05:44",
+                }
+                for experiment_id in experiment_ids
+            }
+
+        harness = _ManagementHarness(tmp_path, execution_lookup=lookup)
+        _run(harness._seed_definition())
+        execute_payload = {
+            "dataset_id": "ds-1",
+            "dataset_version": "v1",
+            "dataset_hash": "a" * 64,
+            "target_config": {},
+            "evaluator_set": [
+                {"definition_id": "def-answer-relevance", "definition_version": "v1"},
+            ],
+        }
+        created_execute = harness.post(
+            "/chat/evaluations/experiments", execute_payload
+        ).json()
+        created_replay = harness.post(
+            "/chat/evaluations/experiments", {**execute_payload, "mode": "replay"}
+        ).json()
+        resp = harness.client.get("/chat/evaluations/experiments")
+        assert resp.status_code == 200
+        by_id = {row["experiment_id"]: row for row in resp.json()["items"]}
+        assert by_id[created_execute["experiment_id"]]["execution"] == {
+            "execution_id": "exec-" + created_execute["experiment_id"],
+            "name": "评估实验 2027-01-02 21:05:44",
+        }
+        assert by_id[created_replay["experiment_id"]]["execution"] is None
+
+    def test_get_experiment_list_execution_none_without_lookup(
+        self, mgmt: _ManagementHarness
+    ) -> None:
+        created = mgmt.post("/chat/evaluations/experiments", {
+            "dataset_id": "ds-1",
+            "dataset_version": "v1",
+            "dataset_hash": "a" * 64,
+            "target_config": {},
+            "evaluator_set": [
+                {"definition_id": "def-answer-relevance", "definition_version": "v1"},
+            ],
+        }).json()
+        resp = mgmt.get("/chat/evaluations/experiments")
+        assert resp.status_code == 200
+        by_id = {row["experiment_id"]: row for row in resp.json()["items"]}
+        assert by_id[created["experiment_id"]]["execution"] is None
 
     def test_get_experiment_detail_overview_shape(self, mgmt: _ManagementHarness) -> None:
         created = mgmt.post("/chat/evaluations/experiments", {

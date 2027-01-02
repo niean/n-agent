@@ -106,6 +106,26 @@ class SQLiteExecutionStore:
                 raise EvaluationNotFoundError("execution not found")
             return _row(row)
 
+    async def find_by_experiment_ids(self, experiment_ids):
+        return await asyncio.to_thread(self._find_by_experiment_ids, tuple(experiment_ids))
+
+    def _find_by_experiment_ids(self, experiment_ids):
+        """按 experiment_id 反查执行行（实验汇总执行任务列数据源）。
+
+        experiment_id 无唯一约束（每执行各建各的实验），按创建序取
+        最后一行为准；ids 为空直接返回空列表，不拼 IN 子句。"""
+        if not experiment_ids:
+            return []
+        placeholders = ",".join("?" for _ in experiment_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT execution_id, name, experiment_id FROM evaluation_executions "
+                "WHERE experiment_id IN (" + placeholders + ") "
+                "ORDER BY created_at, execution_id",
+                experiment_ids,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     async def claim(self, *, now):
         return await asyncio.to_thread(self._claim, now)
 

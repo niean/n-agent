@@ -286,7 +286,7 @@
 
   function badgeVariant(status) {
     const s = String(status || '');
-    if (s === '通过' || s === 'verified' || s === 'created' || s === 'succeeded' || s === '已启用') return 'success';
+    if (s === '通过' || s === 'verified' || s === 'created' || s === 'succeeded' || s === '已启用' || s === '已完成') return 'success';
     if (s === '质量不通过' || s === 'error' || s === '评估失败' || s === 'dead_letter') return 'danger';
     return 'warning';
   }
@@ -1277,7 +1277,8 @@
               const item = group.latest;
               const actions = el('div', 'row-actions');
               // 发起实验入口在列表操作列（详情左侧）；仅 agent_run 目标提供，
-              // 弹窗内自行拉取数据集并按 id/version 预选
+              // 弹窗内自行拉取数据集并按 id/version 预选；列表行展示的即最新
+              // 版本，弹窗内也仅允许最新版本（口径一致）
               if (executions && item.target_kind === 'agent_run') {
                 actions.appendChild(actionButton('发起实验', () => {
                   executions.openCreate(
@@ -1429,8 +1430,9 @@
     showBackdrop(frame.backdrop);
   }
 
-  // 执行任务视图（实验子域顶导首项）：发起实验入口挂 Sector Header，
-  // 执行列表占满 panel-body；控制器缺失时显式不可用提示，不解引用 null。
+  // 执行任务视图（实验子域顶导首项）：执行列表占满 panel-body；控制器缺失时
+  // 显式不可用提示，不解引用 null。发起实验入口仅保留数据集页，header actions
+  // 仍需清空以移除上一视图（如详情页返回列表）遗留按钮。
   async function renderExecutions(body, token) {
     body.textContent = '';
     if (body.evaluationsHeaderActions) body.evaluationsHeaderActions.textContent = '';
@@ -1438,11 +1440,164 @@
       body.appendChild(el('div', 'empty-state', '执行任务暂不可用：执行模块未加载，请刷新页面重试。'));
       return;
     }
-    if (body.evaluationsHeaderActions) {
-      body.evaluationsHeaderActions.appendChild(actionButton('发起实验',
-        () => executions.openCreate(null, token, () => executions.renderList(body, renderToken))));
-    }
     await executions.renderList(body, token);
+  }
+
+  // 导航依赖延迟到动作触发时读取，兼容未装载 navigation 的独立工作台测试
+  function navigateToPath(path) {
+    const nav = global.NAGENT && global.NAGENT.navigation;
+    if (nav && typeof nav.navigatePath === 'function') nav.navigatePath(path);
+  }
+  function navigateToExecutions() { navigateToPath('/evaluations/executions'); }
+  function navigateToExperiments() { navigateToPath('/evaluations/experiments'); }
+
+  // 任务执行详情视图：清空 header actions 后委托执行控制器渲染详情页；
+  // 无效路径段展示路径错误与返回列表，不发详情请求
+  async function renderExecutionDetail(body, token, executionId) {
+    // 与 renderDetailPage 各自清空 header actions 属有意双重清理：本函数覆盖
+    // 路径无效/模块未加载分支（不进入 renderDetailPage），勿合并删除
+    body.textContent = '';
+    if (body.evaluationsHeaderActions) body.evaluationsHeaderActions.textContent = '';
+    if (!executionId) {
+      body.appendChild(el('div', 'error-state', '任务执行详情路径无效。'));
+      body.appendChild(actionButton('返回列表', () => navigateToExecutions()));
+      return;
+    }
+    if (!executions) {
+      body.appendChild(el('div', 'empty-state', '执行任务暂不可用：执行模块未加载，请刷新页面重试。'));
+      return;
+    }
+    await executions.renderDetailPage(body, executionId, token);
+  }
+
+  // 实验详情视图：清空 header actions 后委托详情页渲染；无效路径段展示
+  // 路径错误与返回列表，不发详情请求（不依赖可选的 executions controller）
+  async function renderExperimentDetail(body, token, experimentId) {
+    body.textContent = '';
+    if (body.evaluationsHeaderActions) body.evaluationsHeaderActions.textContent = '';
+    if (!experimentId) {
+      body.appendChild(el('div', 'error-state', '实验详情路径无效。'));
+      body.appendChild(actionButton('返回列表', () => navigateToExperiments()));
+      return;
+    }
+    await renderExperimentDetailPage(body, experimentId, token);
+  }
+
+  // 实验详情页：/evaluations/experiments/{id} 深链视图，无 frame/backdrop；
+  // 字段口径与原实验详情弹窗一致。加载失败用内联错误 + 重新加载（refresh
+  // 重读当前路径），不用全局 alert；成功/失败两条路径写 DOM 前均校验
+  // token === renderToken 且 body.isConnected（迟到响应静默丢弃）
+  async function renderExperimentDetailPage(body, experimentId, token) {
+    if (token !== renderToken || !body.isConnected) return;
+    body.textContent = '';
+    // 返回列表挂 Sector Header 右上角（与执行详情页同位），详情正文不再放动作按钮
+    if (body.evaluationsHeaderActions) {
+      body.evaluationsHeaderActions.textContent = '';
+      body.evaluationsHeaderActions.appendChild(
+        actionButton('返回列表', () => navigateToExperiments()));
+    }
+    const content = el('div', '');
+    body.appendChild(content);
+    content.appendChild(el('div', 'loading-state', '实验详情加载中...'));
+    let overview;
+    try {
+      overview = await api.evaluations.getExperiment(experimentId);
+    } catch (err) {
+      if (token !== renderToken || !body.isConnected) return;
+      content.textContent = '';
+      content.appendChild(el('div', 'error-state',
+        err && err.message ? '实验详情加载失败：' + err.message : '实验详情加载失败'));
+      content.appendChild(actionButton('重新加载', () => refresh()));
+      return;
+    }
+    if (token !== renderToken || !body.isConnected) return;
+    content.textContent = '';
+    const kv = el('div', 'policy-list');
+    const experiment = overview.experiment || {};
+    kv.appendChild(kvRow('实验ID', experimentId));
+    kv.appendChild(kvRow('状态', experiment.status));
+    kv.appendChild(kvRow('数据集', experiment.dataset_id + '/' + experiment.dataset_version));
+    kv.appendChild(kvRow('模式', experiment.mode));
+    kv.appendChild(kvRow('创建时间', formatTime(experiment.created_at)));
+    const coverage = overview.coverage || {};
+    kv.appendChild(kvRow('覆盖率（结果数）', coverage.results_total));
+    kv.appendChild(kvRow('其中有值结果', coverage.value_results));
+    kv.appendChild(kvRow('异常/跳过结果', coverage.error_or_skipped_results));
+    if (!coverage.results_total) {
+      content.appendChild(el('div', 'evaluations-hint',
+        '低覆盖：该实验尚无评估结果'));
+    }
+    if (coverage.scan_truncated) {
+      content.appendChild(el('div', 'evaluations-hint',
+        '结果数超出扫描上限（5000），以上覆盖率与分布按已扫描部分聚合，'
+        + '非全量口径'));
+    }
+    const baseline = overview.baseline;
+    kv.appendChild(kvRow('Baseline', baseline && baseline.baseline_id ? baseline.baseline_id : '-'));
+    kv.appendChild(kvRow('Gate 报告引用', overview.gate_report_ref || '-'));
+    content.appendChild(kv);
+
+    const distribution = overview.distribution || {};
+    const distKeys = Object.keys(distribution);
+    if (distKeys.length) {
+      content.appendChild(blockTitle('指标分布'));
+      const distRows = distKeys.map((metric) => {
+        const bucket = distribution[metric] || {};
+        const hasVerdicts = (bucket.passed || 0) + (bucket.failed || 0) > 0;
+        return [
+          metric,
+          bucket.results_total,
+          hasVerdicts ? bucket.passed : null,
+          hasVerdicts ? bucket.failed : null,
+          bucket.numeric_count || null,
+          bucket.numeric_mean,
+          bucket.numeric_min,
+          bucket.numeric_max,
+          bucket.error_or_skipped,
+        ];
+      });
+      content.appendChild(scrollTable(table(
+        ['指标',
+          { label: '结果数', numeric: true },
+          { label: '通过', numeric: true },
+          { label: '质量不通过', numeric: true },
+          { label: '评分数', numeric: true },
+          { label: '均分', numeric: true },
+          { label: '最低分', numeric: true },
+          { label: '最高分', numeric: true },
+          { label: '异常跳过', numeric: true }],
+        distRows)));
+      content.appendChild(el('div', 'evaluations-note',
+        '通过/质量不通过仅统计已有布尔判定；数值评分展示实际分数，未设置通过阈值时不判定通过。'));
+    }
+
+    const deliveryStatus = overview.delivery_status || {};
+    const sinkKeys = Object.keys(deliveryStatus);
+    if (sinkKeys.length) {
+      content.appendChild(blockTitle('投递状态',
+        'Langfuse Score 为不可变历史投影；本地账本为 latest 口径，计数为普通文本而非状态徽章。'));
+      const deliveryRows = sinkKeys.map((sink) => {
+        const bucket = deliveryStatus[sink] || {};
+        const cell = el('div', 'evaluations-delivery-counts');
+        cell.appendChild(el('div', '', 'total: ' + formatNumber(bucket.total)));
+        cell.appendChild(el('div', '', 'verified: ' + formatNumber(bucket.verified || 0)));
+        cell.appendChild(el('div', '', 'pending: ' + formatNumber(bucket.pending || 0)));
+        cell.appendChild(el('div', '', 'dead_letter: ' + formatNumber(bucket.dead_letter || 0)));
+        const linkCell = document.createElement('div');
+        if (sink === 'langfuse' && LANGFUSE_URL) {
+          linkCell.appendChild(externalLink(LANGFUSE_URL, '查看 Langfuse 会话'));
+        }
+        return [sink, cell, linkCell];
+      });
+      content.appendChild(scrollTable(table(['Sink', '状态计数', '链接'], deliveryRows)));
+    } else {
+      content.appendChild(kvRow('投递状态', '暂无投递'));
+    }
+    content.appendChild(el('div', 'evaluations-note',
+      '口径说明：Langfuse Score 为不可变历史投影（重评/人评修订产生新投影，'
+      + '旧值不覆盖）；本地账本 latest 口径以 supersedes 链为准（详情页结果'
+      + '列表为 current 视图）。'));
+    // 详情页不渲染底部操作按钮：评分明细与对比基线入口收敛到实验汇总操作列
   }
 
   async function renderExperiments(body, token) {
@@ -1475,19 +1630,29 @@
       } else {
         const rows = sliced.pageItems.map((item) => {
           const detailBtn = el('div', 'row-actions');
-          detailBtn.appendChild(actionButton('详情', () => openExperimentModal(item.experiment_id)));
-          detailBtn.appendChild(experimentResultsLink(item.experiment_id));
+          if (canNavigateExperiment(item.experiment_id)) {
+            detailBtn.appendChild(actionButton('详情', () => goToExperiment(item.experiment_id)));
+            detailBtn.appendChild(experimentResultsLink(item.experiment_id));
+            // 对比基线入口：列表行直接发起与基线对比（沿用既有对比弹窗）；
+            // 详情页底部不再提供操作按钮，与合法 ID 行守卫保持一致
+            detailBtn.appendChild(actionButton('对比基线', () => openCompareModal(item)));
+          }
           return [
             item.experiment_id,
             item.dataset_id + '/' + item.dataset_version,
             item.mode,
-            statusBadge(item.status),
+            executionTaskCell(item),
+            // experiment.status 创建后不回写（服务端诚实语义，恒为
+            // created）：渲染服务端按账本聚合派生的 display_status
+            // 封闭词表（未执行/执行中/已完成/无结果），缺失回落原始
+            // status
+            statusBadge(item.display_status || item.status),
             formatTime(item.created_at),
             detailBtn,
           ];
         });
         dataBody.appendChild(scrollTable(
-          table(['实验ID', '数据集', '模式', '状态', '创建时间', '操作'], rows)));
+          table(['实验ID', '数据集', '模式', '执行任务', '状态', '创建时间', '操作'], rows)));
       }
       dataBody.appendChild(pagerBar({
         pageIndex: experimentsPageIndex,
@@ -1512,125 +1677,39 @@
   function experimentResultsLink(experimentId) {
     const link = document.createElement('a');
     link.className = 'btn';
-    link.textContent = '查看评分明细';
+    link.textContent = '评分明细';
     link.href = '/evaluations/experiment-results?experiment_id=' + encodeURIComponent(experimentId);
     return link;
   }
 
-  async function openExperimentModal(experimentId) {
-    // Mi-#21：迟到响应防护——离开评估页（tab 切换重置 renderToken）后
-    // 才返回的详情请求不得再打开弹窗
-    const requestToken = renderToken;
-    let overview;
-    try {
-      overview = await api.evaluations.getExperiment(experimentId);
-    } catch (err) {
-      alertMessage('实验详情加载失败：' + (err && err.message ? err.message : ''));
-      return;
-    }
-    if (requestToken !== renderToken) return;
-    const frame = buildFrame('实验详情 ' + experimentId);
-    const form = frame.form;
-    const kv = el('div', 'policy-list');
-    const experiment = overview.experiment || {};
-    kv.appendChild(kvRow('状态', experiment.status));
-    kv.appendChild(kvRow('数据集', experiment.dataset_id + '/' + experiment.dataset_version));
-    kv.appendChild(kvRow('模式', experiment.mode));
-    kv.appendChild(kvRow('创建时间', formatTime(experiment.created_at)));
-    const coverage = overview.coverage || {};
-    kv.appendChild(kvRow('覆盖率（结果数）', coverage.results_total));
-    kv.appendChild(kvRow('其中有值结果', coverage.value_results));
-    kv.appendChild(kvRow('异常/跳过结果', coverage.error_or_skipped_results));
-    // M3b：低覆盖提示（详情口径）；N1：长句提示不用状态徽章
-    if (!coverage.results_total) {
-      form.appendChild(el('div', 'evaluations-hint',
-        '低覆盖：该实验尚无评估结果'));
-    }
-    // Mi-#20：扫描帽截断提示——覆盖率/分布按前 5000 行聚合
-    if (coverage.scan_truncated) {
-      form.appendChild(el('div', 'evaluations-hint',
-        '结果数超出扫描上限（5000），以上覆盖率与分布按已扫描部分聚合，'
-        + '非全量口径'));
-    }
-    const baseline = overview.baseline;
-    kv.appendChild(kvRow('Baseline', baseline ? baseline.baseline_id : '-'));
-    kv.appendChild(kvRow('Gate 报告引用', overview.gate_report_ref || '-'));
-    form.appendChild(kv);
+  // 实验列表行是否可跳详情：非法 ID 连同评分明细链接一起不构造，避免
+  // 链接编码先于点击抛错。守卫集合与消费侧 experimentIdFromPath 保持一致
+  //（非字符串/空白/含斜杠/点段/编码失败），两侧注释互指
+  function canNavigateExperiment(id) {
+    if (typeof id !== 'string' || !id.trim() || id.includes('/')
+      || id === '.' || id === '..') return false;
+    try { encodeURIComponent(id); } catch (_) { return false; }
+    return true;
+  }
 
-    // 分布（按指标聚合）
-    const distribution = overview.distribution || {};
-    const distKeys = Object.keys(distribution);
-    if (distKeys.length) {
-      form.appendChild(blockTitle('指标分布'));
-      const distRows = distKeys.map((metric) => {
-        const bucket = distribution[metric] || {};
-        const hasVerdicts = (bucket.passed || 0) + (bucket.failed || 0) > 0;
-        return [
-          metric,
-          bucket.results_total,
-          hasVerdicts ? bucket.passed : null,
-          hasVerdicts ? bucket.failed : null,
-          bucket.numeric_count || null,
-          bucket.numeric_mean,
-          bucket.numeric_min,
-          bucket.numeric_max,
-          bucket.error_or_skipped,
-        ];
-      });
-      form.appendChild(scrollTable(table(
-        ['指标',
-          { label: '结果数', numeric: true },
-          { label: '通过', numeric: true },
-          { label: '质量不通过', numeric: true },
-          { label: '评分数', numeric: true },
-          { label: '均分', numeric: true },
-          { label: '最低分', numeric: true },
-          { label: '最高分', numeric: true },
-          { label: '异常跳过', numeric: true }],
-        distRows)));
-      form.appendChild(el('div', 'evaluations-note',
-        '通过/质量不通过仅统计已有布尔判定；数值评分展示实际分数，未设置通过阈值时不判定通过。'));
-    }
+  // 实验 ID 来自服务端响应，拼入 URL 前经 canNavigateExperiment 校验，
+  // 守卫不通过返回 false 不跳转；拒绝集合须与 experimentIdFromPath 保持
+  // 一致（消费侧守卫）
+  function goToExperiment(id) {
+    if (!canNavigateExperiment(id)) return false;
+    navigateToPath('/evaluations/experiments/' + encodeURIComponent(id));
+    return true;
+  }
 
-    // 投递状态（按 sink 聚合）+ Langfuse 会话入口
-    const deliveryStatus = overview.delivery_status || {};
-    const sinkKeys = Object.keys(deliveryStatus);
-    if (sinkKeys.length) {
-      form.appendChild(blockTitle('投递状态',
-        'Langfuse Score 为不可变历史投影；本地账本为 latest 口径，计数为普通文本而非状态徽章。'));
-      const deliveryRows = sinkKeys.map((sink) => {
-        const bucket = deliveryStatus[sink] || {};
-        // 去徽章化：四态计数是计量值不是封闭状态，用普通文本行 + tabular-nums
-        const cell = el('div', 'evaluations-delivery-counts');
-        cell.appendChild(el('div', '', 'total: ' + formatNumber(bucket.total)));
-        cell.appendChild(el('div', '', 'verified: ' + formatNumber(bucket.verified || 0)));
-        cell.appendChild(el('div', '', 'pending: ' + formatNumber(bucket.pending || 0)));
-        cell.appendChild(el('div', '', 'dead_letter: ' + formatNumber(bucket.dead_letter || 0)));
-        const linkCell = document.createElement('div');
-        if (sink === 'langfuse' && LANGFUSE_URL) {
-          linkCell.appendChild(externalLink(LANGFUSE_URL, '查看 Langfuse 会话'));
-        }
-        return [sink, cell, linkCell];
-      });
-      form.appendChild(scrollTable(table(['Sink', '状态计数', '链接'], deliveryRows)));
-    } else {
-      form.appendChild(kvRow('投递状态', '暂无投递'));
-    }
-    // M3c：Langfuse 不可变历史 vs 本地 latest 口径区分
-    form.appendChild(el('div', 'evaluations-note',
-      '口径说明：Langfuse Score 为不可变历史投影（重评/人评修订产生新投影，'
-      + '旧值不覆盖）；本地账本 latest 口径以 supersedes 链为准（详情页结果'
-      + '列表为 current 视图）。'));
-
-    const actions = el('div', 'providers-form__actions');
-    actions.appendChild(experimentResultsLink(experimentId));
-    actions.appendChild(actionButton('与基线对比', () => {
-      closeBackdrop(frame.backdrop);
-      return openCompareModal(experiment);
-    }));
-    actions.appendChild(actionButton('关闭', () => closeBackdrop(frame.backdrop)));
-    form.appendChild(actions);
-    mountDetailModal(frame);
+  // 执行任务列（PRD 270102）：execute 模式且存在关联执行时展示执行名称、
+  // 链接执行详情页（URL 直达路由）；replay 或 CLI 直建实验无关联执行时
+  // 统一取值 '-'
+  function executionTaskCell(item) {
+    const execution = item.execution || {};
+    if (item.mode !== 'execute' || !execution.execution_id) return '-';
+    const link = el('a', 'otel-link', execution.name || execution.execution_id);
+    link.href = '/evaluations/executions/' + encodeURIComponent(execution.execution_id);
+    return link;
   }
 
   // ------------------------------------------------------------------
@@ -1673,7 +1752,7 @@
         && item.dataset_id === experiment.dataset_id
         && item.dataset_version === experiment.dataset_version
       ));
-    const frame = buildFrame('与基线对比（候选 ' + experiment.experiment_id + '）');
+    const frame = buildFrame('对比基线（候选 ' + experiment.experiment_id + '）');
     const form = frame.form;
     form.appendChild(el('div', 'evaluations-note',
       '仅同 dataset_id 且同版本的实验可选为基线；服务端将核验数据集 hash'
@@ -1694,7 +1773,12 @@
     errorLine.hidden = true;
     const resultBox = el('div', 'policy-list');
     form.append(errorLine, resultBox);
-    formActions(form, '取消', '开始对比');
+    // 对比基线 modal 不提供取消按钮：关闭走右上角 ×，动作区仅保留提交
+    const actions = el('div', 'providers-form__actions');
+    const submitBtn = el('button', 'btn btn--primary', '开始对比');
+    submitBtn.type = 'submit';
+    actions.appendChild(submitBtn);
+    form.appendChild(actions);
     showBackdrop(frame.backdrop);
     frame.closeBtn.addEventListener('click', () => closeBackdrop(frame.backdrop));
 
@@ -4721,7 +4805,13 @@
     evaluators: { title: '评估器', render: renderEvaluators },
     'judge-model': { title: '模型', render: renderJudgeModel },
     executions: { title: '执行任务', render: renderExecutions },
+    // 任务执行详情：/evaluations/executions/{id} 深链视图，与 executions
+    // 共享左导/顶导子域，经 init 的路径解析分流进入
+    'execution-detail': { title: '任务执行详情', render: renderExecutionDetail },
     experiments: { title: '实验汇总', render: renderExperiments },
+    // 实验详情：/evaluations/experiments/{id} 深链视图，与 experiments
+    // 共享左导/顶导子域，经 init 的路径解析分流进入
+    'experiment-detail': { title: '实验详情', render: renderExperimentDetail },
     'experiment-results': { title: '评分明细', render: renderResults },
     'session-scores': { title: '会话评分', render: renderOnlineScores },
     'run-scores': { title: '运行评分', render: renderOnlineScores, shellTip: resultsShellTip },
@@ -4730,7 +4820,7 @@
     review: { title: '待复核', render: renderReviewQueue },
   };
 
-  async function render(token, view) {
+  async function render(token, view, detailId) {
     const node = root();
     if (!node) return;
     node.textContent = '';
@@ -4767,6 +4857,10 @@
     // 入口路径（首次进入/离开后重进/显式 refresh）统一回第 1 页；
     // 视图内翻页与筛选回调直接调 renderXxx，绕过本重置。
     resetViewPaging(view);
+    if (view === 'execution-detail' || view === 'experiment-detail') {
+      await views[view].render(shellBody, token, detailId);
+      return;
+    }
     await views[view].render(shellBody, token);
   }
 
@@ -4774,10 +4868,58 @@
   // 同视图同 URL 重入可复用 inflight 且不覆盖用户手选；查询串变化或
   // deactivate 清除记录后的重入重新应用 URL。deactivate 保留 currentView。
   let appliedUrlState = null;
+  // 当前详情视图的 ID（执行/实验两种详情共用）：仅用于同 ID 重入比较；空串表示当前不是详情
+  // 视图或路径段无效。A 切 B 即使同为详情视图也须走 deactivate。
+  let currentDetailId = '';
+
+  // 任务执行详情深链：/evaluations/executions/{execution_id} 单段路径参数。
+  // 返回 null 表示路径无详情段（回落列表）；返回空串表示无效段（解码异常、
+  // 空白、含斜杠或与保留段冲突——capabilities 同名 GET 静态端点、
+  // 单点段），详情视图展示路径错误且不发起详情请求。拒绝集合与执行
+  // 控制器 goToExecution 的路径段校验保持一致。
+  function executionIdFromPath() {
+    if (!global.location) return null;
+    const match = String(global.location.pathname || '')
+      .match(/^\/evaluations\/executions\/([^/]+)$/);
+    if (!match) return null;
+    let id;
+    try { id = decodeURIComponent(match[1]); } catch (_) { return ''; }
+    if (!id || !id.trim() || id.indexOf('/') >= 0
+      || id === 'capabilities' || id === '.' || id === '..') return '';
+    return id;
+  }
+
+  // 实验详情深链：/evaluations/experiments/{experiment_id} 单段路径参数。
+  // 返回 null 表示路径无详情段（回落列表）；返回空串表示无效段（解码异常、
+  // 全空白、解码后含斜杠、整段 `.`/`..`——本路径无静态保留段，仅拒绝点段），
+  // 详情视图展示路径错误且不发起详情请求。拒绝集合与列表行 goToExperiment
+  // 保持一致（生成侧守卫，见 experimentResultsLink 附近）。
+  function experimentIdFromPath() {
+    if (!global.location) return null;
+    const match = String(global.location.pathname || '')
+      .match(/^\/evaluations\/experiments\/([^/]+)$/);
+    if (!match) return null;
+    let id;
+    try { id = decodeURIComponent(match[1]); } catch (_) { return ''; }
+    if (!id || !id.trim() || id.indexOf('/') >= 0
+      || id === '.' || id === '..') return '';
+    return id;
+  }
 
   async function init(state) {
     const requestedView = state && state.route && state.route.scope;
-    const view = views[requestedView] ? requestedView : (currentView || 'overview');
+    let view = views[requestedView] ? requestedView : (currentView || 'overview');
+    let detailId = '';
+    if (view === 'executions' || view === 'execution-detail') {
+      const parsed = executionIdFromPath();
+      view = parsed === null ? 'executions' : 'execution-detail';
+      detailId = parsed || '';
+    } else if (view === 'experiments' || view === 'experiment-detail') {
+      // 无 state 的 refresh 回用 experiment-detail 时同样解析当前路径
+      const parsed = experimentIdFromPath();
+      view = parsed === null ? 'experiments' : 'experiment-detail';
+      detailId = parsed || '';
+    }
     const urlSearch = global.location ? String(global.location.search || '') : '';
     // 线上评分视图按 URL 状态去重；其余视图（含 experiment-results）保持
     // 原有同视图 inflight 去重语义
@@ -4785,8 +4927,15 @@
       || view === 'run-scores';
     const sameUrlReentry = !isOnlineScoreView || (!!appliedUrlState
       && appliedUrlState.view === view && appliedUrlState.search === urlSearch);
-    if (inflight && view === currentView && sameUrlReentry) return inflight;
-    if (view !== currentView) deactivate();
+    const isDetailView = view === 'execution-detail' || view === 'experiment-detail';
+    // 仅同一详情 ID 可复用在途渲染；A 切 B 即使 view 相同也须 deactivate。
+    // 路径无效段（detailExecutionId === ''）不进 inflight 复用分支，也不需要
+    // deactivate——前后 id 均为空串，仅带新 token 重渲染同步路径错误 UI
+    if (inflight && view === currentView && sameUrlReentry
+      && (!isDetailView || (detailId !== '' && detailId === currentDetailId))) {
+      return inflight;
+    }
+    if (view !== currentView || (isDetailView && detailId !== currentDetailId)) deactivate();
     if (resultFiltersByView[view]) {
       resultsFilters = resultFiltersByView[view];
       if (view === 'experiment-results') {
@@ -4805,8 +4954,9 @@
       appliedUrlState = { view: view, search: urlSearch };
     }
     currentView = view;
+    currentDetailId = isDetailView ? detailId : '';
     const token = ++renderToken;
-    inflight = render(token, view).finally(() => {
+    inflight = render(token, view, detailId).finally(() => {
       if (token === renderToken) inflight = null;
     });
     return inflight;
@@ -4833,7 +4983,13 @@
     api: api.evaluations, el, actionButton, disabledButton, buildFrame, formActions, mountDetailModal, closeBackdrop,
     filterItem, kvRow, table, scrollTable, formatTime, blockTitle,
     pagerBar, LIST_PAGE_SIZE,
-    isCurrent: token => token === renderToken && isActive(), openExperimentModal,
+    isCurrent: token => token === renderToken && isActive(),
+    compareDatasetVersions,
+    // 详情页/返回列表跳转只在用户动作时取 navigation，缺失时不抛错
+    navigatePath: path => {
+      const nav = namespace.navigation;
+      if (nav && typeof nav.navigatePath === 'function') nav.navigatePath(path);
+    },
   }) : null;
   namespace.evaluations = { init: init, refresh: refresh, activate: init, deactivate: deactivate };
   global.NAGENT = namespace;

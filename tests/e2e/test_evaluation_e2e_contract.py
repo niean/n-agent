@@ -1057,15 +1057,17 @@ class TestLocalChecksRunner:
 
 
 class TestRunShIntegration:
-    def test_all_includes_evaluation_but_excludes_reconciliation(self) -> None:
+    def test_all_excludes_evaluation_and_reconciliation(self) -> None:
+        # 默认 all 只含对话/制品/OTel：评估经 evaluation-e2e 显式执行，
+        # 线上评估对账经 evaluation-reconciliation 或 all-with-evaluation
         content = _read("run.sh")
         all_line = next(
             (line for line in content.splitlines() if "all) CASE_SCRIPTS=" in line),
             "",
         )
         assert re.findall(r"/(\w+\.sh)", all_line) == [
-            "conversations.sh", "artifacts.sh", "otel_e2e.sh", "evaluation_e2e.sh"]
-        assert "evaluation_e2e.sh" in all_line
+            "conversations.sh", "artifacts.sh", "otel_e2e.sh"]
+        assert "evaluation_e2e.sh" not in all_line
         assert "evaluation_reconciliation.sh" not in all_line
 
     def test_all_with_evaluation_includes_both_evaluation_suites(self) -> None:

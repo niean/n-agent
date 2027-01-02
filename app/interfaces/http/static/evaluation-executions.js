@@ -6,12 +6,11 @@
     not_applicable: '无场景资源', released: '活跃资源已释放', retention_registered: '已登记保留',
     release_failed: '释放失败（可恢复）', release_pending: '待释放', releasing: '释放中',
   };
-  const terminal = new Set(['completed', 'failed', 'interrupted']);
 
   function createController(deps) {
     const { api, el, actionButton, disabledButton, buildFrame, formActions, mountDetailModal, closeBackdrop,
-      filterItem, kvRow, table, scrollTable, formatTime, isCurrent, openExperimentModal, blockTitle,
-      pagerBar, LIST_PAGE_SIZE } = deps;
+      filterItem, kvRow, table, scrollTable, formatTime, isCurrent, blockTitle,
+      pagerBar, LIST_PAGE_SIZE, compareDatasetVersions, navigatePath } = deps;
     let frame = null;
     let timer = null;
     let generation = 0;
@@ -52,7 +51,39 @@
         : 'execution-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
     }
 
-    async function openCreate(preselected, token, onCreated) {
+    // 执行 ID 来自服务端响应，拼入 URL 前做路径段校验：空值、含斜杠或与
+    // 详情路由保留段冲突时返回 false，由调用方给出兜底提示而非跳错页。
+    // 拒绝集合须与 evaluation.js executionIdFromPath 保持一致（消费侧守卫）
+    function goToExecution(id) {
+      if (typeof id !== 'string' || !id.trim() || id.includes('/') ||
+          id === 'capabilities' || id === '.' || id === '..') return false;
+      navigatePath('/evaluations/executions/' + encodeURIComponent(id));
+      return true;
+    }
+
+    // 实验 ID 来自服务端响应，拼入 /evaluations/experiments/{id} 深链前做
+    // 路径段校验：空值、含斜杠或点段时不构造按钮，避免编码先于点击抛错。
+    // 拒绝集合须与 evaluation.js experimentIdFromPath 保持一致（消费侧守卫）
+    function canNavigateExperiment(id) {
+      if (typeof id !== 'string' || !id.trim() || id.includes('/')
+          || id === '.' || id === '..') return false;
+      try { encodeURIComponent(id); } catch (_) { return false; }
+      return true;
+    }
+
+    function goToExperiment(id) {
+      if (!canNavigateExperiment(id)) return false;
+      navigatePath('/evaluations/experiments/' + encodeURIComponent(id));
+      return true;
+    }
+
+    // 详情页存活判定：页面无 frame/backdrop，用 body 连接状态替代
+    function detailAlive(token, seq, body) {
+      return isCurrent(token) && generation === seq
+        && body.isConnected;
+    }
+
+    async function openCreate(preselected, token) {
       deactivate();
       const seq = generation;
       let caps, data;
@@ -67,7 +98,18 @@
         return;
       }
       if (!isCurrent(token) || seq !== generation) return;
-      const datasets = (data.items || []).filter(item => item.status === 'valid' && item.target_kind === 'agent_run');
+      const validItems = (data.items || []).filter(item => item.status === 'valid' && item.target_kind === 'agent_run');
+      // 发起实验只允许数据集最新版本：flat items 按 dataset_id 聚合（Map 规避
+      // 原型键冲突），组内用共享自然序比较器取最大版本（防大整数精度丢失）；
+      // 执行任务页与数据集页两个入口共用本表单，口径一致
+      const latestByDataset = new Map();
+      validItems.forEach(item => {
+        const current = latestByDataset.get(item.dataset_id);
+        if (!current || compareDatasetVersions(item.dataset_version, current.dataset_version) > 0) {
+          latestByDataset.set(item.dataset_id, item);
+        }
+      });
+      const datasets = Array.from(latestByDataset.values());
       const definitions = (caps.definitions || []).filter(item => item.executable);
       const own = buildFrame('发起实验');
       const name = document.createElement('input');
@@ -250,9 +292,12 @@
         try {
           const result = await api.createExecution(Object.assign({}, body, { request_key: submittedBody.requestKey }));
           if (!alive(token, seq, own)) return;
-          await openDetail(result.execution_id, token);
-          // 创建成功后刷新执行列表回首页；数据集详情等旧入口不传回调时行为不变
-          if (typeof onCreated === 'function') onCreated();
+          // 创建成功跳转详情页 URL；无法定位时不导航，给出兜底提示
+          if (!result || !goToExecution(result.execution_id)) {
+            error.hidden = false;
+            error.textContent = '实验已启动但未能定位执行详情，请到执行任务列表查看。';
+            return;
+          }
         } catch (failure) {
           if (!alive(token, seq, own)) return;
           error.hidden = false; error.textContent = '提交失败：' + failure.message + '。输入已保留，可重试。';
@@ -283,8 +328,17 @@
         const data = await api.listExecutions(params);
         if (!isCurrent(token) || seq !== listGeneration) return;
         body.textContent = '';
-        const rows = (data.items || []).map(item => [item.name, item.dataset_id + '/' + item.dataset_version,
-          labels[item.phase] || item.phase, formatTime(item.created_at), actionButton('查看执行', () => openDetail(item.execution_id, token))]);
+        // 操作列：执行详情恒有；关联实验存在时追加实验详情按钮（跳实验
+        // 详情深链页），CLI 直建等无 experiment_id 行只保留执行详情。
+        const rows = (data.items || []).map(item => {
+          const ops = el('div', 'row-actions');
+          ops.appendChild(actionButton('执行详情', () => goToExecution(item.execution_id)));
+          if (canNavigateExperiment(item.experiment_id)) {
+            ops.appendChild(actionButton('实验详情', () => goToExperiment(item.experiment_id)));
+          }
+          return [item.name, item.dataset_id + '/' + item.dataset_version,
+            labels[item.phase] || item.phase, formatTime(item.created_at), ops];
+        });
         if (rows.length) body.appendChild(scrollTable(table(['实验名称', '数据集', '执行状态', '创建时间', '操作'], rows)));
         else body.appendChild(el('div', 'empty-state', '暂无执行记录，可通过「发起实验」启动。'));
         // 统一 pagerBar：按钮始终占位、边界禁用、先于空态构建。
@@ -315,19 +369,31 @@
       }
     }
 
-    async function openDetail(executionId, token) {
-      deactivate();
-      const seq = generation;
-      const own = buildFrame('实验执行详情');
+    // 详情页渲染：复用 URL 详情路由的挂载容器；字段口径与原详情弹窗一致，
+    // 非终态按 2 秒单一定时器轮询，终态（含未知 phase）停止
+    async function renderDetailPage(body, executionId, token) {
+      if (!isCurrent(token) || !body.isConnected) return;
+      const seq = ++generation;
+      if (timer !== null) { global.clearTimeout(timer); timer = null; }
+      body.textContent = '';
+      // 返回列表挂 Sector Header 右上角（与发起实验入口同位），详情正文不再放动作按钮
+      if (body.evaluationsHeaderActions) {
+        body.evaluationsHeaderActions.textContent = '';
+        body.evaluationsHeaderActions.appendChild(
+          actionButton('返回列表', () => navigatePath('/evaluations/executions')));
+      }
       const content = el('div', 'policy-list');
-      own.form.appendChild(content);
-      actionsFor(own, '关闭');
-      async function poll(initial) {
-        if (!initial && !alive(token, seq, own)) return;
+      body.appendChild(content);
+      content.appendChild(el('div', 'loading-state', '执行详情加载中...'));
+      async function poll() {
+        if (!detailAlive(token, seq, body)) return;
         try {
           const data = await api.getExecution(executionId);
-          if (!isCurrent(token) || generation !== seq || (!initial && !alive(token, seq, own))) return;
+          if (!detailAlive(token, seq, body)) return;
           content.textContent = '';
+          // 分区渲染：汇总信息 -> 逐用例结果（逐用例小节）-> 比较分组；
+          // 字段口径/显示条件与原平铺版本逐字一致，仅以 blockTitle 划界
+          content.appendChild(blockTitle('汇总信息'));
           content.append(kvRow('执行ID', data.execution_id), kvRow('状态', labels[data.phase] || data.phase));
           content.appendChild(el('div', 'evaluations-note', '执行完成表示流程已结束，不代表回答质量通过。'));
           if (data.error_code) content.appendChild(el('div', 'error-state', data.error_code));
@@ -336,22 +402,27 @@
             kvRow('跳过评分', counts.skipped || 0), kvRow('待评分', counts.pending || 0));
           const report = data.report || {};
           if (report.cleanup_failures) content.appendChild(kvRow('清理失败', report.cleanup_failures));
-          // plan T5：释放/保留账目展示（completed 表示资源已收敛，不是质量通过）
+          // 释放/保留账目展示（completed 表示资源已收敛，不是质量通过）
           if (report.release) {
             content.appendChild(kvRow('资源释放', releaseLabels[report.release.state] || report.release.state));
             if (report.release.retained) content.appendChild(kvRow('保留登记', report.release.retained));
             if (report.release.cleanup_failed) content.appendChild(kvRow('释放失败项', report.release.cleanup_failed));
           }
-          (report.items || []).forEach(item => {
-            content.appendChild(kvRow('用例', item.item_id || item.case_id));
-            content.appendChild(kvRow('执行结果', item.outcome));
-            if (item.failure_reason || item.skip_reason) content.appendChild(kvRow('原因', item.failure_reason || item.skip_reason));
-            if (item.answer) content.appendChild(el('pre', 'evaluations-dataset-content', item.answer));
-            if (item.answer_truncated) content.appendChild(el('div', 'evaluations-note', '回答展示已截断，请查看实验结果。'));
-            if (item.evidence_unavailable) content.appendChild(el('div', 'evaluations-note', '回答证据已不可用。'));
-          });
-          // plan T8：比较分组（scope/profile/fixture/binding 不同不混成
-          // 同一可比总体；派生题单列；不可比原因随分组展示）
+          const items = report.items || [];
+          if (items.length) {
+            content.appendChild(blockTitle('逐用例结果'));
+            items.forEach(item => {
+              const id = item.item_id || item.case_id;
+              content.appendChild(blockTitle(id == null || id === '' ? '用例' : '用例 ' + id));
+              content.appendChild(kvRow('执行结果', item.outcome));
+              if (item.failure_reason || item.skip_reason) content.appendChild(kvRow('原因', item.failure_reason || item.skip_reason));
+              if (item.answer) content.appendChild(el('pre', 'evaluations-dataset-content', item.answer));
+              if (item.answer_truncated) content.appendChild(el('div', 'evaluations-note', '回答展示已截断，请查看实验结果。'));
+              if (item.evidence_unavailable) content.appendChild(el('div', 'evaluations-note', '回答证据已不可用。'));
+            });
+          }
+          // 比较分组（scope/profile/fixture/binding 不同不混成同一可比总体；
+          // 派生题单列；不可比原因随分组展示）——分组渲染与轮询不因缺 items 提前返回
           const groups = data.comparison_groups || {};
           if ((groups.groups || []).length) {
             content.appendChild(blockTitle('比较分组'));
@@ -370,22 +441,28 @@
               content.appendChild(el('div', 'evaluations-note', groups.reasons.join('；') + '。'));
             }
           }
-          if (data.experiment_id) content.appendChild(actionButton('查看实验结果', () => {
-            deactivate(); openExperimentModal(data.experiment_id);
-          }));
-          if (initial) mount(own);
-          if (!terminal.has(data.phase) && alive(token, seq, own)) timer = global.setTimeout(() => poll(false), 2000);
+          // 非终态单一定时器轮询：成功后仅 queued/running/scoring 安排一次，
+          // timer === null 防重叠；终态停止，释放状态不改变终态判定
+          if (['queued', 'running', 'scoring'].includes(data.phase) && timer === null && detailAlive(token, seq, body)) {
+            const handle = global.setTimeout(async () => {
+              if (timer !== handle || !detailAlive(token, seq, body)) return;
+              timer = null;
+              await poll();
+            }, 2000);
+            timer = handle;
+          }
         } catch (error) {
-          if (!isCurrent(token) || generation !== seq) return;
+          if (!detailAlive(token, seq, body)) return;
+          if (timer !== null) { global.clearTimeout(timer); timer = null; }
+          content.textContent = '';
           content.appendChild(el('div', 'error-state', '执行详情加载失败：' + error.message));
-          content.appendChild(actionButton('重新加载', () => openDetail(executionId, token)));
-          if (initial) mount(own);
+          content.appendChild(actionButton('重新加载', () => detailAlive(token, seq, body) && renderDetailPage(body, executionId, token)));
         }
       }
-      await poll(true);
+      await poll();
     }
 
-    return { openCreate, openDetail, renderList, deactivate };
+    return { openCreate, renderList, renderDetailPage, deactivate };
   }
   namespace.evaluationExecutions = { createController };
   global.NAGENT = namespace;

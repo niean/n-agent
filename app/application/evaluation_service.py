@@ -58,6 +58,7 @@ from app.domain.evaluation.errors import (
 )
 from app.domain.evaluation.gate_contract import DEFAULT_SLOT_RERUN_LIMIT
 from app.domain.evaluation.state import APPLICABILITY_CONSUMING_VERSIONS
+from app.domain.evaluation.state import EvaluationJobStatus
 from app.domain.evaluation.weighted_score import KNOWN_SCORE_REVISIONS
 from app.domain.evaluation.models import (
     ANSWER_RELEVANCE_V3_RUBRIC,
@@ -329,6 +330,16 @@ class EvaluationLedgerStore(Protocol):
     ) -> str: ...
 
     async def save_experiment(self, experiment: Mapping[str, Any]) -> str: ...
+
+    async def list_experiments(self, *, limit: int = 100) -> list[
+        Mapping[str, Any]
+    ]: ...
+
+    async def job_status_counts_for_experiments(
+        self, experiment_ids: list[str]
+    ) -> dict[str, dict[str, int]]: ...
+
+    async def count_results_by_experiment(self) -> dict[str, int]: ...
 
     async def record_slot_result(
         self,
@@ -728,6 +739,35 @@ def target_to_mapping(target: EvaluationTarget) -> dict[str, Any]:
 
 def _sha256_hex(content: Any) -> str:
     return hashlib.sha256(canonical_json_bytes(content)).hexdigest()
+
+
+# 实验展示状态封闭词表（实验汇总状态列）：experiment.status 创建后不
+# 回写（T20 诚实语义），展示状态由账本聚合派生，词表此处单源维护
+_EXPERIMENT_DISPLAY_STATUSES = ("未执行", "执行中", "已完成", "无结果")
+
+_TERMINAL_JOB_STATUS_VALUES = frozenset(
+    status.value for status in EvaluationJobStatus if status.is_terminal
+)
+
+
+def _experiment_display_status(
+    row: Mapping[str, Any], job_counts: Mapping[str, int] | None
+) -> str:
+    """按账本聚合派生实验展示状态（封闭词表 _EXPERIMENT_DISPLAY_STATUSES）。
+
+    无作业=未执行；有非终态作业=执行中；全部终态且有 current 结果=
+    已完成；全部终态且无结果=无结果。原始 status 不参与派生。"""
+    counts = dict(job_counts or {})
+    if not counts or sum(counts.values()) == 0:
+        return "未执行"
+    non_terminal = sum(
+        n for s, n in counts.items() if s not in _TERMINAL_JOB_STATUS_VALUES
+    )
+    if non_terminal:
+        return "执行中"
+    if int(row.get("result_count") or 0) > 0:
+        return "已完成"
+    return "无结果"
 
 
 def _utc_now_iso() -> str:
@@ -2339,8 +2379,21 @@ class EvaluationService:
     async def list_experiments(
         self, *, limit: int = 100
     ) -> list[Mapping[str, Any]]:
-        """实验列表（管理面 GET /chat/evaluations/experiments）。"""
-        return await self._store.list_experiments(limit=limit)
+        """实验列表（管理面 GET /chat/evaluations/experiments）。
+
+        行附 result_count（store 聚合）与 display_status（本方法按账本
+        聚合派生的封闭词表）：experiment.status 创建后不回写（T20 诚实
+        语义），展示状态以账本实时聚合为准。"""
+        rows = [
+            dict(row) for row in await self._store.list_experiments(limit=limit)
+        ]
+        ids = [str(row.get("experiment_id") or "") for row in rows]
+        job_counts = await self._store.job_status_counts_for_experiments(ids)
+        for row in rows:
+            row["display_status"] = _experiment_display_status(
+                row, job_counts.get(str(row.get("experiment_id") or ""))
+            )
+        return rows
 
     async def capacity_usage(self) -> dict[str, Any]:
         """容量/积压快照（T21 管理面概览只读聚合；不做准入判定）。

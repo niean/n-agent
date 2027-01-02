@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.application.chat_service import ChatCompletionResult
-from app.application.evaluation_execution import EvaluationExecutionService
+from app.application.evaluation_execution import EvaluationExecutionService, _fingerprint
 from app.application.evaluation_experiment import EvaluationExperimentRunner, ExperimentRootHandle
 from app.application.evaluation_review import EvaluationReviewService
 from app.application.evaluation_service import EvaluationService
@@ -468,3 +468,38 @@ async def test_readiness_self_judge_uses_state_model_not_env(tmp_path):
     # 目标模型 == 供给模型 -> self_judge True（env-only 旧判据会误判 False）
     assert state["judge_model"] == "provider-model-a"
     assert state["self_judge"] is True
+
+
+async def test_find_by_experiment_ids_maps_last_execution(tmp_path):
+    """experiment_id 反查执行行：无命中不出现、多行取创建序最后一行。"""
+    store = SQLiteExecutionStore(str(tmp_path / "exec.db"))
+    base = {"dataset_id": "ds-1", "dataset_version": "v1",
+            "dataset_hash": "a" * 64, "replicates": 1,
+            "evaluator_set": [{"definition_id": "agent.answer_correctness", "definition_version": "v1"}]}
+
+    def store_request(key, name):
+        request = {"request_key": key, "name": name, **base}
+        # store.submit 契约：request_fingerprint/payload 由服务层拼装后传入
+        return {**request, "request_fingerprint": _fingerprint(request), "payload": {"request": request}}
+
+    first = await store.submit(store_request("rk-1", "执行一"), now=1000.0)
+    second = await store.submit(store_request("rk-2", "执行二"), now=2000.0)
+    # update 受租约保护且执行串行：逐个 claim -> 写 experiment_id -> 终态
+    claimed1 = await store.claim(now=1001.0)
+    await store.update(claimed1["execution_id"], claimed1["owner_token"], now=1002.0,
+                       phase="failed", error_code="test", experiment_id="exp-shared")
+    claimed2 = await store.claim(now=1003.0)
+    await store.update(claimed2["execution_id"], claimed2["owner_token"], now=1004.0,
+                       phase="failed", error_code="test", experiment_id="exp-shared")
+
+    mapping = await SQLiteExecutionStore(str(tmp_path / "exec.db")).find_by_experiment_ids(
+        ["exp-shared", "exp-missing"])
+    # store 返回全部命中行（创建序）；同 experiment_id 多行由服务层取末行
+    assert [row["execution_id"] for row in mapping] == [
+        first["execution_id"], second["execution_id"]]
+
+    service = EvaluationExecutionService(
+        store=store, ledger=None, review=None, runner=None,
+        readiness=lambda: None, evidence=None, poll_interval=0.01, scoring_timeout=2)
+    result = await service.map_by_experiment_ids(["exp-shared", "exp-missing"])
+    assert result == {"exp-shared": {"execution_id": second["execution_id"], "name": "执行二"}}

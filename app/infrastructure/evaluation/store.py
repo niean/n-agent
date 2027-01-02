@@ -2955,14 +2955,55 @@ class SQLiteEvaluationStore:
     ) -> list[Mapping[str, Any]]:
         return await asyncio.to_thread(self._list_experiments_sync, limit)
 
-    def _list_experiments_sync(self, limit: int) -> list[Mapping[str, Any]]:
+    def _list_experiments_sync(self, limit: int) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM evaluation_experiments "
                 "ORDER BY created_at DESC, experiment_id LIMIT ?",
                 (limit,),
             ).fetchall()
-        return [_row_to_dict(row) for row in rows]
+        items = [_row_to_dict(row) for row in rows]
+        # experiment.status 创建后不回写（T20 诚实语义）；列表行附
+        # current 视图结果数，供实验汇总状态列派生展示状态（有结果的
+        # 实验不再恒显 created）
+        counts = self._count_results_by_experiment_sync()
+        for item in items:
+            item["result_count"] = int(
+                counts.get(str(item.get("experiment_id") or ""), 0)
+            )
+        return items
+
+    async def job_status_counts_for_experiments(
+        self, experiment_ids: list[str]
+    ) -> dict[str, dict[str, int]]:
+        """批量实验作业状态计数（实验列表 display_status 派生数据源）。
+
+        单次 IN 查询按 (experiment_id, status) 分组；无作业的 id 不出现
+        在返回映射中，由调用方按无作业处理。只读。"""
+        return await asyncio.to_thread(
+            self._job_status_counts_for_experiments_sync, tuple(experiment_ids)
+        )
+
+    def _job_status_counts_for_experiments_sync(
+        self, experiment_ids: tuple[str, ...]
+    ) -> dict[str, dict[str, int]]:
+        if not experiment_ids:
+            return {}
+        placeholders = ",".join("?" * len(experiment_ids))
+        sql = (
+            "SELECT experiment_id, status, COUNT(*) AS count "
+            "FROM evaluation_jobs "
+            f"WHERE experiment_id IN ({placeholders}) "
+            "GROUP BY experiment_id, status"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, experiment_ids).fetchall()
+        out: dict[str, dict[str, int]] = {}
+        for row in rows:
+            out.setdefault(str(row["experiment_id"]), {})[
+                str(row["status"])
+            ] = int(row["count"])
+        return out
 
     # ------------------------------------------------------------------
     # Export audit（T21 审核后导出审计）

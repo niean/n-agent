@@ -787,6 +787,7 @@ def register_evaluation_management_routes(
     evaluation_analytics_service: Any = None,
     judge_supply: Any = None,
     score_service: Any = None,
+    execution_lookup: Any = None,
 ) -> None:
     """注册 T21 管理面端点（组合根在 evaluation 配置服务就绪时调用）。
 
@@ -794,6 +795,10 @@ def register_evaluation_management_routes(
     （T5：接收端点单次严格读的 resolved 快照，返回含 default_provider_id
     /config_version 的全量白名单脱敏字段；路由层不读 env、不触碰凭据。
     未注入时端点返回安全缺省，非空 id 不伪报 missing）。
+
+    ``execution_lookup``：async (experiment_ids) -> Mapping，experiment_id
+    反查执行行 {execution_id, name}（实验汇总执行任务列数据源）；未注入
+    时 execute 模式行的 execution 字段为 None。
 
     错误映射契约：EvaluationValidationError / EvaluationConfigValidationError
     / DatasetManifestError -> 422；EvaluationNotFoundError -> 404；
@@ -932,12 +937,30 @@ def register_evaluation_management_routes(
     @_guarded
     async def get_experiments() -> JSONResponse:
         """实验列表（Mi1：剥离 manifest_json——manifest 正文只在详情
-        接口透出，列表行不携带大正文降低响应体积）。"""
+        接口透出，列表行不携带大正文降低响应体积）。execute 模式行附
+        execution 字段（execution_id/name，按 experiment_id 反查执行行；
+        replay 或无关联执行时为 None）。每行另附 result_count（current
+        视图结果数）与 display_status（服务层按账本聚合派生的封闭词表
+        展示状态：未执行/执行中/已完成/无结果；创建后不回写的
+        experiment.status 仅作回落）。"""
         rows = await evaluation_service.list_experiments()
+        execution_map: dict = {}
+        if execution_lookup is not None:
+            execute_ids = [
+                str(row["experiment_id"])
+                for row in rows
+                if row.get("mode") == "execute" and row.get("experiment_id")
+            ]
+            if execute_ids:
+                execution_map = await execution_lookup(execute_ids) or {}
         items = []
         for row in rows:
             item = dict(row)
             item.pop("manifest_json", None)
+            item["execution"] = (
+                execution_map.get(str(item.get("experiment_id") or ""))
+                if item.get("mode") == "execute" else None
+            )
             items.append(item)
         return _json_ok({"items": items})
 

@@ -20,6 +20,19 @@ def test_execution_ui_reuses_existing_components():
         assert helper in content
 
 
+def test_execution_detail_is_page_not_modal():
+    """执行详情页面化契约：renderDetailPage + navigatePath 跳转，
+    原 openDetail modal 与"查看执行"入口不复存在。"""
+    path = ROOT / "app/interfaces/http/static/evaluation-executions.js"
+    content = path.read_text()
+    assert "renderDetailPage" in content
+    assert "返回列表" in content
+    assert "openDetail" not in content
+    assert "查看执行" not in content
+    assert "navigatePath" in content
+    assert "onCreated" not in content
+
+
 def test_execution_list_follows_workbench_fe_contract():
     """实验页执行记录区块对齐评估工作台 FE 规范：无手动刷新按钮，
     分页复用工作台共享 pagerBar（evaluations-pager + 上一页/下一页），

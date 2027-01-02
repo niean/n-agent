@@ -925,6 +925,82 @@ async def test_experiments_roundtrip(tmp_path):
         await store.get_experiment("missing")
 
 
+async def test_list_experiments_includes_result_count(tmp_path):
+    """实验列表行携带 result_count（current 视图结果数）。
+
+    experiment.status 创建后不回写（T20 诚实语义），实验汇总状态列
+    需要按实际结果数派生展示状态：有结果的行 result_count > 0，
+    无结果行为 0；被取代与 tombstone 结果不计入。"""
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+    base = {
+        "dataset_id": "ds-1",
+        "dataset_version": "v1",
+        "dataset_hash": "a" * 64,
+        "target_config_hash": "b" * 64,
+        "evaluator_set_hash": "c" * 64,
+        "mode": "execute",
+        "status": "created",
+    }
+    await store.save_experiment({**base, "experiment_id": "exp-1"})
+    await store.save_experiment({**base, "experiment_id": "exp-2"})
+    await store.save_job(
+        _job_payload(
+            "smp-1",
+            job_id="job-1",
+            experiment_id="exp-1",
+            idempotency_key="idem-exp-1",
+        )
+    )
+    await store.save_result(_auto_result_payload("job-1"))
+    rows = await store.list_experiments()
+    counts = {row["experiment_id"]: row["result_count"] for row in rows}
+    assert counts["exp-1"] == 1
+    assert counts["exp-2"] == 0
+
+
+async def test_job_status_counts_for_experiments(tmp_path):
+    """批量作业状态计数合同：空入参返回空映射；无作业的实验 id 不
+    出现在返回映射；按 (experiment_id, status) 分组计数。"""
+    store = SQLiteEvaluationStore(str(tmp_path / "evaluations.db"))
+    base = {
+        "dataset_id": "ds-1",
+        "dataset_version": "v1",
+        "dataset_hash": "a" * 64,
+        "target_config_hash": "b" * 64,
+        "evaluator_set_hash": "c" * 64,
+        "mode": "execute",
+        "status": "created",
+    }
+    await store.save_experiment({**base, "experiment_id": "exp-1"})
+    await store.save_experiment({**base, "experiment_id": "exp-2"})
+    await store.save_experiment({**base, "experiment_id": "exp-3"})
+    await store.save_job({
+        "sample_id": "smp-1", "definition_id": "def-x",
+        "definition_version": "v1", "job_id": "job-1a",
+        "experiment_id": "exp-1", "status": "queued",
+    })
+    await store.save_job({
+        "sample_id": "smp-2", "definition_id": "def-x",
+        "definition_version": "v1", "job_id": "job-1b",
+        "experiment_id": "exp-1", "status": "succeeded",
+    })
+    await store.save_job({
+        "sample_id": "smp-3", "definition_id": "def-x",
+        "definition_version": "v1", "job_id": "job-2a",
+        "experiment_id": "exp-2", "status": "error",
+    })
+    # 空入参短路
+    assert await store.job_status_counts_for_experiments([]) == {}
+    counts = await store.job_status_counts_for_experiments(
+        ["exp-1", "exp-2", "exp-3"]
+    )
+    # 同实验多状态按 status 分组计数
+    assert counts["exp-1"] == {"queued": 1, "succeeded": 1}
+    assert counts["exp-2"] == {"error": 1}
+    # 无作业的 experiment_id 不出现在映射
+    assert "exp-3" not in counts
+
+
 async def test_feedback_revision_uniqueness_db_enforced(tmp_path):
     db_path = tmp_path / "evaluations.db"
     store = SQLiteEvaluationStore(str(db_path))

@@ -218,6 +218,73 @@ for (const [view, path, label] of evaluationViews) {
   assert.equal(nav.sidebarLandingPath('evaluations-experiments'), '/evaluations/executions',
     '实验左导入口必须落在顶导首项执行任务');
 }
+// subpaths：/evaluations/executions/{id} 详情深链复用 executions entry
+{
+  const detailRoute = nav.resolveRoute('/evaluations/executions/ex-123');
+  assert.equal(detailRoute.activeTab, 'evaluations-executions');
+  assert.equal(detailRoute.renderTab, 'evaluations');
+  assert.equal(detailRoute.sidebarTab, 'evaluations-experiments');
+  assert.equal(detailRoute.currentSubdomain, 'evaluations-experiments');
+  assert.equal(detailRoute.route.scope, 'executions');
+  const baseRoute = nav.resolveRoute('/evaluations/executions').route;
+  assert.equal(detailRoute.route, baseRoute);
+  assert.deepEqual(JSON.parse(JSON.stringify(baseRoute.paths)), ['/evaluations/executions']);
+  for (const path of ['/evaluations/executions-extra/x', '/evaluations/executions//x', '/evaluations/executions/x/']) {
+    assert.equal(nav.resolveRoute(path).activeTab, 'summary');
+  }
+  // 精确匹配优先（行为不变）
+  assert.equal(nav.resolveRoute('/evaluations/executions').route.scope, 'executions');
+  // 多段后缀不命中，回落默认 summary
+  assert.equal(nav.resolveRoute('/evaluations/executions/a/b').activeTab, 'summary');
+  // 尾斜杠空段不命中
+  assert.equal(nav.resolveRoute('/evaluations/executions/').activeTab, 'summary');
+  // 未声明 subpaths 的 entry 不扩展
+  assert.equal(nav.resolveRoute('/evaluations/datasets/x').activeTab, 'summary');
+  // 非字符串入参防御：subpaths 前缀匹配必须跳过非字符串 pathname，回落既有
+  // 默认分支而非抛错；钉住 location 使默认回落可断言（undefined/null 经
+  // selectedTabFromPath 回落 window.location.pathname）。
+  context.location = { pathname: '/summary', search: '' };
+  assert.equal(nav.resolveRoute(undefined).activeTab, 'summary');
+  assert.equal(nav.resolveRoute(null).activeTab, 'summary');
+}
+// subpaths：/evaluations/experiments/{id} 实验详情深链复用 experiments entry
+{
+  const detailRoute = nav.resolveRoute('/evaluations/experiments/exp-1');
+  assert.equal(detailRoute.activeTab, 'evaluations-experiments');
+  assert.equal(detailRoute.renderTab, 'evaluations');
+  assert.equal(detailRoute.sidebarTab, 'evaluations-experiments');
+  assert.equal(detailRoute.currentSubdomain, 'evaluations-experiments');
+  assert.equal(detailRoute.route.scope, 'experiments');
+  assert.equal(detailRoute.route, nav.resolveRoute('/evaluations/experiments').route,
+    '详情路由复用 entry 本体，不新增 routeConfig 项');
+  // 多段后缀/尾斜杠不命中，回落默认
+  assert.equal(nav.resolveRoute('/evaluations/experiments/a/b').activeTab, 'summary');
+  assert.equal(nav.resolveRoute('/evaluations/experiments/exp-1/').activeTab, 'summary');
+  assert.equal(nav.resolveRoute('/evaluations/experiments/').activeTab, 'summary');
+  // 字面前缀不相邻的静态路由不受影响
+  assert.equal(nav.resolveRoute('/evaluations/experiment-results').route.scope, 'experiment-results');
+}
+// subpaths 路由探针：routeConfig 是 IIFE 内部 const，无法从外部修改，
+// 在独立 vm 中对源码做字符串变换，向 routeConfig 开头注入测试 entry，
+// 验证 subpaths 通用机制（精确优先、前缀命中），生产菜单不加测试项。
+{
+  const probeContext = { Node: Element, document: { getElementById: () => root, createElement: tag => new Element(tag), body }, NAGENT: {} };
+  probeContext.window = probeContext;
+  const source = fs.readFileSync('app/interfaces/http/static/management-navigation.js', 'utf8');
+  const marker = 'const routeConfig = [';
+  assert.ok(source.includes(marker), '探针前置：routeConfig 标记存在');
+  const injected = source.replace(marker, marker
+    + '\n    { paths: [\'/probe\', \'/alias\'], tab: \'probe-alias\', renderTab: \'probe-alias\', sidebarTab: \'probe-alias\', topnavParent: \'probe-alias\', scope: \'probe-alias\', subpaths: true },'
+    + '\n    { paths: [\'/probe/fixed\'], tab: \'probe-fixed\', renderTab: \'probe-fixed\', sidebarTab: \'probe-fixed\', topnavParent: \'probe-fixed\', scope: \'probe-fixed\' },');
+  assert.notEqual(injected, source, '探针前置：源码注入必须生效');
+  vm.runInNewContext(injected, probeContext);
+  const probeNav = probeContext.NAGENT.navigation;
+  assert.equal(probeNav.resolveRoute('/probe').route.scope, 'probe-alias', '探针注入已生效（/probe 精确命中）');
+  // 精确匹配优先：/probe/fixed 返回精确 scope，而非 subpaths 前缀命中
+  assert.equal(probeNav.resolveRoute('/probe/fixed').route.scope, 'probe-fixed', '精确匹配优先于 subpaths 前缀');
+  assert.equal(probeNav.resolveRoute('/alias/x').route.scope, 'probe-alias', '/alias/x 前缀命中 subpaths entry');
+  assert.ok(!nav.tabConfig.some(c => c.tab === 'probe-alias'), '生产菜单不加测试项');
+}
 // review 兼容页：不在左导 children，但 routeConfig 仍可解析 /evaluations/review。
 {
   const route = nav.resolveRoute('/evaluations/review');

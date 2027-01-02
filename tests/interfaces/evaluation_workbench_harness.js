@@ -10,6 +10,10 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 let activeElement = null;
+// Part L 深链场景的连接判定根（T3 同款：沿 parentElement 链到根与
+// connectedBody 比较）。仅在 Part L 与 Part F/G8 实验详情页用例内赋值启用；
+// 其余场景 root 不挂入 connectedBody，isConnected 恒 false，既有断链行为不变。
+let connectedBody = null;
 class Element {
   constructor(tag) {
     this.tag = tag;
@@ -22,8 +26,33 @@ class Element {
       remove: (...names) => {
         this.classAdds = (this.classAdds || []).filter(name => !names.includes(name));
       },
+      // 详情页轮询/弹窗离场判定依赖 toggle（navigation applySidebarExpanded）
+      toggle: (name, force) => {
+        const next = force === undefined ? !this.classList.contains(name) : !!force;
+        if (next) this.classList.add(name); else this.classList.remove(name);
+        return next;
+      },
     };
   }
+  // 连接判定沿 parentElement 链走到根，根为 connectedBody 视为已连接；
+  // 仅 Part L 深链场景启用，模拟页面容器离场（见 connectedBody 声明处注释）
+  get isConnected() {
+    if (!connectedBody) return false;
+    let n = this;
+    while (n.parentElement) n = n.parentElement;
+    return n === connectedBody;
+  }
+  // 表单控件取值：select 未显式赋值时回落首个 option（发起实验弹窗的
+  // 数据集下拉依赖此语义），其余标签回落空串
+  set value(v) { this._value = String(v); }
+  get value() {
+    return this._value
+      || (this.tag === 'select' && this.children.length ? this.children[0].value : '');
+  }
+  // textContent 赋值不清空子节点的 parentElement 反链，与
+  // evaluation_executions_harness.js 的同名义桩（赋值时置 undefined）为
+  // 有意分歧：本文件 A-K 靠 isConnected 恒 false 隔离，Part L 的连接
+  // 判定只依赖 parentElement 链可达 connectedBody，不依赖清空语义
   set textContent(value) { this.text = value; this.children = []; }
   get textContent() { return (this.text || '') + this.children.map(n => n.textContent).join(''); }
   appendChild(node) { this.children.push(node); node.parentElement = this; return node; }
@@ -1177,8 +1206,12 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   // experimentDetail / experimentsList 由各 Part 按场景覆写
   let experimentDetail = null;
   let experimentsList = { items: [], next_cursor: null };
+  // 详情加载失败开关：'ok' 默认返回 experimentDetail；'error' 抛错驱动
+  // Part F 详情页内联错误路径（禁止用 experimentDetail=null 制造 TypeError）
+  let getExperimentBehavior = 'ok';
   api.getExperiment = async id => {
     calls.push(['getExperiment', id]);
+    if (getExperimentBehavior === 'error') throw new Error('experiment down');
     return experimentDetail;
   };
   api.listExperiments = async () => {
@@ -1506,9 +1539,18 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   });
   experimentDetail = experimentDetailFor('exp-1', 'ds-1', 'v1');
   experimentsList = { items: [
-    { experiment_id: 'exp-1', dataset_id: 'ds-1', dataset_version: 'v1', mode: 'replay', status: 'completed', created_at: '' },
+    // display_status：服务端按账本聚合派生的封闭词表展示状态（原始
+    // status 不回写恒 created，前端优先渲染 display_status，缺失回落
+    // 原始 status）
+    { experiment_id: 'exp-1', dataset_id: 'ds-1', dataset_version: 'v1', mode: 'replay', status: 'completed', created_at: '', display_status: '已完成', result_count: 3 },
     { experiment_id: 'exp-2', dataset_id: 'ds-1', dataset_version: 'v1', mode: 'replay', status: 'completed', created_at: '' },
     { experiment_id: 'exp-3', dataset_id: 'ds-2', dataset_version: 'v1', mode: 'replay', status: 'completed', created_at: '' },
+    // 执行任务列（PRD 270102）：execute 模式行附 execution 反查结果；
+    // ds-9 避免进入上方对比基线候选（仅同 ds-1/v1 可选）
+    { experiment_id: 'exp-4', dataset_id: 'ds-9', dataset_version: 'v1', mode: 'execute', status: 'completed', created_at: '',
+      execution: { execution_id: 'exec-9', name: '评估实验 2027-01-02 21:05:44' } },
+    { experiment_id: 'exp-5', dataset_id: 'ds-9', dataset_version: 'v1', mode: 'execute', status: 'created', created_at: '',
+      display_status: '执行中', result_count: 0, execution: null },
   ], next_cursor: null };
   // getExperiment / listExperiments mock 已在 Part E 统一定义（Part E1 与
   // Part F 共同依赖），此处仅覆写返回数据，不重复绑定
@@ -1532,15 +1574,64 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.ok(find(root, node => node.tag === 'a'
     && node.href === '/evaluations/experiment-results?experiment_id=exp-1'),
     '实验汇总提供限定实验的评分明细链接');
-  calls.length = 0;
+  // 执行任务列：execute+有执行 -> 名称链接执行详情页；replay 与 execute
+  // 无关联执行 -> '-'；表头新增执行任务列
+  const experimentHeaders = findAll(root, node => node.tag === 'th').map(node => node.textContent);
+  assert.ok(experimentHeaders.includes('执行任务'), '实验汇总表头含执行任务列');
+  const execTaskLink = find(root, node => node.tag === 'a'
+    && node.href === '/evaluations/executions/exec-9');
+  assert.ok(execTaskLink, 'execute 模式执行任务列链接执行详情页');
+  assert.equal(execTaskLink.textContent, '评估实验 2027-01-02 21:05:44',
+    '执行任务列取值实验名称');
+  const experimentRows = findAll(root, node => node.tag === 'tr'
+    && node.parentElement && node.parentElement.tag === 'tbody');
+  assert.equal(experimentRows.length, 5, '实验汇总渲染全部行');
+  const dashAtExecTask = experimentRows.filter(row => {
+    const cells = row.children.filter(node => node.tag === 'td');
+    return cells.length === 7 && cells[3].textContent === '-';
+  });
+  assert.equal(dashAtExecTask.length, 4,
+    'replay 与无关联执行的行执行任务列取值 -');
+  // 状态列：优先渲染服务端派生的 display_status 封闭词表（已完成/执行中/
+  // 未执行/无结果），缺失回落原始 status；不读 result_count 派生。
+  // 按表格行第 5 列徽章精确断言（文案 + 变体类），避免 root 内其它徽章干扰
+  const statusBadges = experimentRows.map(row => {
+    const cells = row.children.filter(node => node.tag === 'td');
+    return find(cells[4], node => node.tag === 'span'
+      && /(^| )badge( |$)/.test(node.className));
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(statusBadges.map(b => b.textContent))),
+    ['已完成', 'completed', 'completed', 'completed', '执行中'],
+    '状态列按 display_status 渲染，缺失回落原始 status');
+  assert.ok(/badge--success/.test(statusBadges[0].className),
+    'display_status=已完成 行渲染 success 变体徽章');
+  assert.ok(/badge--warning/.test(statusBadges[4].className),
+    'display_status=执行中 行渲染 warning 变体徽章');
+  assert.ok(/badge--warning/.test(statusBadges[1].className),
+    '回落原始 status 的行渲染 warning 变体徽章');
+  // F 段详情页面化用例统一装桩：记录导航、固定 pathname、连接 root；
+  // finally 恢复现场，避免影响后续 Part
+  const savedF = { location: context.location, connected: connectedBody,
+    navigation: context.NAGENT.navigation, list: experimentsList, detail: experimentDetail };
+  const navigations = [];
+  try {
+    context.location = { pathname: '/evaluations/experiments', search: '' };
+    context.NAGENT.navigation = { navigatePath: path => navigations.push(path) };
+
+  const beforeClick = body.children.slice();
+  calls.length = 0; navigations.length = 0;
   await findButton('详情', root).handlers.click();
   await flush();
-  assert.ok(calls.some(c => c[0] === 'getExperiment' && c[1] === 'exp-1'), '详情须调用 getExperiment');
-  assert.ok(find(body, node => node.tag === 'a'
-    && node.href === '/evaluations/experiment-results?experiment_id=exp-1'),
-    '实验详情提供限定实验的评分明细链接');
-  const compareEntry = findButton('与基线对比', body);
-  assert.ok(compareEntry, '实验详情须提供与基线对比入口');
+  assert.deepEqual(JSON.parse(JSON.stringify(navigations)),
+    ['/evaluations/experiments/exp-1'], '行详情按钮跳实验详情页 URL');
+  assert.equal(calls.filter(c => c[0] === 'getExperiment').length, 0,
+    '行点击只导航，不发详情请求');
+  assert.equal(body.children.length, beforeClick.length);
+  assert.ok(beforeClick.every((child, i) => body.children[i] === child));
+
+  // F-C) 对比基线入口（PRD 270102）：实验汇总操作列直接打开既有对比弹窗
+  const compareEntry = findButton('对比基线', root);
+  assert.ok(compareEntry, '实验汇总操作列须提供对比基线入口');
   await compareEntry.handlers.click();
   await flush();
   const compareForm = find(body, node => node.tag === 'form');
@@ -1611,6 +1702,113 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.equal(find(compareForm, node => node.name === 'compare_policy').value,
     '{"schema_version":"1","thresholds":{}}', '422 后策略输入保留');
   find(body, node => node.textContent === '×' && node.handlers.click).handlers.click();
+  await flush();
+  assert.equal(findButton('对比基线', root), compareEntry, '关闭对比后汇总保留对比基线入口');
+  assert.ok(!find(body, node => node === compareForm));
+
+  // F-D) 深链详情页：连接 root 模拟页面容器，pathname 驱动 init 分流；
+  // 详情页不提供底部操作按钮（评分明细/对比基线入口收敛到实验汇总操作列）
+  connectedBody = root;
+  context.location.pathname = '/evaluations/experiments/exp-1';
+  await moduleApi.init(state('experiments'));
+  for (const value of ['实验详情', 'exp-1', 'completed', 'ds-1/v1', 'replay',
+    '2026', 'Baseline：-', 'Gate 报告引用：-', '覆盖率（结果数）：4',
+    '其中有值结果：4', '异常/跳过结果：0', '暂无投递', '口径说明']) {
+    assert.ok(root.textContent.includes(value), value);
+  }
+  assert.ok(!root.textContent.includes('指标分布'));
+  assert.ok(!findButton('关闭', root));
+  await flush();
+  assert.ok(calls.some(c => c[0] === 'getExperiment' && c[1] === 'exp-1'),
+    '详情页调用 getExperiment');
+  assert.ok(findButton('返回列表', root), '详情页提供返回列表');
+  assert.ok(!find(root, node => node.tag === 'a'
+    && node.href === '/evaluations/experiment-results?experiment_id=exp-1'),
+    '实验详情不提供底部评分明细链接');
+  assert.ok(!findButton('对比基线', root), '实验详情不提供对比基线按钮');
+  assert.ok(!findButton('与基线对比', root), '实验详情不保留旧与基线对比按钮');
+  context.location.pathname = '/evaluations/experiments';
+
+  // F-R) 编码往返：非 ASCII/特殊字符 ID 全链路还原
+  const savedList = experimentsList;
+  const savedDetail = experimentDetail;
+  experimentsList = { items: [
+    { experiment_id: '甲?#%2F', dataset_id: 'ds-1', dataset_version: 'v1', mode: 'replay', status: 'completed', created_at: '' },
+  ], next_cursor: null };
+  await moduleApi.refresh(state('experiments'));
+  const encodedId = encodeURIComponent('甲?#%2F');
+  assert.equal(encodedId, '%E7%94%B2%3F%23%252F', '编码锚定');
+  const roundRowBtn = find(root, node => node.tag === 'button'
+    && node.textContent === '详情' && node.handlers.click);
+  assert.ok(roundRowBtn, '特殊字符 ID 行仍提供详情按钮');
+  assert.ok(find(root, node => node.tag === 'a'
+    && node.href === '/evaluations/experiment-results?experiment_id=' + encodedId),
+    '评分明细查询串编码');
+  calls.length = 0; navigations.length = 0;
+  await roundRowBtn.handlers.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(navigations)),
+    ['/evaluations/experiments/' + encodedId], '导航路径编码');
+  experimentDetail = experimentDetailFor('甲?#%2F', 'ds-1', 'v1');
+  context.location.pathname = '/evaluations/experiments/' + encodedId;
+  await moduleApi.refresh(state('experiments'));
+  await flush();
+  assert.ok(calls.some(c => c[0] === 'getExperiment' && c[1] === '甲?#%2F'),
+    'API 入参还原为解码原值');
+  assert.ok(!find(root, node => node.tag === 'a'
+    && node.href === '/evaluations/experiment-results?experiment_id=' + encodedId),
+    '详情页无底部评分明细链接');
+  assert.ok(!findButton('对比基线', root), '详情页无对比基线按钮');
+  experimentsList = savedList;
+  experimentDetail = savedDetail;
+
+  // F-E) 无效路径段：路径错误 UI，零详情请求
+  calls.length = 0;
+  for (const seg of ['%ZZ', '%20', 'a%2Fb', '%2E', '%2E%2E']) {
+    navigations.length = 0;
+    context.location.pathname = '/evaluations/experiments/' + seg;
+    await moduleApi.refresh(state('experiments'));
+    assert.match(root.textContent, /实验详情路径无效/, seg + ' 按无效段处理');
+    assert.equal(calls.filter(c => c[0] === 'getExperiment').length, 0,
+      seg + ' 不发详情请求');
+    await findButton('返回列表', root).handlers.click();
+    assert.deepEqual(navigations, ['/evaluations/experiments']);
+  }
+
+  // F-F) 详情加载失败：内联错误 + 重新加载，无全局 alert
+  const alertCountF = alerts.length;
+  const bodyCountF = body.children.length;
+  getExperimentBehavior = 'error';
+  calls.length = 0;
+  context.location.pathname = '/evaluations/experiments/exp-1';
+  await moduleApi.refresh(state('experiments'));
+  await flush();
+  assert.match(root.textContent, /实验详情加载失败/);
+  assert.match(root.textContent, /experiment down/);
+  assert.ok(find(root, n => hasClassName(n, 'error-state')));
+  assert.ok(findButton('返回列表', root));
+  assert.equal(alerts.length, alertCountF);
+  assert.equal(body.children.length, bodyCountF);
+  const detailCallsF = () => calls.filter(c => c[0] === 'getExperiment').map(c => c[1]);
+  assert.deepEqual(detailCallsF(), ['exp-1']);
+  assert.ok(findButton('重新加载', root), '失败提供重新加载');
+  getExperimentBehavior = 'ok';
+  await findButton('重新加载', root).handlers.click();
+  await flush();
+  assert.ok(findButton('返回列表', root)
+    && !findButton('重新加载', root), '重新加载成功后恢复详情内容');
+  assert.deepEqual(detailCallsF(), ['exp-1', 'exp-1']);
+  assert.doesNotMatch(root.textContent, /experiment down|实验详情加载失败/);
+  assert.ok(!findButton('重新加载', root));
+
+  } finally {
+    connectedBody = savedF.connected;
+    context.location = savedF.location;
+    if (savedF.navigation === undefined) delete context.NAGENT.navigation;
+    else context.NAGENT.navigation = savedF.navigation;
+    experimentsList = savedF.list;
+    experimentDetail = savedF.detail;
+    getExperimentBehavior = 'ok';
+  }
 
   // -------------------------------------------------------------------------
   // Part G：FE 规范共享 helper 行为合同（spec-261112 T1）
@@ -2817,7 +3015,8 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
         experiment_id: 'exp-g8', dataset_id: 'ds-1', dataset_version: 'v1',
         mode: 'replay', status: 'running', created_at: '',
       },
-      coverage: { results_total: 1234, value_results: 1000, error_or_skipped_results: 234 },
+      coverage: { results_total: 1234, value_results: 1000, error_or_skipped_results: 234,
+        scan_truncated: true },
       distribution: {
         'm-1': { results_total: 1234, passed: 1000, failed: 200, error_or_skipped: 34 },
         'numeric-perfect': { results_total: 1, passed: 0, failed: 0, error_or_skipped: 0,
@@ -2827,35 +3026,54 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       },
       delivery_status: {
         langfuse: { total: 1234, verified: 1000, pending: 230, dead_letter: 4 },
+        webhook: { total: 5, verified: 2, pending: 3, dead_letter: 0 },
       },
-      baseline: null, gate_report_ref: null,
+      baseline: { baseline_id: 'base-g8' }, gate_report_ref: 'gate-g8',
     });
-    await moduleApi.refresh(state('experiments'));
-    await findButton('详情', root).handlers.click();
-    await flush();
-    assert.ok(find(body, node => hasClass(node, 'panel-title') && node.textContent === '指标分布'),
-      '指标分布区块使用 titleGroup');
-    assert.ok(find(body, node => hasClass(node, 'panel-title') && node.textContent === '投递状态'),
-      '投递状态区块使用 titleGroup');
-    for (const label of ['结果数', '通过', '质量不通过', '异常跳过']) {
-      const th = findTh(body, label);
-      assert.ok(th && hasClass(th, 'document-table__numeric'), '分布 numeric 列: ' + label);
+    // G8c 详情页化：连接 root + pathname 驱动 init 分流，finally 恢复现场
+    const savedG8c = { location: context.location, connected: connectedBody };
+    try {
+      connectedBody = root;
+      context.location = { pathname: '/evaluations/experiments/exp-g8', search: '' };
+      await moduleApi.init(state('experiments'));
+      assert.ok(find(root, node => hasClass(node, 'panel-title') && node.textContent === '指标分布'),
+        '指标分布区块使用 titleGroup');
+      assert.ok(find(root, node => hasClass(node, 'panel-title') && node.textContent === '投递状态'),
+        '投递状态区块使用 titleGroup');
+      for (const label of ['结果数', '通过', '质量不通过', '异常跳过']) {
+        const th = findTh(root, label);
+        assert.ok(th && hasClass(th, 'document-table__numeric'), '分布 numeric 列: ' + label);
+      }
+      for (const [metric, score] of [['numeric-perfect', '1'], ['numeric-zero', '0']]) {
+        const row = find(root, node => node.tag === 'tr'
+          && node.children.some(child => child.textContent === metric));
+        assert.deepEqual(row.children.map(child => child.textContent),
+          [metric, '1', '-', '-', '1', score, score, score, '0'],
+          '数值评分显示真实分数，布尔通过数为不适用');
+      }
+      assert.match(root.textContent, /Baseline：base-g8/, '详情页保留 Baseline 引用');
+      assert.match(root.textContent, /Gate 报告引用：gate-g8/, '详情页保留 Gate 报告引用');
+      assert.match(root.textContent, /结果数超出扫描上限（5000）/, '扫描帽截断提示');
+      assert.match(root.textContent, /通过\/质量不通过仅统计已有布尔判定/, '评分说明保留');
+      const langfuseRow = find(root, node => node.tag === 'tr'
+        && node.children.some(child => child.textContent === 'langfuse'));
+      assert.ok(langfuseRow
+        && find(langfuseRow, n => n.tag === 'a' && n.textContent === '查看 Langfuse 会话'),
+        'langfuse 行保留配置地址链接');
+      const webhookRow = find(root, node => node.tag === 'tr'
+        && node.children.some(child => child.textContent === 'webhook'));
+      assert.ok(webhookRow && !find(webhookRow, n => n.tag === 'a'),
+        'webhook 行不渲染外链');
+      const deliveryCounts = find(root, node => hasClass(node, 'evaluations-delivery-counts'));
+      assert.ok(deliveryCounts, '投递计数去徽章化容器');
+      assert.ok(!find(deliveryCounts, node => typeof node.className === 'string'
+        && node.className.split(/\s+/).includes('badge')), '投递计数不得使用徽章');
+      assert.match(deliveryCounts.textContent, /1,234/);
+      assert.match(deliveryCounts.textContent, /dead_letter/);
+    } finally {
+      connectedBody = savedG8c.connected;
+      context.location = savedG8c.location;
     }
-    for (const [metric, score] of [['numeric-perfect', '1'], ['numeric-zero', '0']]) {
-      const row = find(body, node => node.tag === 'tr'
-        && node.children.some(child => child.textContent === metric));
-      assert.deepEqual(row.children.map(child => child.textContent),
-        [metric, '1', '-', '-', '1', score, score, score, '0'],
-        '数值评分显示真实分数，布尔通过数为不适用');
-    }
-    const deliveryCounts = find(body, node => hasClass(node, 'evaluations-delivery-counts'));
-    assert.ok(deliveryCounts, '投递计数去徽章化容器');
-    assert.ok(!find(deliveryCounts, node => typeof node.className === 'string'
-      && node.className.split(/\s+/).includes('badge')), '投递计数不得使用徽章');
-    assert.match(deliveryCounts.textContent, /1,234/);
-    assert.match(deliveryCounts.textContent, /dead_letter/);
-    const detailClose = find(body, node => hasClass(node, 'modal-close') && node.handlers.click);
-    if (detailClose) await detailClose.handlers.click();
 
     // G8c-2) openResultModal：尝试列 numeric，0 与 null 分别落 0 与 -
     api.listResults = async () => ({
@@ -3454,12 +3672,20 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       coverage: { results_total: 0, value_results: 0, error_or_skipped_results: 0 },
       distribution: {}, delivery_status: {}, baseline: null, gate_report_ref: null,
     });
-    await moduleApi.refresh(state('experiments'));
-    await findButton('详情', root).handlers.click();
-    await flush();
-    await findButton('与基线对比', body).handlers.click();
-    await flush();
-    const g8CompareForm = find(body, node => node.tag === 'form');
+    // G8d 详情页化：连接 root + pathname 驱动 init 分流；对比基线入口在
+    // 实验汇总操作列，详情页仅保留低覆盖断言，finally 恢复现场
+    const savedG8d = { location: context.location, connected: connectedBody };
+    try {
+      connectedBody = root;
+      context.location = { pathname: '/evaluations/experiments/exp-g8', search: '' };
+      await moduleApi.init(state('experiments'));
+      assert.match(root.textContent, /低覆盖：该实验尚无评估结果/, '零结果低覆盖提示');
+      assert.ok(!findButton('与基线对比', root), '详情页无与基线对比按钮');
+      context.location = { pathname: '/evaluations/experiments', search: '' };
+      await moduleApi.refresh(state('experiments'));
+      await findButton('对比基线', root).handlers.click();
+      await flush();
+      const g8CompareForm = find(body, node => node.tag === 'form');
     api.compareExperiments = async () => ({
       evidence_basis: 'ledger_reconstruction', denominator_basis: 'observed',
       candidate: { experiment_id: 'exp-g8' }, baseline: { experiment_id: 'exp-base' },
@@ -3490,6 +3716,11 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
     const dashCount = compareTds.filter(text => text === '-').length;
     assert.ok(dashCount >= 3, 'null 数值回落 -（macro_value/diff/ci）');
     assert.ok(compareTds.includes('1,000'), '配对样本千分位');
+    find(body, node => node.textContent === '×' && node.handlers.click).handlers.click();
+    } finally {
+      connectedBody = savedG8d.connected;
+      context.location = savedG8d.location;
+    }
   } finally {
     Object.assign(api, g8Saved);
   }
@@ -4160,8 +4391,9 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
       api.listDatasets = realApis.listDatasets;
 
       // H8) 实验子域拆分为双顶导入口（plan-261115 T2 S5）：
-      //     executions 视图承载执行任务（发起实验 + 执行表 cursor pager），
-      //     experiments 视图只保留实验结果表，不再内嵌执行区块与发起入口。
+      //     executions 视图承载执行任务（执行表 cursor pager；发起实验入口
+      //     仅保留数据集页），experiments 视图只保留实验结果表，不再内嵌
+      //     执行区块与发起入口。
       execParamsHistory.length = 0;
       calls.length = 0;
       execListPage = {
@@ -4178,8 +4410,9 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
         '执行任务视图不得请求实验结果列表');
       const headerActions = find(root, node => node.className === 'panel-actions');
       assert.ok(headerActions, '面板提供 Sector Header 操作区');
-      const createBtn = find(headerActions, node => node.tag === 'button' && node.textContent === '发起实验');
-      assert.ok(createBtn, '发起实验入口位于 Sector Header 右上角');
+      assert.equal(find(headerActions, node => node.tag === 'button'
+        && node.textContent === '发起实验'), undefined,
+        '执行任务视图 Header 不再提供发起实验入口（仅保留数据集页）');
       const execBlock = find(root, node => node.className === 'evaluations-block-title'
         && node.textContent === '实验执行');
       assert.equal(execBlock, undefined, '执行任务视图不再渲染实验执行区块标题行');
@@ -6683,6 +6916,1095 @@ for (const method of ['listEvaluators', 'getEvaluator', 'createEvaluator', 'setE
   assert.equal(configSaveCalls.length, 0, '非法形状不触发保存');
   kCloseModal();
   api.getConfig = realKGetConfig;
+
+  // -------------------------------------------------------------------------
+  // Part L（plan-261213 T4）：evaluation.js execution-detail 视图分流。
+  // L0 主上下文深链冒烟：/evaluations/executions/{id} 渲染详情页而非列表。
+  // L1 status 门禁（失败重试取原 ID/禁用提示/无控制器提示/无 ID 回列表）。
+  // L2 路径解析合同（无效段零请求+返回列表；创建/行按钮同一编码路径；
+  //    search/hash 下工作台收到解码原值；management-api 请求路径合同）。
+  // L3 并发与轮询竞态（同 ID 重入去重/A 迟到成功或失败不污染 B/弹窗离场
+  //    取消旧定时器/实验弹窗关闭后详情继续更新）。
+  // L4 导航 + app.js 三链路（首次 init/请求未决 activate/完成后 refresh）。
+  // L5 发起实验数据集行入口：失败重试与 request_key、成功
+  //    push 一次且挂起详情 GET 时创建弹窗已移除、翻页详情与历史往返。
+  // L6 详情 URL 冷启动（正常/404）无补造历史 + 返回列表单次无 cursor 首页。
+  // 独立场景使用新 vm（T3 断链：isConnected 根比较 body、schedule/
+  // cancelTimer 句柄计时桩、点击时读 navigation），每组结束 deactivate、
+  // 清空计时器并还原桩。点击/导航不返回 Promise 时用 setImmediate 轮询，
+  // 限定轮次超时报错，不等待故意挂起的 GET。
+  // -------------------------------------------------------------------------
+  const waitForL = async (predicate, label) => {
+    for (let i = 0; i < 100; i++) {
+      const hit = predicate();
+      if (hit) return hit;
+      await flush();
+    }
+    throw new Error('Part L 轮询超时: ' + label);
+  };
+
+  // 执行详情独立 vm 工厂：真实 evaluation-executions.js -> evaluation.js
+  // 装载顺序；api 实现统一记录调用序（对象参数 JSON 归一到宿主 realm）；
+  // navigation 桩记录 navigatePath（断链：返回按钮点击时才读取）。
+  const makeExecDetailVm = (scenario) => {
+    const sc = scenario || {};
+    const lRoot = new Element();
+    const lBody = new Element();
+    const lTimers = [];
+    let lTimerId = 0;
+    const schedule = (fn, ms) => {
+      const handle = ++lTimerId;
+      lTimers.push(Object.assign(fn, { handle }));
+      return handle;
+    };
+    const cancelTimer = handle => {
+      const index = lTimers.findIndex(fn => fn.handle === handle);
+      if (index >= 0) lTimers.splice(index, 1);
+    };
+    const lCalls = [];
+    const navigations = [];
+    const lLocation = { pathname: sc.pathname || '/evaluations/executions', search: '', hash: '' };
+    const impls = Object.assign({
+      status: () => ({ enabled: true }),
+      getExecution: id => ({ execution_id: id, phase: 'completed' }),
+      listExecutions: () => ({ items: [], next_cursor: null }),
+      listDatasets: () => ({ items: [] }),
+      getDataset: (id, version) => ({ dataset_id: id, dataset_version: version, cases: [] }),
+      getExecutionCapabilities: () => ({ ready: true, judge_ready: true, self_judge: true,
+        judge_model: 'current-model',
+        definitions: [{ definition_id: 'agent.answer_correctness', definition_version: 'v2',
+          metric_name: 'agent.answer_correctness', judge_model: 'current-model', executable: true }] }),
+      preflightExecution: () => ({ runnable: true, blocked: [], selected_case_ids: ['c-1'],
+        item_count: 1, judge_calls: 1 }),
+      createExecution: () => ({ execution_id: 'ex-created', phase: 'queued' }),
+    }, sc.api || {});
+    const lApi = {};
+    Object.keys(impls).forEach((key) => {
+      lApi[key] = (...args) => {
+        lCalls.push([key, ...args.map(a => (a && typeof a === 'object')
+          ? JSON.parse(JSON.stringify(a)) : a)]);
+        return impls[key](...args);
+      };
+    });
+    const lContext = {
+      Node: Element,
+      document: {
+        getElementById: () => lRoot,
+        createElement: tag => new Element(tag),
+        createTextNode: text => ({ textContent: String(text), children: [] }),
+        body: lBody,
+      },
+      location: lLocation,
+      setTimeout: schedule,
+      clearTimeout: cancelTimer,
+      NAGENT: {
+        api: { evaluations: lApi },
+        navigation: sc.navigation || { navigatePath: path => { navigations.push(path); } },
+      },
+    };
+    lContext.window = lContext;
+    // noNavigation 场景删除导航桩：实验详情入口在无 navigation 时不得抛错
+    //（navigateToPath/goToExperiment 延迟读取守卫；传 null 会回落到桩，故删除）
+    if (sc.noNavigation) delete lContext.NAGENT.navigation;
+    // 执行控制器在 evaluation.js 模块加载时即 createController，须先加载；
+    // noExecutions 场景省略控制器装载，验证控制器缺失时的显式不可用文案
+    if (!sc.noExecutions) {
+      vm.runInNewContext(
+        fs.readFileSync('app/interfaces/http/static/evaluation-executions.js', 'utf8'), lContext);
+    }
+    vm.runInNewContext(
+      fs.readFileSync('app/interfaces/http/static/evaluation.js', 'utf8'), lContext);
+    return {
+      root: lRoot, body: lBody, calls: lCalls, navigations: navigations, timers: lTimers,
+      location: lLocation, api: lApi, module: lContext.NAGENT.evaluations,
+      state: view => ({ activeTab: 'evaluations-' + view, route: { scope: view } }),
+    };
+  };
+
+  // 导航 + app.js 全链路 vm 工厂：management-navigation.js -> 执行控制器 ->
+  // evaluation.js -> app.js；readyState complete 让 start 自动运行一次。
+  // 提供可变 location/history 桩（pushState 同步 URL 与栈指针并截断前进
+  // 分支；后退/前进仅移动指针、同步 location 并派发真实 popstate 监听器）。
+  const makeNavEnv = (startPath, apiOverrides) => {
+    const envRoot = new Element();
+    const envBody = new Element();
+    const envTimers = [];
+    let envTimerId = 0;
+    const schedule = (fn, ms) => {
+      const handle = ++envTimerId;
+      envTimers.push(Object.assign(fn, { handle }));
+      return handle;
+    };
+    const cancelTimer = handle => {
+      const index = envTimers.findIndex(fn => fn.handle === handle);
+      if (index >= 0) envTimers.splice(index, 1);
+    };
+    const envCalls = [];
+    const pushCount = { value: 0 };
+    const entries = [startPath];
+    let stackIndex = 0;
+    const listeners = {};
+    const addListener = (name, fn) => {
+      (listeners[name] = listeners[name] || []).push(fn);
+    };
+    const ORIGIN = 'http://nagent.local';
+    const location = {
+      pathname: startPath, search: '', hash: '',
+      get href() { return ORIGIN + this.pathname + this.search + this.hash; },
+      get protocol() { return 'http:'; },
+      get host() { return 'nagent.local'; },
+    };
+    const syncLocation = (url) => {
+      const target = new URL(url, ORIGIN + '/');
+      location.pathname = target.pathname;
+      location.search = target.search;
+      location.hash = target.hash;
+    };
+    const history = {
+      get length() { return entries.length; },
+      pushState(_state, _title, url) {
+        entries.length = stackIndex + 1;
+        entries.push(url);
+        stackIndex = entries.length - 1;
+        syncLocation(url);
+        pushCount.value += 1;
+      },
+      back() {
+        if (stackIndex <= 0) return;
+        stackIndex -= 1;
+        syncLocation(entries[stackIndex]);
+        (listeners.popstate || []).slice().forEach(fn => fn());
+      },
+      forward() {
+        if (stackIndex >= entries.length - 1) return;
+        stackIndex += 1;
+        syncLocation(entries[stackIndex]);
+        (listeners.popstate || []).slice().forEach(fn => fn());
+      },
+    };
+    const topnavRenders = [];
+    const impls = Object.assign({
+      status: () => ({ enabled: true }),
+      getExecution: id => ({ execution_id: id, phase: 'completed' }),
+      listExecutions: () => ({ items: [], next_cursor: null }),
+      listDatasets: () => ({ items: [] }),
+      getDataset: (id, version) => ({ dataset_id: id, dataset_version: version, cases: [] }),
+      getExecutionCapabilities: () => ({ ready: true, judge_ready: true, self_judge: true,
+        judge_model: 'current-model',
+        definitions: [{ definition_id: 'agent.answer_correctness', definition_version: 'v2',
+          metric_name: 'agent.answer_correctness', judge_model: 'current-model', executable: true }] }),
+      preflightExecution: () => ({ runnable: true, blocked: [], selected_case_ids: ['c-1'],
+        item_count: 1, judge_calls: 1 }),
+      createExecution: () => ({ execution_id: 'ex-nav', phase: 'queued' }),
+    }, apiOverrides || {});
+    const envApi = {};
+    Object.keys(impls).forEach((key) => {
+      envApi[key] = (...args) => {
+        envCalls.push([key, ...args.map(a => (a && typeof a === 'object')
+          ? JSON.parse(JSON.stringify(a)) : a)]);
+        return impls[key](...args);
+      };
+    });
+    const envContext = {
+      Node: Element,
+      URL,
+      URLSearchParams,
+      location,
+      history,
+      setTimeout: schedule,
+      clearTimeout: cancelTimer,
+      localStorage: { getItem: () => null, setItem: () => {} },
+      document: {
+        readyState: 'complete',
+        getElementById: id => (id === 'tab-evaluations')
+          ? envRoot
+          : (id === 'topnav-mount' ? new Element('div') : null),
+        createElement: tag => new Element(tag),
+        createTextNode: text => ({ textContent: String(text), children: [] }),
+        body: envBody,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: addListener,
+      },
+      addEventListener: addListener,
+      NAGENT: {
+        api: { evaluations: envApi },
+        topnav: {
+          render: (mount, options) => topnavRenders.push({
+            activeTab: options.activeTab,
+            items: JSON.parse(JSON.stringify(options.items)),
+          }),
+          destroy: () => {},
+        },
+      },
+    };
+    envContext.window = envContext;
+    connectedBody = envBody;
+    envBody.appendChild(envRoot);
+    vm.runInNewContext(
+      fs.readFileSync('app/interfaces/http/static/management-navigation.js', 'utf8'), envContext);
+    vm.runInNewContext(
+      fs.readFileSync('app/interfaces/http/static/evaluation-executions.js', 'utf8'), envContext);
+    vm.runInNewContext(
+      fs.readFileSync('app/interfaces/http/static/evaluation.js', 'utf8'), envContext);
+    vm.runInNewContext(
+      fs.readFileSync('app/interfaces/http/static/app.js', 'utf8'), envContext);
+    return {
+      root: envRoot, body: envBody, calls: envCalls, timers: envTimers,
+      location, history, pushCount, entries, topnav: topnavRenders,
+      nav: envContext.NAGENT.navigation, module: envContext.NAGENT.evaluations,
+    };
+  };
+
+  // T3-N) 实验详情独立 vm 边界与并发（spec-270102）。
+  // N1 无 navigation/无执行控制器；N2 列表非法 ID 行渲染与编码路径；
+  // N3 status 门禁与空消息错误；N4 同 ID 重入去重与 A/B 竞态；
+  // N5 返回列表后迟到响应不改写；N6 断开连接守卫。
+  {
+    const savedT3 = { connected: connectedBody };
+    try {
+      // N1) noNavigation + noExecutions：行点击/返回点击不抛错不发请求
+      {
+        const v1 = makeExecDetailVm({
+          pathname: '/evaluations/experiments',
+          noNavigation: true, noExecutions: true,
+          api: {
+            listExperiments: () => ({ items: [experimentDetailFor('exp-1', 'ds', 'v1').experiment], next_cursor: null }),
+            getExperiment: id => experimentDetailFor(id, 'ds', 'v1'),
+          },
+        });
+        connectedBody = v1.body;
+        v1.body.appendChild(v1.root);
+        try {
+          await v1.module.activate(v1.state('experiments'));
+          const rowBtn = find(v1.root, n => n.tag === 'button' && n.textContent === '详情' && n.handlers.click);
+          assert.ok(rowBtn, 'N1 列表行提供详情按钮');
+          rowBtn.handlers.click();
+          await flush();
+          assert.ok(!v1.calls.some(c => c[0] === 'getExperiment'), 'N1 行点击不发详情请求');
+          v1.location.pathname = '/evaluations/experiments/exp-1';
+          await v1.module.activate(v1.state('experiments'));
+          assert.ok(v1.root.textContent.includes('实验详情'), 'N1 详情正文渲染');
+          const backBtn = find(v1.root, n => n.tag === 'button' && n.textContent === '返回列表' && n.handlers.click);
+          assert.ok(backBtn, 'N1 详情页返回按钮');
+          backBtn.handlers.click();
+          await flush();
+          v1.location.pathname = '/evaluations/experiments/%2E';
+          await v1.module.activate(v1.state('experiments'));
+          assert.match(v1.root.textContent, /实验详情路径无效/, 'N1 无效段路径错误');
+          find(v1.root, n => n.tag === 'button' && n.textContent === '返回列表' && n.handlers.click).handlers.click();
+          await flush();
+          assert.ok(!v1.calls.some(c => c[0] === 'getExecution'), 'N1 不触碰执行接口');
+          assert.equal(v1.timers.length, 0, 'N1 无计时器');
+        } finally {
+          v1.module.deactivate();
+        }
+      }
+
+      // N2) 列表混入非法 ID：仅合法 ID 行提供入口；capabilities 与带空格 ID
+      // 按普通 ID 编码导航并还原解码原值
+      {
+        const rowOf = id => ({ experiment_id: id, dataset_id: 'ds', dataset_version: 'v1', mode: 'replay', status: 'completed', created_at: '' });
+        const v2 = makeExecDetailVm({
+          pathname: '/evaluations/experiments',
+          api: {
+            listExperiments: () => ({ items: [
+              rowOf(null), rowOf(42), rowOf('   '), rowOf('a/b'), rowOf('.'),
+              rowOf('..'), rowOf('\uD800'), rowOf('exp-ok'), rowOf(' pad '),
+            ], next_cursor: null }),
+            getExperiment: id => experimentDetailFor(id, 'ds', 'v1'),
+          },
+        });
+        connectedBody = v2.body;
+        v2.body.appendChild(v2.root);
+        try {
+          await v2.module.activate(v2.state('experiments'));
+          const detailButtons = findAll(v2.root, n => n.tag === 'button' && n.textContent === '详情' && n.handlers.click);
+          assert.equal(detailButtons.length, 2, 'N2 仅合法 ID 行提供详情按钮');
+          const resultLinks = findAll(v2.root, n => n.tag === 'a'
+            && typeof n.href === 'string'
+            && n.href.indexOf('/evaluations/experiment-results?experiment_id=') === 0);
+          assert.equal(resultLinks.length, 2, 'N2 仅合法 ID 行提供评分明细链接');
+          assert.ok(v2.root.textContent.includes('pad'), 'N2 非法 ID 行文本仍渲染');
+          assert.ok(!v2.root.textContent.includes('undefined'), 'N2 无 undefined 文本');
+          assert.equal(v2.calls.filter(c => c[0] === 'getExperiment').length, 0, 'N2 列表零详情请求');
+          // 带首尾空格 ID：编码导航 -> 解码原值入参
+          const padBtn = findAll(v2.root, n => n.tag === 'button' && n.textContent === '详情' && n.handlers.click)
+            .at(-1);
+          padBtn.handlers.click();
+          assert.deepEqual(v2.navigations, ['/evaluations/experiments/%20pad%20'], 'N2 空格 ID 编码导航');
+          v2.location.pathname = '/evaluations/experiments/%20pad%20';
+          await v2.module.activate(v2.state('experiments'));
+          await flush();
+          assert.ok(v2.calls.some(c => c[0] === 'getExperiment' && c[1] === ' pad '), 'N2 解码入参原值');
+          // capabilities 同名段无保留拒绝：按普通 ID 导航与查询
+          v2.navigations.length = 0;
+          v2.location.pathname = '/evaluations/experiments';
+          await v2.module.refresh(v2.state('experiments'));
+          const capsRow = findAll(v2.root, n => n.tag === 'button' && n.textContent === '详情' && n.handlers.click);
+          assert.equal(capsRow.length, 2, 'N2 capabilities 不在列表场景先复位');
+        } finally {
+          v2.module.deactivate();
+        }
+        // capabilities 深链：直接以该段激活详情
+        {
+          v2.location.pathname = '/evaluations/experiments/capabilities';
+          connectedBody = v2.body;
+          await v2.module.activate(v2.state('experiments'));
+          await flush();
+          assert.ok(v2.calls.some(c => c[0] === 'getExperiment' && c[1] === 'capabilities'),
+            'N2 capabilities 按普通 ID 查询');
+          assert.ok(v2.root.textContent.includes('capabilities'), 'N2 capabilities 正文渲染');
+          v2.module.deactivate();
+        }
+      }
+
+      // N3) status 失败/禁用门禁与空消息错误
+      {
+        let statusMode = 'error';
+        const v3 = makeExecDetailVm({
+          pathname: '/evaluations/experiments/exp-1',
+          api: {
+            status: () => {
+              if (statusMode === 'error') throw new Error('status down');
+              return { enabled: statusMode !== 'disabled' };
+            },
+            listExperiments: () => ({ items: [], next_cursor: null }),
+            getExperiment: () => { throw new Error(''); },
+          },
+        });
+        connectedBody = v3.body;
+        v3.body.appendChild(v3.root);
+        try {
+          await v3.module.activate(v3.state('experiments'));
+          assert.match(v3.root.textContent, /评估状态加载失败/, 'N3 status 失败提示');
+          const retryBtn = find(v3.root, n => n.tag === 'button' && n.textContent === '重试' && n.handlers.click);
+          assert.ok(retryBtn, 'N3 重试按钮');
+          assert.ok(!v3.calls.some(c => c[0] === 'getExperiment'), 'N3 status 失败零详情请求');
+          statusMode = 'disabled';
+          await retryBtn.handlers.click();
+          await waitForL(() => v3.root.textContent.includes('评估功能未启用'), 'N3 禁用提示');
+          assert.ok(!v3.calls.some(c => c[0] === 'getExperiment'), 'N3 禁用零详情请求');
+          statusMode = 'ok';
+          await v3.module.activate(v3.state('experiments'));
+          await waitForL(() => v3.root.textContent.includes('实验详情加载失败'), 'N3 详情失败提示');
+          const errNode = find(v3.root, n => typeof n.className === 'string'
+            && n.className === 'error-state');
+          assert.equal(errNode.textContent, '实验详情加载失败', 'N3 空消息回落固定文案');
+          assert.equal(v3.timers.length, 0, 'N3 无计时器');
+        } finally {
+          v3.module.deactivate();
+        }
+      }
+
+      // N4) 同 ID 重入去重 + A/B 竞态（可控 Promise；成功与失败两形态）
+      const raceScenario = async (lateOutcome) => {
+        const pending = [];
+        const v4 = makeExecDetailVm({
+          pathname: '/evaluations/experiments/exp-A',
+          api: {
+            listExperiments: () => ({ items: [], next_cursor: null }),
+            getExperiment: id => new Promise((resolve, reject) => {
+              pending.push({ id, resolve, reject });
+            }),
+          },
+        });
+        connectedBody = v4.body;
+        v4.body.appendChild(v4.root);
+        try {
+          const first = v4.module.activate(v4.state('experiments'));
+          await waitForL(() => pending.length === 1 && pending[0].id === 'exp-A', 'N4 A 入队');
+          assert.ok(v4.root.textContent.includes('实验详情加载中'), 'N4 挂起时加载提示');
+          assert.ok(find(v4.root, n => n.tag === 'button' && n.textContent === '返回列表' && n.handlers.click),
+            'N4 挂起时返回按钮');
+          const second = v4.module.activate(v4.state('experiments'));
+          await flush();
+          assert.equal(pending.length, 1, 'N4 同 ID 重入只查一次');
+          v4.location.pathname = '/evaluations/experiments/exp-B';
+          const third = v4.module.activate(v4.state('experiments'));
+          await waitForL(() => pending.length === 2 && pending[1].id === 'exp-B', 'N4 B 入队');
+          pending[1].resolve(experimentDetailFor('exp-B', 'ds-B', 'v9'));
+          await third;
+          assert.ok(v4.root.textContent.includes('ds-B/v9'), 'N4 B 渲染');
+          if (lateOutcome === 'resolve') pending[0].resolve(experimentDetailFor('exp-A', 'ds-A', 'v1'));
+          else pending[0].reject(new Error('late fail'));
+          try { await first; } catch (_) {}
+          await flush();
+          assert.ok(v4.root.textContent.includes('ds-B/v9'), 'N4 A 迟到' + lateOutcome + '不改写 B');
+          assert.ok(!v4.root.textContent.includes('实验详情加载失败'), 'N4 A 迟到失败不误报');
+          assert.deepEqual(v4.calls.filter(c => c[0] === 'getExperiment').map(c => c[1]),
+            ['exp-A', 'exp-B'], 'N4 请求序列 A,B 不变');
+          assert.equal(v4.timers.length, 0, 'N4 无计时器');
+          assert.equal(find(v4.body, n => typeof n.className === 'string'
+            && String(n.className).includes('modal-backdrop')), undefined, 'N4 无弹窗');
+        } finally {
+          v4.module.deactivate();
+        }
+      };
+      await raceScenario('resolve');
+      await raceScenario('reject');
+
+      // N5) 返回列表（无 state refresh 回落）后迟到响应不改写列表与弹窗区
+      {
+        const pending5 = [];
+        const v5 = makeExecDetailVm({
+          pathname: '/evaluations/experiments/exp-A',
+          api: {
+            listExperiments: () => ({ items: [experimentDetailFor('exp-9', 'ds', 'v1').experiment], next_cursor: null }),
+            getExperiment: id => new Promise((resolve, reject) => {
+              pending5.push({ id, resolve, reject });
+            }),
+          },
+        });
+        connectedBody = v5.body;
+        v5.body.appendChild(v5.root);
+        try {
+          const first5 = v5.module.activate(v5.state('experiments'));
+          await waitForL(() => pending5.length === 1, 'N5 A 入队');
+          assert.ok(find(v5.root, n => typeof n.className === 'string'
+            && n.className === 'loading-state'), 'N5 挂起时加载提示');
+          v5.location.pathname = '/evaluations/experiments';
+          const listPromise = v5.module.refresh();
+          pending5[0].resolve(experimentDetailFor('exp-A', 'ds-A', 'v1'));
+          try { await first5; } catch (_) {}
+          await listPromise;
+          await flush();
+          assert.match(v5.root.textContent, /exp-9/, 'N5 回列表渲染');
+          assert.ok(!v5.root.textContent.includes('ds-A/v1'), 'N5 迟到成功不改写列表');
+          assert.equal(find(v5.body, n => typeof n.className === 'string'
+            && String(n.className).includes('modal-backdrop')), undefined, 'N5 无弹窗残留');
+        } finally {
+          v5.module.deactivate();
+        }
+      }
+
+      // N6) 同 token 下断开 connectedBody：连接守卫拦截迟到成功
+      {
+        const pending6 = [];
+        const v6 = makeExecDetailVm({
+          pathname: '/evaluations/experiments/exp-A',
+          api: {
+            getExperiment: id => new Promise((resolve) => {
+              pending6.push({ id, resolve });
+            }),
+          },
+        });
+        connectedBody = v6.body;
+        v6.body.appendChild(v6.root);
+        try {
+          const p6 = v6.module.activate(v6.state('experiments'));
+          await waitForL(() => pending6.length === 1, 'N6 入队');
+          connectedBody = null;
+          pending6[0].resolve(experimentDetailFor('exp-A', 'ds-A', 'v1'));
+          await p6;
+          await flush();
+          assert.ok(!v6.root.textContent.includes('ds-A'), 'N6 断连后迟到响应不改写');
+        } finally {
+          v6.module.deactivate();
+        }
+      }
+    } finally {
+      connectedBody = savedT3.connected;
+    }
+  }
+
+  // L0) 主上下文深链冒烟：scope=executions + 详情路径渲染详情页而非列表
+  // 共享桩快照：Part L 覆写的 api.status/getExecution/listExecutions 在
+  // Part L 结束时还原，避免后续 Part 静默继承深链专用桩
+  const realLStatus = api.status;
+  const realLListExecutions = api.listExecutions;
+  const hadLGetExecution = Object.prototype.hasOwnProperty.call(api, 'getExecution');
+  const realLGetExecution = api.getExecution;
+  {
+    moduleApi.deactivate();
+    context.location = { pathname: '/evaluations/executions/ex-123', search: '', hash: '' };
+    api.status = async () => ({ enabled: true });
+    api.getExecution = async id => {
+      calls.push(['getExecution', id]);
+      return { execution_id: id, phase: 'completed' };
+    };
+    api.listExecutions = async params => {
+      calls.push(['listExecutions', params]);
+      return { items: [] };
+    };
+    connectedBody = body;
+    body.appendChild(root);
+    calls.length = 0;
+    await moduleApi.init({ route: { scope: 'executions' } });
+    assert.deepEqual(calls.filter(c => ['getExecution', 'listExecutions'].includes(c[0])),
+      [['getExecution', 'ex-123']]);
+    assert.ok(root.textContent.includes('任务执行详情'));
+    assert.ok(!find(root, n => n.tag === 'button' && n.textContent === '发起实验'));
+  }
+
+  // L1) status 门禁：失败不发详情请求，恢复后重试仅取原 ID
+  {
+    let statusFail1 = true;
+    const vm1 = makeExecDetailVm({
+      pathname: '/evaluations/executions/ex-st',
+      api: {
+        status: () => {
+          if (statusFail1) { statusFail1 = false; throw new Error('status boom'); }
+          return { enabled: true };
+        },
+      },
+    });
+    connectedBody = vm1.body;
+    vm1.body.appendChild(vm1.root);
+    await vm1.module.init(vm1.state('executions'));
+    assert.ok(!vm1.calls.some(c => c[0] === 'getExecution'), 'status 失败不发详情请求');
+    assert.match(vm1.root.textContent, /评估状态加载失败/);
+    const retry1 = find(vm1.root, n => n.tag === 'button' && n.textContent === '重试'
+      && n.handlers.click);
+    assert.ok(retry1, 'status 错误态提供重试按钮');
+    await retry1.handlers.click();
+    assert.deepEqual(vm1.calls.filter(c => c[0] === 'getExecution'),
+      [['getExecution', 'ex-st']], '无参 refresh 重试仅取原 ID');
+    assert.ok(vm1.root.textContent.includes('任务执行详情'), '重试后恢复详情页');
+    vm1.module.deactivate();
+    vm1.timers.length = 0;
+  }
+  {
+    // 禁用：仅显示禁用提示，零详情请求
+    const vm1b = makeExecDetailVm({
+      pathname: '/evaluations/executions/ex-off',
+      api: { status: () => ({ enabled: false }) },
+    });
+    connectedBody = vm1b.body;
+    vm1b.body.appendChild(vm1b.root);
+    await vm1b.module.init(vm1b.state('executions'));
+    assert.match(vm1b.root.textContent, /评估功能未启用/);
+    assert.ok(!vm1b.calls.some(c => c[0] === 'getExecution'), '禁用不发详情请求');
+    assert.ok(!vm1b.root.textContent.includes('执行ID'), '禁用仅显示禁用提示');
+    vm1b.module.deactivate();
+    vm1b.timers.length = 0;
+  }
+  {
+    // 独立 vm 省略控制器：与列表视图相同的模块不可用文案
+    const vm1c = makeExecDetailVm({
+      pathname: '/evaluations/executions/ex-nomod',
+      noExecutions: true,
+    });
+    connectedBody = vm1c.body;
+    vm1c.body.appendChild(vm1c.root);
+    await vm1c.module.init(vm1c.state('executions'));
+    assert.match(vm1c.root.textContent, /执行任务暂不可用：执行模块未加载，请刷新页面重试。/,
+      '详情页与列表视图共用同一不可用文案');
+    assert.ok(!vm1c.calls.some(c => c[0] === 'getExecution'), '无控制器不发详情请求');
+    vm1c.module.deactivate();
+    vm1c.timers.length = 0;
+  }
+  {
+    // 无 ID 段：回落执行列表视图
+    const vm1d = makeExecDetailVm({ pathname: '/evaluations/executions' });
+    connectedBody = vm1d.body;
+    vm1d.body.appendChild(vm1d.root);
+    await vm1d.module.init(vm1d.state('executions'));
+    assert.ok(vm1d.calls.some(c => c[0] === 'listExecutions'), '无 ID 回列表并发列表请求');
+    assert.ok(!find(vm1d.root, n => n.tag === 'button' && n.textContent === '发起实验'),
+      '无 ID 渲染列表视图（发起实验入口仅保留数据集页）');
+    assert.doesNotMatch(vm1d.root.textContent, /路径无效/);
+    vm1d.module.deactivate();
+    vm1d.timers.length = 0;
+  }
+
+  // L2) 路径解析合同：解析器拒绝与控制器 goToExecution 相同的非法集合
+  {
+    const vm2 = makeExecDetailVm({ pathname: '/evaluations/executions' });
+    connectedBody = vm2.body;
+    vm2.body.appendChild(vm2.root);
+    for (const seg of ['%ZZ', '%20', 'a%2Fb', 'capabilities', '%63apabilities', '.', '..']) {
+      vm2.location.pathname = '/evaluations/executions/' + seg;
+      await vm2.module.init(vm2.state('executions'));
+      assert.match(vm2.root.textContent, /任务执行详情路径无效/, seg + ' 展示路径错误');
+      assert.ok(!vm2.calls.some(c => c[0] === 'getExecution'), seg + ' 零详情请求');
+      assert.ok(!vm2.calls.some(c => c[0] === 'listExecutions'), seg + ' 零列表请求');
+      const backBtn = find(vm2.root, n => n.tag === 'button' && n.textContent === '返回列表'
+        && n.handlers.click);
+      assert.ok(backBtn, seg + ' 提供返回列表按钮');
+      vm2.navigations.length = 0;
+      backBtn.handlers.click();
+      assert.deepEqual(vm2.navigations, ['/evaluations/executions'],
+        seg + ' 点击返回才导航列表');
+    }
+    vm2.module.deactivate();
+    vm2.timers.length = 0;
+  }
+  {
+    // 原始 ID “中 文%2F?#”：创建成功与列表行按钮产生同一 encodeURIComponent 路径。
+    // 发起实验入口仅保留数据集页：先在数据集视图经行入口创建，再刷回执行列表比对行按钮
+    const submissions2 = [];
+    let createFails2 = 2;
+    const vm2b = makeExecDetailVm({
+      pathname: '/evaluations/datasets',
+      api: {
+        listExecutions: () => ({ items: [{ execution_id: '中 文%2F?#', name: '编码行',
+          dataset_id: 'ds', dataset_version: '1', phase: 'completed', created_at: '' }],
+          next_cursor: null }),
+        listDatasets: () => ({ items: [{ dataset_id: 'ds', dataset_version: '1',
+          dataset_hash: 'h'.repeat(64), target_kind: 'agent_run', case_count: 1,
+          status: 'valid' }] }),
+        createExecution: body => {
+          submissions2.push(JSON.parse(JSON.stringify(body)));
+          if (createFails2 > 0) { createFails2 -= 1; throw new Error('network'); }
+          return { execution_id: '中 文%2F?#', phase: 'queued' };
+        },
+      },
+    });
+    connectedBody = vm2b.body;
+    vm2b.body.appendChild(vm2b.root);
+    await vm2b.module.init(vm2b.state('datasets'));
+    const createBtn2 = await waitForL(() => find(vm2b.root, n => n.tag === 'button'
+      && n.textContent === '发起实验' && n.handlers.click), '数据集行发起实验入口');
+    await createBtn2.handlers.click();
+    const form2 = await waitForL(() => find(vm2b.body, n => n.tag === 'form'), '创建弹窗');
+    const name2 = find(form2, n => n.name === 'name');
+    await form2.handlers.submit({ preventDefault() {} });
+    assert.match(form2.textContent, /提交失败/, '首次 POST 失败展示错误');
+    await form2.handlers.submit({ preventDefault() {} });
+    assert.equal(submissions2[0].request_key, submissions2[1].request_key,
+      '同体重试保持 request_key');
+    name2.value = '编码改名实验';
+    await form2.handlers.submit({ preventDefault() {} });
+    assert.notEqual(submissions2[2].request_key, submissions2[0].request_key,
+      '修改名称后成功须换 request_key');
+    const encodedPath = '/evaluations/executions/' + encodeURIComponent('中 文%2F?#');
+    assert.deepEqual(vm2b.navigations, [encodedPath], '创建成功产生一次编码详情路径');
+    // 刷回执行列表视图，比对行按钮与创建产生同一编码路径
+    await vm2b.module.refresh(vm2b.state('executions'));
+    await flush();
+    const rowBtn2 = find(vm2b.root, n => n.tag === 'button' && n.textContent === '执行详情'
+      && n.handlers.click);
+    assert.ok(rowBtn2, '列表行提供执行详情按钮');
+    rowBtn2.handlers.click();
+    assert.deepEqual(vm2b.navigations, [encodedPath, encodedPath],
+      '行按钮与创建产生同一 encodeURIComponent 路径');
+    vm2b.module.deactivate();
+    vm2b.timers.length = 0;
+  }
+  {
+    // search/hash 场景：工作台收到解码原值
+    const vm2c = makeExecDetailVm({
+      pathname: '/evaluations/executions/' + encodeURIComponent('中 文%2F?#'),
+    });
+    connectedBody = vm2c.body;
+    vm2c.body.appendChild(vm2c.root);
+    vm2c.location.search = '?flag=1';
+    vm2c.location.hash = '#frag';
+    await vm2c.module.init(vm2c.state('executions'));
+    assert.deepEqual(vm2c.calls.filter(c => c[0] === 'getExecution'),
+      [['getExecution', '中 文%2F?#']], '工作台收到解码原值');
+    assert.match(vm2c.root.textContent, /任务执行详情/);
+    vm2c.module.deactivate();
+    vm2c.timers.length = 0;
+  }
+  {
+    // Part A 真实 management-api.js：getExecution 请求路径 = 前缀 + 一次编码 ID
+    await evaluationsApi.getExecution('中 文%2F?#');
+    assert.equal(fetchCalls.at(-1).url,
+      '/chat/evaluations/executions/' + encodeURIComponent('中 文%2F?#'),
+      'getExecution 请求路径为 /chat/evaluations/executions/ 加一次编码后的 ID');
+  }
+
+  // L3) 并发与轮询竞态：同 ID 重入去重、A 迟到成功不污染 B、唯一计时器
+  {
+    const pendingGets = [];
+    const vm3 = makeExecDetailVm({
+      pathname: '/evaluations/executions/ex-A',
+      api: {
+        getExecution: id => new Promise((resolve, reject) => {
+          pendingGets.push({ id: id, resolve: resolve, reject: reject });
+        }),
+        getExperiment: () => ({ experiment: { status: 'completed', dataset_id: 'ds',
+          dataset_version: '1', mode: 'evaluate', created_at: '' },
+          coverage: { results_total: 2, value_results: 2, error_or_skipped_results: 0 },
+          distribution: {}, delivery_status: {} }),
+      },
+    });
+    connectedBody = vm3.body;
+    vm3.body.appendChild(vm3.root);
+    const firstInit3 = vm3.module.init(vm3.state('executions'));
+    await flush();
+    assert.equal(pendingGets.length, 1, 'A 首查挂起');
+    assert.equal(pendingGets[0].id, 'ex-A');
+    // 同 ID 再 activate 复用 inflight（返回同一挂起 Promise，不 await，
+    // 等待会挂起整个 harness；由后续 firstInit3 推进）
+    vm3.module.activate(vm3.state('executions'));
+    assert.equal(pendingGets.length, 1, '同 ID 再 activate 只发一次请求');
+    vm3.location.pathname = '/evaluations/executions/ex-B';
+    // 切 B 的 init 挂起在 B 的首查上，不 await（等待会挂起整个 harness），
+    // 由后续 flush 与 resolve 推进
+    const secondInit3 = vm3.module.activate(vm3.state('executions'));
+    await waitForL(() => pendingGets.length === 2 && pendingGets[1].id === 'ex-B', '切 B 后发新首查');
+    pendingGets[1].resolve({ execution_id: 'ex-B', phase: 'running', experiment_id: 'exp-B' });
+    await secondInit3;
+    await flush();
+    assert.ok(vm3.root.textContent.includes('执行中'), 'B running 渲染');
+    assert.equal(vm3.timers.length, 1, 'B 挂唯一轮询定时器');
+    const savedTimer3 = vm3.timers[0];
+    const savedHandle3 = savedTimer3.handle;
+    pendingGets[0].resolve({ execution_id: 'ex-A', phase: 'completed' });
+    await firstInit3;
+    await flush();
+    assert.ok(vm3.root.textContent.includes('执行中'), 'A 迟到成功不改写 B 文本');
+    assert.ok(!vm3.root.textContent.includes('ex-A'), 'A 迟到成功不写入 A 数据');
+    assert.equal(vm3.timers.length, 1, 'A 迟到成功不增减计时器');
+    assert.equal(vm3.timers[0].handle, savedHandle3, 'B 唯一计时器句柄不变');
+    vm3.location.pathname = '/evaluations/executions/ex-C';
+    // 切 C 的 init 挂起在 C 的首查上，不 await（等待会挂起整个 harness）
+    const thirdInit3 = vm3.module.activate(vm3.state('executions'));
+    await waitForL(() => pendingGets.length === 3 && pendingGets[2].id === 'ex-C', 'C 首查挂起');
+    assert.equal(vm3.timers.length, 0, '切 C 后 B 定时器已取消');
+    const callsBeforeStale3 = vm3.calls.filter(c => c[0] === 'getExecution').length;
+    await savedTimer3();
+    await flush();
+    assert.equal(vm3.calls.filter(c => c[0] === 'getExecution').length, callsBeforeStale3,
+      '强制调用保存的 B 回调仍无请求');
+    pendingGets[2].resolve({ execution_id: 'ex-C', phase: 'running', experiment_id: 'exp-C' });
+    await thirdInit3;
+    await flush();
+    assert.equal(vm3.timers.length, 1, 'C 仍能继续轮询');
+    const cTimer3 = vm3.timers[0];
+    const callsBeforeTick3 = vm3.calls.filter(c => c[0] === 'getExecution').length;
+    cTimer3();
+    await waitForL(() => vm3.calls.filter(c => c[0] === 'getExecution').length
+      === callsBeforeTick3 + 1, '轮询按期触发');
+    // 回调已消费，从计时桩队列移除（对齐 executions harness 的 shift 口径）
+    const firedIdx3 = vm3.timers.indexOf(cTimer3);
+    if (firedIdx3 >= 0) vm3.timers.splice(firedIdx3, 1);
+    pendingGets[3].resolve({ execution_id: 'ex-C', phase: 'completed' });
+    await flush();
+    assert.ok(vm3.root.textContent.includes('执行完成'), '关闭弹窗后当前详情继续更新');
+    assert.equal(vm3.timers.length, 0, '终态停止轮询');
+    vm3.module.deactivate();
+    vm3.timers.length = 0;
+  }
+  {
+    // A 迟到失败同样不污染 B
+    const pendingGets4 = [];
+    const vm3b = makeExecDetailVm({
+      pathname: '/evaluations/executions/ex-A2',
+      api: {
+        getExecution: id => new Promise((resolve, reject) => {
+          pendingGets4.push({ id: id, resolve: resolve, reject: reject });
+        }),
+      },
+    });
+    connectedBody = vm3b.body;
+    vm3b.body.appendChild(vm3b.root);
+    const firstInit3b = vm3b.module.init(vm3b.state('executions'));
+    await flush();
+    vm3b.location.pathname = '/evaluations/executions/ex-B2';
+    // 切 B2 的 init 挂起在 B2 的首查上，不 await（等待会挂起整个 harness）
+    const secondInit3b = vm3b.module.activate(vm3b.state('executions'));
+    await waitForL(() => pendingGets4.length === 2 && pendingGets4[1].id === 'ex-B2',
+      'B2 首查挂起');
+    pendingGets4[1].resolve({ execution_id: 'ex-B2', phase: 'running' });
+    await secondInit3b;
+    await flush();
+    assert.equal(vm3b.timers.length, 1, 'B2 running 挂唯一定时器');
+    const savedTimer3b = vm3b.timers[0];
+    const savedHandle3b = savedTimer3b.handle;
+    pendingGets4[0].reject(new Error('late boom'));
+    await firstInit3b;
+    await flush();
+    assert.ok(vm3b.root.textContent.includes('执行中'), 'A2 迟到失败不改写 B2 文本');
+    assert.ok(!vm3b.root.textContent.includes('late boom'), 'A2 迟到失败不写错误态');
+    assert.equal(vm3b.timers.length, 1, 'B2 计时器不变');
+    assert.equal(vm3b.timers[0].handle, savedHandle3b, 'B2 唯一计时器句柄不变');
+    vm3b.module.deactivate();
+    vm3b.timers.length = 0;
+  }
+
+  // L4) 导航 + app.js 三链路：首次 init / 初次请求未决时 activate / 完成后 refresh
+  {
+    const pendingL4 = [];
+    const env4 = makeNavEnv('/evaluations/executions/ex-4a', {
+      getExecution: id => new Promise((resolve, reject) => {
+        pendingL4.push({ id: id, resolve: resolve, reject: reject });
+      }),
+    });
+    await waitForL(() => pendingL4.length === 1 && pendingL4[0].id === 'ex-4a', '冷启动首次 init');
+    assert.equal(env4.pushCount.value, 0, '冷启动初始导航不 push');
+    assert.equal(env4.entries.length, 1, '详情 URL 为唯一历史项');
+    assert.equal(env4.topnav.at(-1).activeTab, 'evaluations-executions', '顶导 activeTab');
+    assert.equal(env4.topnav.at(-1).items[0].label, '执行任务', '顶导对应项为执行任务');
+    // 初次请求未决时 activate（app.js inflight 分支走 module.activate）
+    env4.nav.navigatePath('/evaluations/executions/ex-4b');
+    assert.equal(env4.pushCount.value, 1, '导航 push 一次');
+    assert.equal(env4.entries.length, 2);
+    await waitForL(() => pendingL4.length === 2 && pendingL4[1].id === 'ex-4b', 'activate 后 B 首查');
+    pendingL4[1].resolve({ execution_id: 'ex-4b', phase: 'running' });
+    await flush();
+    await flush();
+    assert.equal(env4.timers.length, 1, 'B 挂唯一轮询定时器');
+    const timer4 = env4.timers[0];
+    pendingL4[0].resolve({ execution_id: 'ex-4a', phase: 'completed' });
+    await flush();
+    await flush();
+    assert.ok(env4.root.textContent.includes('执行中'), 'A 迟到响应不改写 B 视图');
+    assert.ok(!env4.root.textContent.includes('ex-4a'), 'A 数据不写入');
+    assert.equal(env4.timers.length, 1, 'B 计时器不变');
+    assert.equal(env4.timers[0], timer4, 'B 唯一计时器句柄不变');
+    // 完成后 refresh
+    env4.nav.navigatePath('/evaluations/executions/ex-4a');
+    assert.equal(env4.pushCount.value, 2, '完成后 refresh 链路 push 一次');
+    await waitForL(() => pendingL4.length === 3 && pendingL4[2].id === 'ex-4a', 'refresh 重取 A');
+    pendingL4[2].resolve({ execution_id: 'ex-4a', phase: 'completed' });
+    await flush();
+    await flush();
+    assert.ok(env4.root.textContent.includes('ex-4a'), 'refresh 后渲染 A 详情');
+    env4.module.deactivate();
+    env4.timers.length = 0;
+  }
+
+  // L5) 发起实验数据集行入口：POST 失败保留输入与 request_key、成功 push 一次且
+  //     挂起详情 GET 时创建弹窗已移除、翻页行详情与历史往返不增历史
+  {
+    const submissions5 = [];
+    let createFails5 = 2;
+    let holdDetail5 = false;
+    let releaseDetail5 = null;
+    const env5 = makeNavEnv('/evaluations/datasets', {
+      listDatasets: () => ({ items: [{ dataset_id: 'ds-l5', dataset_version: '1',
+        dataset_hash: 'h'.repeat(64), target_kind: 'agent_run', case_count: 1,
+        status: 'valid' }] }),
+      getDataset: (id, version) => ({ dataset_id: id, dataset_version: version, cases: [] }),
+      createExecution: body => {
+        submissions5.push(JSON.parse(JSON.stringify(body)));
+        if (createFails5 > 0) { createFails5 -= 1; throw new Error('network'); }
+        return { execution_id: 'ex-create', phase: 'queued' };
+      },
+      listExecutions: params => {
+        if (params && params.cursor === 'tok-5') {
+          return { items: [{ execution_id: 'ex-row-5b', name: 'L5 二页执行',
+            dataset_id: 'ds-l5', dataset_version: '1', phase: 'running', created_at: '' }],
+            next_cursor: null };
+        }
+        return { items: [{ execution_id: 'ex-row-5a', name: 'L5 首页执行',
+          dataset_id: 'ds-l5', dataset_version: '1', phase: 'completed', created_at: '' }],
+          next_cursor: 'tok-5' };
+      },
+      getExecution: id => {
+        if (holdDetail5) {
+          return new Promise(resolve => { releaseDetail5 = resolve; });
+        }
+        return { execution_id: id, phase: 'completed' };
+      },
+    });
+    await waitForL(() => env5.calls.some(c => c[0] === 'listDatasets'), '数据集视图加载');
+    assert.ok(env5.root.textContent.includes('ds-l5'), '数据集行已渲染');
+    assert.equal(env5.pushCount.value, 0);
+    // 数据集行入口：发起实验
+    const createBtn5 = await waitForL(() => find(env5.root, n => n.tag === 'button'
+      && n.textContent === '发起实验' && n.handlers.click), '数据集行发起实验入口');
+    await createBtn5.handlers.click();
+    const form5 = await waitForL(() => find(env5.body, n => n.tag === 'form'), '创建弹窗');
+    const preflightBtn5 = find(form5, n => n.tag === 'button' && n.textContent === '预检');
+    assert.ok(preflightBtn5, '创建弹窗提供预检入口');
+    await preflightBtn5.handlers.click();
+    assert.match(form5.textContent, /预检通过/, '预检成功展示');
+    const name5 = find(form5, n => n.name === 'name');
+    assert.ok(name5.value.trim(), '实验名称有默认值');
+    const name5Before = name5.value;
+    // POST 失败：弹窗保留、输入保留、错误提示、按钮恢复、URL 不变
+    await form5.handlers.submit({ preventDefault() {} });
+    assert.equal(find(env5.body, n => n.tag === 'form'), form5, '失败后弹窗保留');
+    assert.match(form5.textContent, /提交失败/, '失败错误提示');
+    assert.equal(name5.value, name5Before, '输入保留');
+    assert.equal(find(form5, n => n.type === 'submit').disabled, false, '按钮恢复');
+    assert.equal(env5.location.pathname, '/evaluations/datasets', '失败不改 URL');
+    assert.equal(env5.pushCount.value, 0, '失败不 push');
+    // 同体重试再失败：保持 request_key
+    await form5.handlers.submit({ preventDefault() {} });
+    assert.equal(submissions5[0].request_key, submissions5[1].request_key,
+      '同体重试保持 request_key');
+    // 修改名称后成功：换 request_key；挂起详情 GET 时创建弹窗已移除
+    name5.value = 'L5 改名实验';
+    holdDetail5 = true;
+    const submitPending5 = form5.handlers.submit({ preventDefault() {} });
+    await waitForL(() => env5.calls.some(c => c[0] === 'getExecution' && c[1] === 'ex-create'),
+      '成功后详情 GET 挂起');
+    assert.equal(find(env5.body, n => hasClassName(n, 'modal-backdrop')), undefined,
+      '挂起详情 GET 时创建弹窗已移除');
+    assert.equal(env5.pushCount.value, 1, '成功只 push 一次');
+    assert.equal(env5.entries.length, 2);
+    assert.equal(env5.location.pathname, '/evaluations/executions/ex-create');
+    assert.ok(!env5.calls.some(c => c[0] === 'listExecutions'), '无额外列表请求');
+    assert.equal(submissions5[2].request_key === submissions5[0].request_key, false,
+      '修改名称后成功须换 request_key');
+    assert.equal(submissions5[2].name, 'L5 改名实验');
+    releaseDetail5({ execution_id: 'ex-create', phase: 'completed' });
+    holdDetail5 = false;
+    await submitPending5;
+    await flush();
+    assert.ok(env5.root.textContent.includes('任务执行详情'), '详情页渲染');
+    assert.ok(env5.root.textContent.includes('ex-create'));
+    // 数据集路径历史往返：后退恢复数据集视图，前进回到原详情 ID
+    const datasetsCalls5 = env5.calls.filter(c => c[0] === 'listDatasets').length;
+    env5.history.back();
+    await waitForL(() => env5.calls.filter(c => c[0] === 'listDatasets').length === datasetsCalls5 + 1,
+      '后退恢复数据集视图');
+    assert.ok(env5.root.textContent.includes('ds-l5'), '后退恢复数据集列表');
+    assert.equal(env5.pushCount.value, 1, '后退不 push');
+    assert.equal(env5.entries.length, 2, '历史长度不变');
+    env5.history.forward();
+    await waitForL(() => env5.calls.filter(c => c[0] === 'getExecution'
+      && c[1] === 'ex-create').length >= 2, '前进回到详情');
+    assert.equal(env5.pushCount.value, 1, '前进不 push');
+    // 返回列表 → 按 next_cursor 翻至第二页 → 行内详情
+    const backList5 = await waitForL(() => find(env5.root, n => n.tag === 'button'
+      && n.textContent === '返回列表' && n.handlers.click), '返回列表按钮');
+    backList5.handlers.click();
+    await waitForL(() => env5.calls.some(c => c[0] === 'listExecutions'), '列表首页加载');
+    assert.ok(env5.root.textContent.includes('L5 首页执行'), '首页渲染');
+    const nextBtn5 = await waitForL(() => find(env5.root, n => n.tag === 'button'
+      && n.textContent === '下一页' && !n.disabled && n.handlers.click), '下一页按钮');
+    await nextBtn5.handlers.click();
+    assert.equal(env5.calls.filter(c => c[0] === 'listExecutions').at(-1)[1].cursor, 'tok-5',
+      '翻页携带 next_cursor');
+    assert.ok(env5.root.textContent.includes('L5 二页执行'), '第二页渲染');
+    const rowBtn5 = find(env5.root, n => n.tag === 'button' && n.textContent === '执行详情'
+      && n.handlers.click);
+    assert.ok(rowBtn5, '第二页行内执行详情按钮');
+    rowBtn5.handlers.click();
+    await waitForL(() => env5.calls.some(c => c[0] === 'getExecution' && c[1] === 'ex-row-5b'),
+      '行详情目标 ID');
+    assert.equal(env5.location.pathname, '/evaluations/executions/ex-row-5b', '详情 URL');
+    assert.equal(find(env5.body, n => hasClassName(n, 'modal-backdrop')), undefined,
+      '行详情无详情弹窗');
+    assert.equal(env5.pushCount.value, 3, '行详情 push 一次（此前创建跳转与返回列表各 push 一次）');
+    assert.equal(env5.entries.length, 4);
+    // 第二页路径历史往返：后退恢复无 cursor 的列表首页，前进回原详情 ID
+    env5.history.back();
+    await waitForL(() => env5.root.textContent.includes('L5 首页执行'), '后退恢复列表首页');
+    const lastListCall5 = env5.calls.filter(c => c[0] === 'listExecutions').at(-1);
+    assert.equal(lastListCall5[1].cursor, undefined, '后退恢复无 cursor 首页');
+    assert.equal(env5.pushCount.value, 3, '后退不 push');
+    env5.history.forward();
+    await waitForL(() => env5.calls.filter(c => c[0] === 'getExecution'
+      && c[1] === 'ex-row-5b').length >= 2, '前进回原详情 ID');
+    assert.equal(env5.pushCount.value, 3, '前进不 push');
+    assert.deepEqual(env5.entries, ['/evaluations/datasets', '/evaluations/executions/ex-create',
+      '/evaluations/executions', '/evaluations/executions/ex-row-5b'], '历史栈形状');
+    env5.module.deactivate();
+    env5.timers.length = 0;
+  }
+
+  // L6) 详情 URL 冷启动（正常/404）：无补造历史 + 返回列表单次无 cursor 首页
+  {
+    const env6a = makeNavEnv('/evaluations/executions/ex-6a', {});
+    await waitForL(() => env6a.calls.some(c => c[0] === 'getExecution' && c[1] === 'ex-6a'),
+      '正常冷启动首查');
+    assert.equal(env6a.pushCount.value, 0, '冷启动无补造历史');
+    assert.equal(env6a.entries.length, 1, '唯一历史项');
+    assert.equal(env6a.topnav.at(-1).activeTab, 'evaluations-executions', '顶导 activeTab');
+    assert.equal(env6a.topnav.at(-1).items[0].label, '执行任务', '顶导对应项为执行任务');
+    await flush();
+    await flush();
+    assert.ok(env6a.root.textContent.includes('任务执行详情'), '正常响应渲染详情');
+    const back6a = await waitForL(() => find(env6a.root, n => n.tag === 'button'
+      && n.textContent === '返回列表' && n.handlers.click), '返回列表按钮');
+    back6a.handlers.click();
+    await waitForL(() => env6a.calls.some(c => c[0] === 'listExecutions'), '返回列表请求');
+    const listCalls6a = env6a.calls.filter(c => c[0] === 'listExecutions');
+    assert.equal(listCalls6a.length, 1, '点击返回列表只请求一次');
+    assert.deepEqual(listCalls6a[0][1], { limit: 20 }, '无 cursor 首页');
+    assert.equal(env6a.pushCount.value, 1);
+    env6a.module.deactivate();
+    env6a.timers.length = 0;
+  }
+  {
+    let notFound6 = true;
+    const env6b = makeNavEnv('/evaluations/executions/ex-6b', {
+      getExecution: id => {
+        if (notFound6) throw new Error('not_found');
+        return { execution_id: id, phase: 'completed' };
+      },
+    });
+    await waitForL(() => find(env6b.root, n => n.className === 'error-state'), '404 错误态');
+    assert.ok(env6b.root.textContent.includes('not_found'), '404 错误信息展示');
+    assert.equal(env6b.location.pathname, '/evaluations/executions/ex-6b', '404 停留原 URL');
+    assert.equal(env6b.pushCount.value, 0, '404 不补造历史');
+    assert.equal(env6b.timers.length, 0, '404 无轮询定时器');
+    notFound6 = false;
+    const reload6 = await waitForL(() => find(env6b.root, n => n.tag === 'button'
+      && n.textContent === '重新加载' && n.handlers.click), '重新加载按钮');
+    await reload6.handlers.click();
+    await flush();
+    await flush();
+    assert.ok(env6b.root.textContent.includes('任务执行详情')
+      && env6b.root.textContent.includes('ex-6b'), '404 可重新加载');
+    const back6b = await waitForL(() => find(env6b.root, n => n.tag === 'button'
+      && n.textContent === '返回列表' && n.handlers.click), '返回列表按钮');
+    back6b.handlers.click();
+    await waitForL(() => env6b.calls.some(c => c[0] === 'listExecutions'), '返回列表请求');
+    const listCalls6b = env6b.calls.filter(c => c[0] === 'listExecutions');
+    assert.equal(listCalls6b.length, 1, '点击返回列表只请求一次');
+    assert.deepEqual(listCalls6b[0][1], { limit: 20 }, '无 cursor 首页');
+    env6b.module.deactivate();
+    env6b.timers.length = 0;
+  }
+
+  // T3-R) 实验详情真实导航（management-navigation.js + app.js 全链路）：
+  // 列表行点击 push 一次进详情、返回列表、popstate 前进恢复、详情 URL 冷启动
+  {
+    const expNavApi = {
+      listExperiments: () => ({ items: [experimentDetailFor('exp-9', 'ds', 'v1').experiment], next_cursor: null }),
+      getExperiment: id => experimentDetailFor(id, 'ds', 'v1'),
+    };
+    const env7 = makeNavEnv('/evaluations/experiments', expNavApi);
+    try {
+      await waitForL(() => env7.root.textContent.includes('exp-9'), 'R 列表渲染');
+      assert.equal(env7.pushCount.value, 0, 'R 列表零 push');
+      const rowBtn7 = await waitForL(() => find(env7.root, n => n.tag === 'button'
+        && n.textContent === '详情' && n.handlers.click), 'R 行详情按钮');
+      rowBtn7.handlers.click();
+      await waitForL(() => env7.location.pathname === '/evaluations/experiments/exp-9', 'R 详情路径');
+      await waitForL(() => env7.calls.some(c => c[0] === 'getExperiment' && c[1] === 'exp-9'), 'R 详情请求');
+      assert.equal(env7.pushCount.value, 1, 'R 详情 push 一次');
+      await waitForL(() => env7.root.textContent.includes('实验详情')
+        && env7.root.textContent.includes('返回列表'), 'R 详情渲染');
+      const back7 = await waitForL(() => find(env7.root, n => n.tag === 'button'
+        && n.textContent === '返回列表' && n.handlers.click), 'R 返回按钮');
+      back7.handlers.click();
+      await waitForL(() => env7.location.pathname === '/evaluations/experiments', 'R 返回路径');
+      await waitForL(() => env7.root.textContent.includes('exp-9'), 'R 列表恢复');
+      assert.equal(env7.pushCount.value, 2, 'R 返回 push 一次');
+      const detailCalls7 = () => env7.calls.filter(c => c[0] === 'getExperiment').length;
+      const callsBeforeBack7 = detailCalls7();
+      env7.history.back();
+      await waitForL(() => env7.location.pathname === '/evaluations/experiments/exp-9', 'R popstate 路径');
+      await waitForL(() => detailCalls7() === callsBeforeBack7 + 1, 'R popstate 详情重查');
+      assert.equal(env7.pushCount.value, 2, 'R popstate 不 push');
+      await waitForL(() => env7.root.textContent.includes('实验详情'), 'R popstate 详情恢复');
+    } finally {
+      env7.module.deactivate();
+      env7.timers.length = 0;
+      connectedBody = null;
+    }
+    // 详情 URL 冷启动：零 push、一次详情请求、无列表请求
+    {
+      const env8 = makeNavEnv('/evaluations/experiments/exp-9', expNavApi);
+      try {
+        await waitForL(() => env8.calls.some(c => c[0] === 'getExperiment' && c[1] === 'exp-9'), 'R 冷启动详情请求');
+        assert.equal(env8.pushCount.value, 0, 'R 冷启动零 push');
+        assert.ok(!env8.calls.some(c => c[0] === 'listExperiments'), 'R 冷启动无列表请求');
+        await waitForL(() => env8.root.textContent.includes('实验详情')
+          && env8.root.textContent.includes('exp-9'), 'R 冷启动正文');
+      } finally {
+        env8.module.deactivate();
+        env8.timers.length = 0;
+        connectedBody = null;
+      }
+    }
+  }
+  connectedBody = null;
+  // 还原 L0 覆写的共享桩（快照见 L0 注释）
+  api.status = realLStatus;
+  api.listExecutions = realLListExecutions;
+  if (hadLGetExecution) api.getExecution = realLGetExecution;
+  else delete api.getExecution;
 
   console.log('evaluation workbench harness passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

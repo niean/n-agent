@@ -588,18 +588,12 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
 
     def fake_suite(name, state, exit_code, status):
         # 子套件契约（T4/T12）：report/checklist/results 写进预登记目录，
-        # 清单经 e2e_verdicts freeze CLI 冻结（评估套件带入口必需的原三项，
-        # 与真实套件冻结清单同构），结果记录逐项落盘，report.json 的
-        # exit_code 与子套件实际退出码一致（绑定校验）。
+        # 清单经 e2e_verdicts freeze CLI 冻结，结果记录逐项落盘，
+        # report.json 的 exit_code 与子套件实际退出码一致（绑定校验）。
         state = dict(state)
         state["exit_code"] = exit_code
         items = [{"check_id": name + "-core", "required": True,
                   "category": "功能"}]
-        if name == "evaluation_e2e":
-            items += [{"check_id": cid, "required": True,
-                       "category": "评估证据"}
-                      for cid in ("recon-ledger-results", "experiment-replay",
-                                  "unlinked-real-run-projection")]
         body = ('#!/bin/sh\nd="${N_AGENT_E2E_EXPECTED_REPORT_DIR:-}"\n'
                 'mkdir -p "$d"\n'
                 'cat > "$d/report.json" <<\'JSON_EOF\'\n'
@@ -642,7 +636,6 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
         {"category": "制品", "id": "artifacts", "name": "Artifact 管理检查",
          "result": "PASS", "trace_id": None, "trace_url": None, "reason": ""}]},
         0, "PASS")
-    fake_suite("evaluation_e2e", report.new_evaluation_report(run_id), 0, "PASS")
     completed = subprocess.run(
         ["bash", str(scripts / "run.sh")], text=True, capture_output=True,
         env=dict(os.environ, N_AGENT_E2E_RUN_ID=run_id))
@@ -655,7 +648,7 @@ def test_runner_aggregates_only_current_children_and_keeps_failure(tmp_path, fai
     assert len(summaries) == 1
     merged = json.loads(summaries[0].read_text())
     categories = list(dict.fromkeys(c["category"] for c in merged["cases"]))
-    assert categories == ["对话", "制品", "OTel", "评估"]
+    assert categories == ["对话", "制品", "OTel"]
     assert merged["exit_code"] == completed.returncode
     if failed_suite == "missing":
         assert any(case["result"] == "FAIL" for case in merged["cases"])

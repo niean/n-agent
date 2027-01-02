@@ -151,8 +151,8 @@
     // 模型页是评估器左导子域的独立 routeConfig entry：独立 path/tab/scope，
     // sidebarTab/topnavParent 与评估器页相同（同能力目录范式）。
     { paths: ['/evaluations/judge-model'], tab: 'evaluations-judge-model', renderTab: 'evaluations', sidebarTab: 'evaluations-evaluators', topnavParent: 'evaluations-evaluators', scope: 'judge-model' },
-    { paths: ['/evaluations/executions'], tab: 'evaluations-executions', renderTab: 'evaluations', sidebarTab: 'evaluations-experiments', topnavParent: 'evaluations-experiments', scope: 'executions' },
-    { paths: ['/evaluations/experiments'], tab: 'evaluations-experiments', renderTab: 'evaluations', sidebarTab: 'evaluations-experiments', topnavParent: 'evaluations-experiments', scope: 'experiments' },
+    { paths: ['/evaluations/executions'], tab: 'evaluations-executions', renderTab: 'evaluations', sidebarTab: 'evaluations-experiments', topnavParent: 'evaluations-experiments', scope: 'executions', subpaths: true },
+    { paths: ['/evaluations/experiments'], tab: 'evaluations-experiments', renderTab: 'evaluations', sidebarTab: 'evaluations-experiments', topnavParent: 'evaluations-experiments', scope: 'experiments', subpaths: true },
     { paths: ['/evaluations/results'], tab: 'evaluations-results', renderTab: 'evaluations', sidebarTab: 'evaluations-results', topnavParent: 'evaluations-results', scope: 'results' },
     // 会话评分/运行评分是线上评估左导子域的独立 routeConfig entry：独立 path/tab/scope，
     // sidebarTab/topnavParent 与评分明细页相同（同能力目录范式）。
@@ -238,6 +238,22 @@
   function resolveRoute(pathname) {
     const route = routeByPath[pathname];
     if (route) {
+      const sidebarTab = sidebarOverride[pathname] || route.sidebarTab;
+      return { activeTab: route.tab, renderTab: route.renderTab, sidebarTab, currentSubdomain: route.topnavParent, route };
+    }
+    // subpaths 路由：精确未命中时，对声明 subpaths 的 entry 做"基路径 + 单段非空后缀"
+    // 前缀匹配（最长基路径优先）；多段、空段与尾斜杠不命中，回落既有默认逻辑。
+    // 详情页复用该 entry 的 scope/sidebarTab/topnavParent，不新增菜单项。
+    let subMatch = null;
+    for (const [base, entry] of Object.entries(routeByPath)) {
+      if (entry.subpaths !== true || typeof pathname !== 'string') continue;
+      if (!pathname.startsWith(base + '/')) continue;
+      const rest = pathname.slice(base.length + 1);
+      if (!rest || rest.indexOf('/') !== -1) continue;
+      if (!subMatch || base.length > subMatch.base.length) subMatch = { entry, base };
+    }
+    if (subMatch) {
+      const route = subMatch.entry;
       const sidebarTab = sidebarOverride[pathname] || route.sidebarTab;
       return { activeTab: route.tab, renderTab: route.renderTab, sidebarTab, currentSubdomain: route.topnavParent, route };
     }

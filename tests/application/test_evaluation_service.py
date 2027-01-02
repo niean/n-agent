@@ -1234,6 +1234,50 @@ class TestStartExperiment:
         # 本阶段只持久化冻结请求：不创建任何 job（sample 存在前禁止展开）
         assert await store.claim_next_job("probe-worker") is None
 
+    async def test_list_experiments_display_status_derivation(self, store):
+        """实验列表 display_status 封闭词表派生（账本聚合，不读原始
+        status）：无作业=未执行；有非终态作业=执行中；全部终态且有
+        current 结果=已完成；全部终态且无结果=无结果。"""
+        service = make_service(store)
+        base = {
+            "dataset_id": "ds-1",
+            "dataset_version": "v1",
+            "dataset_hash": "a" * 64,
+            "target_config_hash": "b" * 64,
+            "evaluator_set_hash": "c" * 64,
+            "mode": "execute",
+            "status": "created",
+        }
+        for eid in ("exp-idle", "exp-running", "exp-done", "exp-none"):
+            await store.save_experiment({**base, "experiment_id": eid})
+        # 执行中：存在非终态作业
+        await store.save_job({"sample_id": "smp-1", "definition_id": "def-x",
+                              "definition_version": "v1", "job_id": "job-run",
+                              "experiment_id": "exp-running", "status": "running"})
+        # 已完成：全部终态 + 有结果
+        await store.save_job({"sample_id": "smp-2", "definition_id": "def-x",
+                              "definition_version": "v1", "job_id": "job-done",
+                              "experiment_id": "exp-done", "status": "succeeded"})
+        await store.save_result({"job_id": "job-done", "provenance": "automatic",
+                                 "metric_name": "def-x", "metric_version": "v1",
+                                 "status": "value", "typed_value": 0.9,
+                                 "evidence_hash": "c" * 64})
+        # 无结果：全部终态 + 无结果
+        await store.save_job({"sample_id": "smp-3", "definition_id": "def-x",
+                              "definition_version": "v1", "job_id": "job-none",
+                              "experiment_id": "exp-none", "status": "error"})
+
+        rows = {
+            row["experiment_id"]: row
+            for row in await service.list_experiments()
+        }
+        assert rows["exp-idle"]["display_status"] == "未执行"
+        assert rows["exp-running"]["display_status"] == "执行中"
+        assert rows["exp-done"]["display_status"] == "已完成"
+        assert rows["exp-none"]["display_status"] == "无结果"
+        # 原始 status 不回写、保持 created（T20 诚实语义不被派生覆盖）
+        assert all(row["status"] == "created" for row in rows.values())
+
     async def test_unknown_evaluator_definition_rejected(self, store):
         service = make_service(store)
         with pytest.raises(EvaluationNotFoundError):

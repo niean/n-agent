@@ -905,8 +905,7 @@ class TestRunShIsolationWiring:
         assert verify_after, "重启后必须发出身份复核只读命令"
         assert verify_after[0] < suites[0]
         assert [r["suite"] for r in records if "suite" in r] == [
-            "conversations.sh", "artifacts.sh", "otel_e2e.sh",
-            "evaluation_e2e.sh"]
+            "conversations.sh", "artifacts.sh", "otel_e2e.sh"]
         # 重启钉定到预检已证明专用的目标
         assert records[restarts[0]]["cpn"] == WIRING_DEDICATED
         # docker 层写操作只允许出现在全部套件结束之后的恢复阶段

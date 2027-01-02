@@ -268,6 +268,15 @@ class EvaluationExecutionService:
         page = await self.store.list_page(limit=limit, cursor=cursor)
         return {**page, "items": [self._public(row) for row in page["items"]]}
 
+    async def map_by_experiment_ids(self, experiment_ids):
+        """experiment_id -> {execution_id, name}（实验汇总执行任务列）。
+
+        同 experiment_id 多执行行时取创建序最后一行；无命中的 id 不出现在
+        返回映射中，由调用方按无关联处理。"""
+        rows = await self.store.find_by_experiment_ids(experiment_ids)
+        return {row["experiment_id"]: {"execution_id": row["execution_id"], "name": row["name"]}
+                for row in rows}
+
     async def _counts(self, experiment_id):
         jobs = await self.ledger.experiment_job_status_counts(experiment_id)
         counts = {"value": 0, "error": 0, "skipped": 0, "pending": sum(v for k,v in jobs.items() if k in _PENDING)}
