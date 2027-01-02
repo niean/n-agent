@@ -60,6 +60,7 @@
     let input;
     if (options && options.type === 'select') {
       input = document.createElement('select');
+      input.className = 'select-control';
       (options.items || []).forEach((item) => {
         const option = document.createElement('option');
         option.value = item.value;
@@ -85,6 +86,7 @@
 
   function checkbox(form, name, labelText, checked) {
     const label = document.createElement('label');
+    label.className = 'providers-form__checkbox';
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.name = name;
@@ -341,9 +343,6 @@
 
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeViewModal();
-    });
     document.body.appendChild(backdrop);
   }
 
@@ -439,6 +438,7 @@
     const typeLabel = document.createElement('label');
     typeLabel.textContent = '类型';
     const typeSelect = document.createElement('select');
+    typeSelect.className = 'select-control';
     typeSelect.name = 'provider_type';
     typeSelect.id = 'emp-provider_type';
     if (isEdit) typeSelect.disabled = true;

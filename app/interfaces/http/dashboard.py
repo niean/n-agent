@@ -768,8 +768,12 @@ def create_dashboard_router(
     async def health_dependencies():
         try:
             return health_provider()
-        except Exception as exc:  # pragma: no cover - defensive
-            return {"error": {"code": "health_check_failed", "message": str(exc)}}
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("health dependencies check failed")
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"code": "health_check_failed", "message": "health check failed"}},
+            )
 
     if provider_service is not None:
         _register_provider_routes(router, provider_service)
@@ -996,9 +1000,10 @@ def _session_error_response(exc: Exception) -> JSONResponse:
             status_code=422,
             content={"error": {"code": "session_title_invalid", "message": str(exc)}},
         )
+    logger.exception("session request failed")
     return JSONResponse(
         status_code=500,
-        content={"error": {"code": "session_error", "message": str(exc)}},
+        content={"error": {"code": "session_error", "message": "session operation failed"}},
     )
 
 
@@ -1010,7 +1015,8 @@ def _mcp_error_response(exc: Exception, refresh: bool = False) -> JSONResponse:
     if isinstance(exc, McpProbeError):
         code = "mcp_refresh_failed" if refresh else "mcp_probe_failed"
         return JSONResponse(status_code=502, content={"error": {"code": code, "message": str(exc)}})
-    return JSONResponse(status_code=500, content={"error": {"code": "mcp_error", "message": str(exc)}})
+    logger.exception("mcp request failed")
+    return JSONResponse(status_code=500, content={"error": {"code": "mcp_error", "message": "mcp operation failed"}})
 
 
 def _provider_error_response(exc: Exception) -> JSONResponse:
@@ -1034,9 +1040,10 @@ def _provider_error_response(exc: Exception) -> JSONResponse:
             status_code=422,
             content={"error": {"code": "provider_invalid", "message": str(exc)}},
         )
+    logger.exception("provider request failed")
     return JSONResponse(
         status_code=500,
-        content={"error": {"code": "provider_error", "message": str(exc)}},
+        content={"error": {"code": "provider_error", "message": "provider operation failed"}},
     )
 
 
@@ -1188,7 +1195,8 @@ def _knowledge_error_response(exc: Exception) -> JSONResponse:
         return JSONResponse(status_code=409, content={"error": {"code": "knowledge_base_duplicate", "message": str(exc)}})
     if isinstance(exc, KnowledgeProbeError):
         return JSONResponse(status_code=502, content={"error": {"code": "knowledge_probe_failed", "message": str(exc)}})
-    return JSONResponse(status_code=500, content={"error": {"code": "knowledge_base_error", "message": str(exc)}})
+    logger.exception("knowledge base request failed")
+    return JSONResponse(status_code=500, content={"error": {"code": "knowledge_base_error", "message": "knowledge base operation failed"}})
 
 
 def _knowledge_base_to_dict(base: KnowledgeBase) -> dict:
@@ -1506,8 +1514,14 @@ def _register_schedule_routes(
         try:
             executions = await schedule_service.list_all_executions(limit=limit, task_id=task_id)
             return [_scheduled_execution_to_dict(item) for item in executions]
-        except Exception as exc:
+        except (ScheduleServiceError, ScheduleDeliveryError) as exc:
             return _schedule_error_response(exc)
+        except Exception:
+            logger.exception("list all scheduled task executions failed")
+            return JSONResponse(
+                status_code=500,
+                content={"error": {"code": "scheduled_task_error", "message": "scheduled task operation failed"}},
+            )
 
     @router.get("/chat/scheduled-tasks/{task_id}")
     async def get_scheduled_task(task_id: str):
@@ -1574,9 +1588,10 @@ def _skill_error_response(exc: Exception) -> JSONResponse:
             status_code=422,
             content={"error": {"code": "skill_invalid", "message": str(exc)}},
         )
+    logger.exception("skill request failed")
     return JSONResponse(
         status_code=500,
-        content={"error": {"code": "skill_scan_failed", "message": str(exc)}},
+        content={"error": {"code": "skill_write_failed", "message": "skill operation failed"}},
     )
 
 
@@ -1775,8 +1790,14 @@ def _register_skill_routes(
     async def refresh_skills():
         try:
             report = await skill_service.scan_now()
-        except Exception as exc:
+        except (SkillNotFoundError, SkillValidationError) as exc:
             return _skill_error_response(exc)
+        except Exception:
+            logger.exception("skill refresh scan failed")
+            return JSONResponse(
+                status_code=500,
+                content={"error": {"code": "skill_scan_failed", "message": "skill scan failed"}},
+            )
         return {
             "skills_count": report.skills_count,
             "warnings": [
@@ -1952,7 +1973,8 @@ def _schedule_error_response(exc: Exception) -> JSONResponse:
         return JSONResponse(status_code=422, content={"error": {"code": "scheduled_task_delivery_context_invalid", "message": str(exc)}})
     if isinstance(exc, ScheduleValidationError):
         return JSONResponse(status_code=422, content={"error": {"code": "scheduled_task_invalid", "message": str(exc)}})
-    return JSONResponse(status_code=500, content={"error": {"code": "scheduled_task_error", "message": str(exc)}})
+    logger.exception("scheduled task request failed")
+    return JSONResponse(status_code=500, content={"error": {"code": "scheduled_task_error", "message": "scheduled task operation failed"}})
 
 
 

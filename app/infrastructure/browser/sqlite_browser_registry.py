@@ -15,6 +15,7 @@ from uuid import uuid4
 from app.domain.browser import (
     BrowserBackendType,
     BrowserSession,
+    BrowserSessionConflictError,
     BrowserSessionStatus,
 )
 
@@ -100,27 +101,33 @@ class SqliteBrowserSessionRegistry:
         now = datetime.now(timezone.utc).isoformat()
         created_at = (session.created_at or datetime.now(timezone.utc)).isoformat()
         updated_at = (session.updated_at or datetime.now(timezone.utc)).isoformat()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO browser_sessions(
-                    id, n_agent_session_id, backend_type, status, profile_ref,
-                    document_revision, pre_takeover_status, created_at, updated_at, closed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    session.id,
-                    session.bound_n_agent_session_id,
-                    session.backend_type.value,
-                    session.status.value,
-                    session.profile_ref,
-                    session.document_revision,
-                    session.pre_takeover_status.value if session.pre_takeover_status else None,
-                    created_at,
-                    updated_at,
-                    session.closed_at.isoformat() if session.closed_at else None,
-                ),
-            )
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO browser_sessions(
+                        id, n_agent_session_id, backend_type, status, profile_ref,
+                        document_revision, pre_takeover_status, created_at, updated_at, closed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session.id,
+                        session.bound_n_agent_session_id,
+                        session.backend_type.value,
+                        session.status.value,
+                        session.profile_ref,
+                        session.document_revision,
+                        session.pre_takeover_status.value if session.pre_takeover_status else None,
+                        created_at,
+                        updated_at,
+                        session.closed_at.isoformat() if session.closed_at else None,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            # Only the active-session index represents concurrent creation.
+            if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                raise
+            raise BrowserSessionConflictError("active browser session already exists") from exc
 
     async def get(self, session_id: str) -> BrowserSession | None:
         with self._connect() as conn:

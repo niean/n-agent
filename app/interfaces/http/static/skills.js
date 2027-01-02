@@ -290,7 +290,7 @@
       input = ui.el('textarea');
       input.rows = options.rows || 4;
     } else if (options && options.type === 'select') {
-      input = ui.el('select');
+      input = ui.el('select', 'select-control');
       (options.choices || []).forEach((choice) => {
         const option = ui.el('option');
         option.value = choice;
@@ -311,7 +311,7 @@
   }
 
   function checkbox(form, name, labelText, checked) {
-    const label = ui.el('label');
+    const label = ui.el('label', 'providers-form__checkbox');
     const input = ui.el('input');
     input.type = 'checkbox';
     input.name = name;
@@ -452,9 +452,6 @@
     content.append(header, pre);
     dialog.appendChild(content);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeDetail();
-    });
     document.body.appendChild(backdrop);
     close.focus();
   }
@@ -497,9 +494,6 @@
     content.append(header, summaryDiv, pre);
     dialog.appendChild(content);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeDiffModal();
-    });
     document.body.appendChild(backdrop);
     close.focus();
   }

@@ -105,8 +105,7 @@ _EVENT_CHANGE_REVISED = "change_revised"
 _EVENT_CANCELLED = "cancelled"
 _EVENT_RETRIED = "retried"
 
-# Approval note length cap (trim'd code points). Defends worker_context budget
-# and aligns with task_routes._NOTE_MAX.
+# Fallback approval note limit when no task configuration provider is set.
 _NOTE_MAX_CODEPOINTS = 2000
 
 # Event kinds surfaced in the worker context "progress" segment

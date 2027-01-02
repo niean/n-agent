@@ -20,6 +20,16 @@
     return String(v);
   }
 
+  function formatTimeUtc8(value) {
+    if (!value) return '-';
+    const d = new Date(value);
+    if (isNaN(d.getTime())) return String(value);
+    // East-8 (Asia/Shanghai) regardless of browser timezone, same as host.js
+    const tz = new Date(d.getTime() + 8 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${tz.getUTCFullYear()}-${pad(tz.getUTCMonth() + 1)}-${pad(tz.getUTCDate())} ${pad(tz.getUTCHours())}:${pad(tz.getUTCMinutes())}:${pad(tz.getUTCSeconds())}`;
+  }
+
   function getRoot() { return document.getElementById('tab-observations-modules'); }
 
   function badgeVariant(status) {
@@ -134,6 +144,10 @@
     if (info && typeof info === 'object') {
       Object.entries(info).forEach(([k, v]) => {
         if (k === 'status') return;
+        if (k === 'last_successful_tick_at') {
+          fields.push([labelOf(k), formatTimeUtc8(v)]);
+          return;
+        }
         fields.push([labelOf(k), formatValue(v)]);
       });
     }

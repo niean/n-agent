@@ -218,14 +218,12 @@
     form.appendChild(header);
 
     const loading = document.createElement('div');
+    loading.className = 'loading-state';
     loading.textContent = '加载中...';
     form.appendChild(loading);
 
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeDetailModal();
-    });
     document.body.appendChild(backdrop);
     close.focus();
 
@@ -272,7 +270,7 @@
       form.textContent = '';
       form.appendChild(header);
       const error = document.createElement('div');
-      error.className = 'badge badge--danger';
+      error.className = 'error-state';
       error.textContent = '加载失败: ' + (err && err.message ? err.message : err);
       form.appendChild(error);
       const actions = document.createElement('div');

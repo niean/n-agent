@@ -621,7 +621,6 @@
 
     function close() { backdrop.remove(); }
     closeBtn.addEventListener('click', close);
-    backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) close(); });
   }
 
   function renderRecords(container, records) {
@@ -769,7 +768,6 @@
 
     function close() { backdrop.remove(); }
     closeBtn.addEventListener('click', close);
-    backdrop.addEventListener('click', (ev) => { if (ev.target === backdrop) close(); });
   }
 
   function renderCompressions(container, compressions) {

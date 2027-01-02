@@ -10,6 +10,16 @@
 
   let plugins = [];
 
+  function formatTime(value) {
+    if (!value) return '-';
+    const d = new Date(value);
+    if (isNaN(d.getTime())) return String(value);
+    // East-8 (Asia/Shanghai) regardless of browser timezone, same as host.js
+    const tz = new Date(d.getTime() + 8 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${tz.getUTCFullYear()}-${pad(tz.getUTCMonth() + 1)}-${pad(tz.getUTCDate())} ${pad(tz.getUTCHours())}:${pad(tz.getUTCMinutes())}:${pad(tz.getUTCSeconds())}`;
+  }
+
   function render() {
     const node = root();
     if (!node) return;
@@ -169,7 +179,7 @@
       ['Enabled', plugin.enabled ? 'true' : 'false'],
       ['Last Scan Status', plugin.last_scan_status || ''],
       ['Last Scan Error', plugin.last_scan_error || ''],
-      ['Last Scanned At', plugin.last_scanned_at || ''],
+      ['Last Scanned At', formatTime(plugin.last_scanned_at)],
     ];
     fields.forEach(([label, value]) => ui.appendText(list, label, value));
     if (plugin.capabilities && plugin.capabilities.unsupported && plugin.capabilities.unsupported.length) {
@@ -264,9 +274,6 @@
 
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) backdrop.remove();
-    });
     document.body.appendChild(backdrop);
     closeBtn.focus();
   }
@@ -373,9 +380,6 @@
 
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) backdrop.remove();
-    });
     document.body.appendChild(backdrop);
     closeBtn.focus();
   }

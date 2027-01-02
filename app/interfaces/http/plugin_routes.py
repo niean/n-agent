@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from typing import Any
 
 from fastapi import APIRouter, Body, Response
@@ -7,6 +9,8 @@ from fastapi.responses import JSONResponse
 
 from app.application.plugin_service import PluginService
 from app.domain.plugin import PluginNotFoundError, PluginValidationError
+
+logger = logging.getLogger(__name__)
 
 
 def register_plugin_routes(router: APIRouter, service: PluginService) -> None:
@@ -19,8 +23,9 @@ def register_plugin_routes(router: APIRouter, service: PluginService) -> None:
     async def refresh_plugins():
         try:
             await service.refresh()
-        except Exception as exc:
-            return _plugin_error_response("plugin_scan_failed", str(exc), 500)
+        except Exception:
+            logger.exception("plugin refresh failed")
+            return _plugin_error_response("plugin_scan_failed", "plugin scan failed", 500)
         return {"ok": True}
 
     @router.patch("/chat/plugins/{key:path}/enabled")
@@ -32,8 +37,11 @@ def register_plugin_routes(router: APIRouter, service: PluginService) -> None:
             plugin = await service.set_enabled(key, enabled)
         except PluginNotFoundError:
             return _plugin_error_response("plugin_not_found", f"plugin not found: {key}", 404)
-        except Exception as exc:
+        except PluginValidationError as exc:
             return _plugin_error_response("plugin_invalid", str(exc), 422)
+        except Exception:
+            logger.exception("plugin set_enabled failed: %s", key)
+            return _plugin_error_response("plugin_invalid", "plugin update failed", 500)
         return plugin.to_public_view()
 
     @router.patch("/chat/plugins/{key:path}/config")
@@ -46,8 +54,9 @@ def register_plugin_routes(router: APIRouter, service: PluginService) -> None:
             return _plugin_error_response("plugin_not_found", f"plugin not found: {key}", 404)
         except PluginValidationError as exc:
             return _plugin_error_response("plugin_invalid", str(exc), 422)
-        except Exception as exc:
-            return _plugin_error_response("plugin_invalid", str(exc), 422)
+        except Exception:
+            logger.exception("plugin update_config failed: %s", key)
+            return _plugin_error_response("plugin_invalid", "plugin update failed", 500)
         return plugin.to_public_view()
 
     @router.get("/chat/plugins/{key:path}")

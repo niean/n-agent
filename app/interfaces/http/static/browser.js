@@ -431,7 +431,7 @@
     wrap.appendChild(title);
     const actions = state.actions || [];
     if (actions.length === 0) {
-      const empty = el('div', 'muted');
+      const empty = el('div', 'empty-state');
       empty.textContent = '暂无操作记录';
       wrap.appendChild(empty);
       return wrap;
@@ -715,10 +715,13 @@
         row.appendChild(cell);
       });
       const actions = document.createElement('td');
-      actions.className = 'row-actions';
-      actions.appendChild(button('详情', 'btn', () => openBrowserDetail(
+      actions.className = 'row-actions-cell';
+      const actionGroup = document.createElement('div');
+      actionGroup.className = 'row-actions';
+      actionGroup.appendChild(button('详情', 'btn', () => openBrowserDetail(
         entry.n_agent_session_id, entry.browser_session_id,
       )));
+      actions.appendChild(actionGroup);
       row.appendChild(actions);
       tbody.appendChild(row);
     });

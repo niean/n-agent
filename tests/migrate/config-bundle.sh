@@ -84,10 +84,22 @@ $haystack"
     return 0
   }
 
-  # Run python inside the container with $CDIR exported. Requires -i: the
-  # heredoc arrives on the container's stdin.
+  # Run python inside the container with $CDIR exported. The heredoc is
+  # staged to a host temp file and copied into the container (docker cp),
+  # so the interpreter runs without a docker exec stdin pipe (no -i).
   cpy() {
-    docker exec -i -e CDIR="$CDIR" -e RUN_TAG="$RUN_TAG" "$CONTAINER" python3 -
+    local staged="$HOST_TMP/cpy-$RUN_TAG.py"
+    local container_py="/tmp/config-bundle-cpy-$RUN_TAG.py"
+    local rc=0
+    cat > "$staged"
+    docker cp "$staged" "$CONTAINER":"$container_py" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      docker exec -e CDIR="$CDIR" -e RUN_TAG="$RUN_TAG" "$CONTAINER" \
+        python3 "$container_py" || rc=$?
+    fi
+    rm -f "$staged"
+    docker exec "$CONTAINER" rm -f "$container_py" >/dev/null 2>&1 || true
+    return "$rc"
   }
 
   # Run the in-container CLI against one of this suite's throwaway databases.
@@ -571,11 +583,13 @@ with open(f"{cdir}/degraded.json", "w", encoding="utf-8") as handle:
 print("OK degraded fixture written")
 PYEOF
 
-  # --stdin needs docker exec -i, otherwise the container's stdin is empty.
+  # --file reads the document inside the container: degraded.json was written
+  # into $CDIR by the fixture step above, so the import runs without a stdin
+  # pipe (no docker exec -i) and with the same {bundle, pre_existing} parsing
+  # path as --stdin (_read_import_document).
   degraded_report="$(
-    docker exec "$CONTAINER" cat "$CDIR/degraded.json" |
-      docker exec -i -e N_AGENT_SQLITE_PATH="$CDIR/target/target.db" "$CONTAINER" \
-        n-agent config import --stdin --json --mode merge
+    docker exec -e N_AGENT_SQLITE_PATH="$CDIR/target/target.db" "$CONTAINER" \
+      n-agent config import --file "$CDIR/degraded.json" --json --mode merge
   )"
   printf '%s\n' "$degraded_report" > "$HOST_TMP/degraded-report.json"
   python3 - "$HOST_TMP/degraded-report.json" <<'PYEOF'

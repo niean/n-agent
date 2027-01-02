@@ -521,7 +521,7 @@ async function testApprovalNoteTextareaAndSubmit() {
 
   const noteInput = byId['tasks-approval-note'];
   ok(!!noteInput, 'approval note textarea registered by id');
-  ok(noteInput && noteInput.maxLength === 2000, 'note textarea maxLength 2000');
+  ok(noteInput && !(noteInput.maxLength > 0), 'approval length is governed by the current service configuration');
   if (!noteInput) return;
   noteInput.value = '  proceed  ';
 

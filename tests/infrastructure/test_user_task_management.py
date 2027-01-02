@@ -23,12 +23,30 @@ from app.domain.task import (
     TaskValidationError,
     TaskWorkspaceKind,
 )
+from app.domain.task_config import TaskConfig
 from app.domain.tool import (
     ToolCallRequest,
     ToolExecutionContext,
     ToolResultStatus,
 )
 from app.infrastructure.tools.user_task_management import UserTaskToolExecutor
+
+
+class FakeTaskConfigProvider:
+    """TaskConfigProvider fake：返回预设 TaskConfig；可注入异常模拟热读失败。"""
+
+    def __init__(self, config: TaskConfig | None = None,
+                 exc: Exception | None = None):
+        self.config = config
+        self.exc = exc
+        self.current_calls = 0
+
+    async def current(self) -> TaskConfig:
+        self.current_calls += 1
+        if self.exc is not None:
+            raise self.exc
+        assert self.config is not None
+        return self.config
 
 
 def _task(*, id="t_1", title="标题", body="目标", origin_session_id="sess-1",
@@ -706,6 +724,62 @@ async def test_approve_task_note_too_long():
     res = await ex.execute(req, _ctx(session_id="sess-1"))
     assert res.status is ToolResultStatus.ERROR
     assert _payload(res)["error"] == "note_too_long"
+    assert svc.approval_calls == []
+
+
+@pytest.mark.asyncio
+async def test_approve_task_note_limit_hot_read_from_provider():
+    """C 类 note_max_codepoints 经 provider 热读生效（放宽后 2500 字通过）。"""
+    svc = FakeUserTaskService()
+    svc.tasks_by_id["t_1"] = _task(id="t_1", origin_session_id="sess-1",
+                                     status=TaskStatus.WAITING_APPROVAL)
+    provider = FakeTaskConfigProvider(
+        config=TaskConfig(note_max_codepoints=3000),
+    )
+    ex = UserTaskToolExecutor(svc, task_config_provider=provider)
+    req = ToolCallRequest(id="c", name="approve_task",
+                          arguments={"task_id": "t_1", "note": "字" * 2500})
+    res = await ex.execute(req, _ctx(session_id="sess-1"))
+    assert res.status is ToolResultStatus.SUCCESS
+    assert provider.current_calls == 1
+    assert svc.approval_calls[0]["note"] == "字" * 2500
+
+
+@pytest.mark.asyncio
+async def test_approve_task_note_limit_lowered_by_provider():
+    """provider 调低 note_max_codepoints 后超限返回 note_too_long。"""
+    svc = FakeUserTaskService()
+    svc.tasks_by_id["t_1"] = _task(id="t_1", origin_session_id="sess-1",
+                                     status=TaskStatus.WAITING_APPROVAL)
+    provider = FakeTaskConfigProvider(
+        config=TaskConfig(note_max_codepoints=10),
+    )
+    ex = UserTaskToolExecutor(svc, task_config_provider=provider)
+    req = ToolCallRequest(id="c", name="approve_task",
+                          arguments={"task_id": "t_1", "note": "字" * 11})
+    res = await ex.execute(req, _ctx(session_id="sess-1"))
+    assert res.status is ToolResultStatus.ERROR
+    assert _payload(res)["error"] == "note_too_long"
+    assert svc.approval_calls == []
+
+
+@pytest.mark.asyncio
+async def test_approve_task_note_limit_fallback_on_provider_error():
+    """provider 热读失败时回退本地常量 2000（2001 字 -> note_too_long）。"""
+    svc = FakeUserTaskService()
+    svc.tasks_by_id["t_1"] = _task(id="t_1", origin_session_id="sess-1",
+                                     status=TaskStatus.WAITING_APPROVAL)
+    provider = FakeTaskConfigProvider(
+        config=TaskConfig(note_max_codepoints=3000),
+        exc=RuntimeError("provider unavailable"),
+    )
+    ex = UserTaskToolExecutor(svc, task_config_provider=provider)
+    req = ToolCallRequest(id="c", name="approve_task",
+                          arguments={"task_id": "t_1", "note": "字" * 2001})
+    res = await ex.execute(req, _ctx(session_id="sess-1"))
+    assert res.status is ToolResultStatus.ERROR
+    assert _payload(res)["error"] == "note_too_long"
+    assert provider.current_calls == 1
     assert svc.approval_calls == []
 
 

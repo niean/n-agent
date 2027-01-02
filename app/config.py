@@ -8,6 +8,12 @@ from zoneinfo import ZoneInfo
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.domain.task_config import (
+    TaskConfig,
+    TaskConfigValidationError,
+    validate_task_config,
+)
+
 
 class Settings(BaseSettings):
     provider_base_url: str = Field(default="http://localhost:11434/v1")
@@ -546,24 +552,30 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_task_subsystem(self) -> "Settings":
-        # lease 由 heartbeat 续租，max_runtime 可大于初始 lease，禁止加入
-        # max_runtime < lease 的错误约束。
-        if self.task_heartbeat_timeout_seconds >= self.task_lease_seconds:
-            raise ValueError(
-                "task_heartbeat_timeout_seconds must be less than "
-                "task_lease_seconds"
+        # 重叠的跨字段规则复用 domain 层单一权威校验（与
+        # app/application/task_config_service.py 的 DB 覆盖层共用），
+        # 构造 TaskConfig 的字段映射与 _env_config 保持一致。
+        try:
+            validate_task_config(
+                TaskConfig(
+                    task_max_concurrency=self.task_max_concurrency,
+                    task_lease_seconds=self.task_lease_seconds,
+                    task_heartbeat_timeout_seconds=self.task_heartbeat_timeout_seconds,
+                    task_max_runtime_seconds=self.task_max_runtime_seconds,
+                    task_goal_max_turns=self.task_goal_max_turns,
+                    task_attachment_max_bytes=self.task_attachment_max_bytes,
+                    task_attachment_task_max_bytes=self.task_attachment_task_max_bytes,
+                    task_failure_limit=self.task_failure_limit,
+                    note_max_codepoints=self.task_note_max_codepoints,
+                ),
+                self.task_dispatch_interval_seconds,
             )
-        if self.task_dispatch_interval_seconds >= self.task_lease_seconds:
-            raise ValueError(
-                "task_dispatch_interval_seconds must be less than "
-                "task_lease_seconds"
-            )
-        if self.task_attachment_task_max_bytes < self.task_attachment_max_bytes:
-            raise ValueError(
-                "task_attachment_task_max_bytes must be >= "
-                "task_attachment_max_bytes"
-            )
+        except TaskConfigValidationError as exc:
+            # 统一为 ValueError，保持启动 fail-fast 且由 pydantic 包装成
+            # ValidationError（与既有测试口径一致）。
+            raise ValueError(str(exc)) from exc
         # attachments_root: 拒绝 ".." 穿越；不以字符串前缀代替路径校验
+        #（路径字段不入 TaskConfig，校验保留在 Settings 本地）
         if any(part == ".." for part in self.task_attachments_root.parts):
             raise ValueError(
                 "task_attachments_root must not contain '..' traversal"

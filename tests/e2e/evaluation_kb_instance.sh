@@ -11,9 +11,11 @@ collection="e2e-kb-index-$tag"
 kb_id=""
 model_id=""
 vector_id=""
+init_py=""
 cleanup() {
   local rc=$?
   trap - EXIT
+  [ -z "$init_py" ] || rm -f "$init_py"
   if [ -n "$kb_id" ]; then docker rm -fv "$kb_id" >/dev/null || rc=1; fi
   if [ -n "$model_id" ]; then docker rm -fv "$model_id" >/dev/null || rc=1; fi
   if [ -n "$vector_id" ]; then docker rm -fv "$vector_id" >/dev/null || rc=1; fi
@@ -35,7 +37,9 @@ kb_id="$(docker run --pull=never -d --network "container:$vector_id" \
   -e N_KB_EMBEDDING_BASE_URL=http://127.0.0.1:11434 -e N_KB_EMBEDDING_TIMEOUT_SECONDS=120 \
   n-kb-n-kb)"
 # 检索前建立空集合，以真实 embedding 维数初始化，禁止在探测中写入默认库。
-docker exec -i "$kb_id" python - "$collection" <<'PY'
+# 初始化脚本经 docker cp 送入容器后执行，不占用 docker exec stdin（无 -i）。
+init_py="$(mktemp "${TMPDIR:-/tmp}/e2e-kb-init-$tag.XXXXXX")"
+cat > "$init_py" <<'PY'
 import sys, time, httpx
 from qdrant_client import QdrantClient, models
 for _ in range(60):
@@ -53,6 +57,10 @@ QdrantClient(url="http://127.0.0.1:6333").create_collection(
     sys.argv[1], vectors_config=models.VectorParams(
         size=len(embedding["embeddings"][0]), distance=models.Distance.COSINE))
 PY
+docker cp "$init_py" "$kb_id":/tmp/e2e-kb-init-$tag.py
+docker exec "$kb_id" python /tmp/e2e-kb-init-$tag.py "$collection"
+rm -f "$init_py"
+docker exec "$kb_id" rm -f /tmp/e2e-kb-init-$tag.py >/dev/null 2>&1 || true
 docker run --rm --pull=never --network "container:$vector_id" \
   -e N_AGENT_KB_ENABLED=true -e N_AGENT_KB_BASE_URL=http://127.0.0.1:8212 \
   -e N_AGENT_E2E_KB_RUN_TAG="$tag" -e PYTHONPATH=/app \

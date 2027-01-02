@@ -603,6 +603,7 @@ def test_scheduled_tasks_executions_all_route_passes_params_and_maps_errors(tmp_
     failed = client.get("/chat/scheduled-tasks/executions")
     assert failed.status_code == 500
     assert failed.json()["error"]["code"] == "scheduled_task_error"
+    assert failed.json()["error"]["message"] == "scheduled task operation failed"
     schedule.all_error = None
 
 
@@ -788,6 +789,23 @@ def test_chat_health_dependencies_endpoint(tmp_path):
     assert payload["provider"]["status"] == "ok"
     assert payload["memory"]["status"] == "ok"
     assert payload["knowledge"]["enabled"] is True
+
+
+def test_chat_health_dependencies_failure_returns_503_envelope(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "sessions.db")
+
+    def boom():
+        raise RuntimeError("deps exploded at /private/var/secret")
+
+    client = TestClient(_build_app(store, health=boom))
+
+    response = client.get("/chat/health/dependencies")
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"]["code"] == "health_check_failed"
+    assert body["error"]["message"] == "health check failed"
+    assert "/private" not in response.text
 
 
 def test_admin_models_endpoint_returns_real_provider_models(tmp_path):

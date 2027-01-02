@@ -456,6 +456,16 @@ body.modal-open { overflow: hidden; }
 /* 任务安全编辑 modal：表单项之间 5px 间隔。 */
 .providers-form__body { display: flex; flex-direction: column; gap: 5px; }
 .providers-form__hint { font-size: 12px; }
+/* 复选框选项 label：覆盖全局 label 与 .providers-form label 的
+   flex-direction:column，checkbox 与文字同行且垂直居中（对齐
+   .evaluations-checkbox-label 既有约定；双类选择器保证特异性胜出）。
+   input 恢复自身宽度，避免被全局 label 子元素 width:100% 拉伸。
+   .mcp-tool-row 内的工具启用 checkbox 不在 providers-form 容器内，
+   需并列同组选择器保证规则实际生效。 */
+.providers-form label.providers-form__checkbox,
+.mcp-tool-row label.providers-form__checkbox { display: flex; flex-direction: row; align-items: center; gap: 6px; margin: 0; }
+.providers-form label.providers-form__checkbox > input[type="checkbox"],
+.mcp-tool-row label.providers-form__checkbox > input[type="checkbox"] { flex: 0 0 auto; width: auto; }
 #chat-session-search-modal .session-search-modal__dialog { display: flex; flex-direction: column; height: 480px; min-height: 0; overflow: hidden; }
 #chat-session-search-modal .session-search-modal__form { flex: 1 1 auto; min-height: 0; }
 #chat-session-search-modal #chat-session-search-status { min-height: 1.25em; margin: 0; color: var(--color-fg-muted); font-size: 13px; }
@@ -1025,7 +1035,6 @@ body:not(.sidebar-expanded) .sidebar__item--child.sidebar__item--active { border
 /* 附件上传：隐藏原生 file 控件（由「选择文件」按钮触发）；文件名占满剩余空间，长名截断 */
 .tasks-detail__file-input { display: none; }
 .tasks-detail__file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-size-md); }
-.tasks-error { color: #b91c1c; padding: 8px; }
 .tasks-detail-page { display: flex; flex-direction: column; gap: 0; }
 .tasks-detail-header { display: flex; align-items: center; gap: 12px; padding: 8px 0 16px; font-size: 13px; }
 .tasks-detail-header__back { color: var(--color-primary); text-decoration: none; }

@@ -188,10 +188,11 @@
       appendCell(tr, it.target);
       appendBadgeCell(tr, it.status || '-', it.status === 'success' ? 'success' : (it.status === 'error' || it.status === 'timeout' ? 'danger' : 'warning'));
       appendCell(tr, it.duration_ms);
-      const actions = document.createElement('td'); actions.className = 'row-actions';
+      const actions = document.createElement('td'); actions.className = 'row-actions-cell';
+      const actionGroup = document.createElement('div'); actionGroup.className = 'row-actions';
       const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn'; btn.textContent = '详情';
       btn.addEventListener('click', () => openDetailModal(it));
-      actions.appendChild(btn); tr.appendChild(actions);
+      actionGroup.appendChild(btn); actions.appendChild(actionGroup); tr.appendChild(actions);
       tbody.appendChild(tr);
     });
     table.appendChild(tbody); node.appendChild(table);

@@ -8,8 +8,19 @@ stable 200 unavailable contract instead of a 404.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Path, Query
+import logging
+
+from fastapi import APIRouter, Path, Query
 from fastapi.responses import JSONResponse
+
+logger = logging.getLogger(__name__)
+
+
+def _host_error_response(code: str, message: str, status_code: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": {"code": code, "message": message}},
+    )
 
 
 def register_host_terminal_routes(router: APIRouter, service) -> None:
@@ -18,7 +29,8 @@ def register_host_terminal_routes(router: APIRouter, service) -> None:
         try:
             return await service.list_script_grants()
         except Exception:
-            raise HTTPException(503, "host_script_grants_unavailable") from None
+            logger.exception("host script grants list failed")
+            return _host_error_response("host_script_grants_unavailable", "host script grants unavailable", 503)
 
     @router.post("/chat/host/script-grants/{revision}/revoke")
     async def revoke_script_grant(revision: int = Path(..., ge=1)):
@@ -27,12 +39,14 @@ def register_host_terminal_routes(router: APIRouter, service) -> None:
         except ValueError as exc:
             code = str(exc)
             if code == "host_script_grants_stale_revision":
-                raise HTTPException(409, code) from None
+                return _host_error_response(code, "script grant revision is stale; refresh and retry", 409)
             if code == "host_script_grants_disabled":
-                raise HTTPException(503, code) from None
-            raise HTTPException(503, "host_script_grants_unavailable") from None
+                return _host_error_response(code, "host script grants are disabled", 503)
+            logger.exception("host script grant revoke failed: revision=%s", revision)
+            return _host_error_response("host_script_grants_unavailable", "host script grants unavailable", 503)
         except Exception:
-            raise HTTPException(503, "host_script_grants_unavailable") from None
+            logger.exception("host script grant revoke failed: revision=%s", revision)
+            return _host_error_response("host_script_grants_unavailable", "host script grants unavailable", 503)
         return JSONResponse(result, status_code=200 if result["success"] else 202)
 
     @router.get("/chat/host/status")

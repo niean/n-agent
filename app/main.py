@@ -3404,7 +3404,9 @@ def build_application_services(
         # realtime 可见、SAFE_ONLY 默认隐藏，worker/judge 不得 grant 这五个
         # 名字（防递归）。spec: spec-260720-chat-natural-language-task.md,
         # spec-260721-chat-nl-approval.md
-        user_task_executor = UserTaskToolExecutor(task_service)
+        user_task_executor = UserTaskToolExecutor(
+            task_service, task_config_provider=task_config_service,
+        )
         # 启动时断言五个用户侧工具名未与既有 static/dynamic 定义或 route 冲突
         # （spec）。
         _existing_tool_names = {d.name for d in tool_service.list_definitions()}

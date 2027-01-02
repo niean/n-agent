@@ -23,6 +23,7 @@ spec: spec-260720-chat-natural-language-task.md, spec-260721-chat-nl-approval.md
 from __future__ import annotations
 
 import json
+import logging
 import time
 from datetime import timezone
 from typing import Any, Protocol
@@ -44,6 +45,7 @@ from app.domain.task import (
     TaskStatus,
     TaskValidationError,
 )
+from app.domain.task_config import TaskConfigProvider
 from app.domain.tool import (
     ToolCallRequest,
     ToolExecutionContext,
@@ -57,6 +59,8 @@ _TITLE_MAX_CODEPOINTS = 80
 _LIST_PAGE_LIMIT = 200
 _TASK_STATUS_VALUES = frozenset(s.value for s in TaskStatus)
 _NOTE_MAX_CODEPOINTS = 2000
+
+logger = logging.getLogger(__name__)
 _APPROVAL_ALLOWED_FIELDS = frozenset({"task_id", "note"})
 _APPROVAL_DECISION_APPROVE = "approved"
 _APPROVAL_DECISION_REJECT = "rejected"
@@ -121,8 +125,14 @@ class UserTaskToolExecutor(ToolExecutor):
     不硬编码。``terminal=False``：审批决策不是对话终态。
     """
 
-    def __init__(self, service: UserTaskServiceProtocol):
+    def __init__(
+        self,
+        service: UserTaskServiceProtocol,
+        task_config_provider: TaskConfigProvider | None = None,
+    ):
         self.service = service
+        # C 类 note_max_codepoints 热读来源；None 时回退模块级常量（向后兼容）。
+        self._task_config_provider = task_config_provider
 
     async def execute(
         self,
@@ -317,7 +327,7 @@ class UserTaskToolExecutor(ToolExecutor):
     async def _handle_approve(
         self, request: ToolCallRequest, ctx: ToolExecutionContext,
     ) -> dict[str, Any]:
-        task_id_raw, note = self._parse_approval_args(request, required=False)
+        task_id_raw, note = await self._parse_approval_args(request, required=False)
         task = await self._resolve_task(task_id_raw, ctx)
         result = await self.service.approve_change(task.id, note=note)
         return _approval_success_payload(task, result)
@@ -325,7 +335,7 @@ class UserTaskToolExecutor(ToolExecutor):
     async def _handle_reject(
         self, request: ToolCallRequest, ctx: ToolExecutionContext,
     ) -> dict[str, Any]:
-        task_id_raw, note = self._parse_approval_args(request, required=False)
+        task_id_raw, note = await self._parse_approval_args(request, required=False)
         task = await self._resolve_task(task_id_raw, ctx)
         result = await self.service.reject_change(task.id, note=note)
         return _approval_success_payload(task, result)
@@ -333,7 +343,7 @@ class UserTaskToolExecutor(ToolExecutor):
     async def _handle_revise(
         self, request: ToolCallRequest, ctx: ToolExecutionContext,
     ) -> dict[str, Any]:
-        task_id_raw, note = self._parse_approval_args(request, required=True)
+        task_id_raw, note = await self._parse_approval_args(request, required=True)
         task = await self._resolve_task(task_id_raw, ctx)
         result = await self.service.revise_change(task.id, note)
         return _approval_success_payload(task, result)
@@ -342,7 +352,7 @@ class UserTaskToolExecutor(ToolExecutor):
     # approval helpers
     # ------------------------------------------------------------------
 
-    def _parse_approval_args(
+    async def _parse_approval_args(
         self, request: ToolCallRequest, *, required: bool,
     ) -> tuple[str | None, str | None]:
         """Parse and validate ``task_id`` + ``note`` from approval tool arguments.
@@ -372,7 +382,9 @@ class UserTaskToolExecutor(ToolExecutor):
         else:
             raise _UserTaskInvalid("invalid_arguments")
 
-        note = _validate_note(args.get("note"), required=required)
+        note = await _validate_note(
+            args.get("note"), required=required, provider=self._task_config_provider,
+        )
         return task_id, note
 
     async def _resolve_task(
@@ -462,16 +474,33 @@ def _dt_str(dt: Any) -> str | None:
     return str(dt)
 
 
-def _validate_note(value: Any, *, required: bool) -> str | None:
+async def _validate_note(
+    value: Any,
+    *,
+    required: bool,
+    provider: TaskConfigProvider | None = None,
+) -> str | None:
     """Normalize an approval ``note`` argument.
 
     - ``None`` (absent or explicit null): ``required`` -> ``note_required``;
       otherwise -> ``None``.
     - Non-string -> ``invalid_arguments``.
     - Trimmed empty: ``required`` -> ``note_required``; otherwise -> ``None``.
-    - Trimmed length > ``_NOTE_MAX_CODEPOINTS`` -> ``note_too_long``.
+    - Trimmed length > note_max_codepoints -> ``note_too_long``.
     - Otherwise -> trimmed string.
+
+    ``note_max_codepoints``（C 类）经 ``provider.current()`` 热读；provider
+    缺省或热读失败时回退模块级常量 ``_NOTE_MAX_CODEPOINTS``。
     """
+    limit = _NOTE_MAX_CODEPOINTS
+    if provider is not None:
+        try:
+            limit = (await provider.current()).note_max_codepoints
+        except Exception:
+            logger.exception(
+                "task config hot read failed; falling back to default note_max_codepoints"
+            )
+            limit = _NOTE_MAX_CODEPOINTS
     if value is None:
         if required:
             raise _UserTaskInvalid("note_required")
@@ -483,7 +512,7 @@ def _validate_note(value: Any, *, required: bool) -> str | None:
         if required:
             raise _UserTaskInvalid("note_required")
         return None
-    if len(trimmed) > _NOTE_MAX_CODEPOINTS:
+    if len(trimmed) > limit:
         raise _UserTaskInvalid("note_too_long")
     return trimmed
 

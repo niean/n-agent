@@ -270,3 +270,42 @@ async def test_update_config_stores_secret(tmp_path):
     assert resp.status_code == 200
     list_resp = client.get("/chat/plugins")
     assert "secret-value" not in list_resp.text
+
+
+@pytest.mark.asyncio
+async def test_refresh_failure_returns_fixed_envelope(tmp_path, monkeypatch):
+    service = _make_service(tmp_path)
+
+    async def boom():
+        raise RuntimeError("scan exploded at /private/var/secret")
+
+    monkeypatch.setattr(service, "refresh", boom)
+    app = _make_app(service)
+    client = TestClient(app)
+    resp = client.post("/chat/plugins:refresh")
+    assert resp.status_code == 500
+    body = resp.json()
+    assert body["error"]["code"] == "plugin_scan_failed"
+    assert body["error"]["message"] == "plugin scan failed"
+    assert "/private" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_set_enabled_unknown_error_returns_fixed_500(tmp_path, monkeypatch):
+    service = _make_service(tmp_path)
+    await service._registry.upsert_plugin(
+        Plugin(id="plg-hello", key="hello", name="hello", source=PluginSource.BUNDLED)
+    )
+
+    async def boom(key, enabled):
+        raise RuntimeError("storage exploded at /private/var/db")
+
+    monkeypatch.setattr(service, "set_enabled", boom)
+    app = _make_app(service)
+    client = TestClient(app)
+    resp = client.patch("/chat/plugins/hello/enabled", json={"enabled": True})
+    assert resp.status_code == 500
+    body = resp.json()
+    assert body["error"]["code"] == "plugin_invalid"
+    assert body["error"]["message"] == "plugin update failed"
+    assert "/private" not in resp.text

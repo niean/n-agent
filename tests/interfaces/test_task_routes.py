@@ -1206,3 +1206,79 @@ def asyncio_run(coro):
     if "error" in box:
         raise box["error"]
     return box.get("value")
+
+
+@pytest.mark.asyncio
+async def test_attachment_download_oserror_returns_fixed_message(client, task_service, monkeypatch):
+    """OSError while reading an attachment never leaks the exception text."""
+    task = await task_service.create_task(title="T", created_by="u")
+    resp = client.post(
+        f"/chat/tasks/{task.id}/attachments",
+        files={"file": ("a.md", b"hello", "text/markdown")},
+        data={"uploaded_by": "alice"},
+    )
+    assert resp.status_code == 200
+    att = resp.json()
+
+    def boom(self):
+        raise OSError(13, "Permission denied at /private/var/secret")
+
+    monkeypatch.setattr(Path, "read_bytes", boom)
+    resp = client.get(f"/chat/tasks/attachments/{att['id']}")
+    assert resp.status_code == 404
+    body = resp.json()
+    assert body["error"]["code"] == "attachment_not_found"
+    assert body["error"]["message"] == "attachment file unavailable"
+    assert "/private" not in resp.text
+
+
+def test_scrub_message_replaces_absolute_path_tokens():
+    from app.interfaces.http.task_routes import _scrub_message
+
+    assert _scrub_message("read failed: /private/var/db/app.db corrupt") == "read failed: <path> corrupt"
+    assert _scrub_message("sqlite3.OperationalError: no such table") == "registry error"
+    assert _scrub_message("no path here") == "no path here"
+    # URL paths and bare relative fragments must stay untouched.
+    assert _scrub_message("url http://localhost:8202/v1 kept") == "url http://localhost:8202/v1 kept"
+    assert _scrub_message("frac 1/2 kept") == "frac 1/2 kept"
+
+
+def test_board_hides_unexpected_error_details(client, task_service, monkeypatch):
+    async def fail(**kwargs):
+        raise RuntimeError("token=private, file=/Users/张三/My Data/tasks.db")
+
+    monkeypatch.setattr(task_service, "list_tasks", fail)
+    response = client.get("/chat/tasks/board")
+    assert response.status_code == 500
+    assert response.json()["error"] == {
+        "code": "task_internal_error", "message": "internal task error",
+    }
+
+
+def test_upload_read_failure_hides_internal_details(client, monkeypatch):
+    from starlette.datastructures import UploadFile
+
+    async def fail(self, size=-1):
+        raise OSError("cannot read /tmp/张三/private.txt")
+
+    monkeypatch.setattr(UploadFile, "read", fail)
+    response = client.post(
+        "/chat/tasks/example/attachments",
+        files={"file": ("a.md", b"hello", "text/markdown")},
+        data={"uploaded_by": "alice"},
+    )
+    assert response.status_code == 500
+    assert response.json()["error"]["message"] == "internal task error"
+
+
+@pytest.mark.asyncio
+async def test_approval_uses_current_note_limit(client, task_service, registry, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.domain.task_config import TaskConfig
+
+    task = await _waiting_task(task_service, registry)
+    provider = AsyncMock()
+    provider.current.return_value = TaskConfig(note_max_codepoints=2100)
+    monkeypatch.setattr(task_service, "_task_config_provider", provider)
+    response = client.post(f"/chat/tasks/{task.id}/approve", json={"note": "字" * 2100})
+    assert response.status_code == 200

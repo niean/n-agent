@@ -1023,6 +1023,107 @@ def test_dashboard_uses_shared_modal_instead_of_native_alert():
         assert 'globalThis.alert' not in body, f"{path.name} uses globalThis.alert"
 
 
+def test_static_pages_use_shared_modal_instead_of_native_confirm():
+    """tasks.js / artifacts.js 的确认交互必须走 NAGENT.modal.confirm，禁止回退原生 confirm
+    （原生 confirm 样式不一致且在部分宿主中被拦截）。"""
+    for name in ('tasks.js', 'artifacts.js'):
+        body = (STATIC_DIR / name).read_text()
+        assert not re.search(r'(?<![.\w])confirm\s*\(', body), f"{name} uses native confirm"
+        assert 'window.confirm' not in body, f"{name} uses window.confirm"
+        assert 'global.confirm' not in body, f"{name} uses global.confirm"
+        if name == 'tasks.js':
+            assert 'modal.confirm(' in body, "tasks.js must use NAGENT.modal.confirm"
+        else:
+            assert 'getModal().confirm(' in body, "artifacts.js must use NAGENT.modal.confirm via getModal"
+
+
+def test_detail_modals_do_not_close_on_backdrop_click():
+    """详情 Modal 不做 backdrop click 关闭（项目约定，evaluation.js mountDetailModal
+    注释书面化），仅保留 .modal-close / 关闭按钮路径；表单类 Modal（providers-form /
+    来源筛选）按约定保留 backdrop click 关闭，故各文件剩余监听数即表单 Modal 数。"""
+    expected_backdrop_close_counts = {
+        'observations.js': 0,
+        'sandbox.js': 0,
+        'knowledge.js': 1,                  # knowledge-kb-modal 编辑表单
+        'platforms.js': 0,
+        'tools.js': 0,
+        'artifacts.js': 1,                  # artifacts-export-modal 导出表单
+        'skills.js': 1,                     # skill-form-modal 编辑表单
+        'external-memory.js': 0,
+        'external-memory-providers.js': 1,  # provider 编辑表单
+        'sessions.js': 1,                   # sessions-source-filter-modal 筛选表单
+        'plugin.js': 0,
+    }
+    for name, expected in expected_backdrop_close_counts.items():
+        body = (STATIC_DIR / name).read_text()
+        count = body.count("backdrop.addEventListener('click'")
+        assert count == expected, (
+            f"{name} backdrop click 关闭监听数应为 {expected}（详情 Modal 禁止 backdrop "
+            f"click 关闭，仅表单 Modal 保留），实际 {count}"
+        )
+
+
+def test_row_actions_columns_use_cell_wrapper_not_direct_td():
+    """表格操作列必须使用 td.row-actions-cell 内嵌 div.row-actions 结构
+    （对齐 external-memory-providers.js:253-257 既有示范），
+    禁止 td 直挂 .row-actions。"""
+    files = (
+        'host.js', 'sessions.js', 'models.js', 'sandbox.js', 'knowledge.js',
+        'browser.js', 'scheduled-tasks.js', 'tools.js',
+    )
+    td_direct = re.compile(
+        r"createElement\('td'\)[;\s]+\w+\.className\s*=\s*'row-actions'\s*;",
+        re.DOTALL,
+    )
+    for name in files:
+        body = (STATIC_DIR / name).read_text()
+        assert not td_direct.search(body), f"{name} 存在 td 直挂 row-actions 的操作列"
+        assert "className = 'row-actions-cell'" in body, f"{name} 缺少 row-actions-cell 包装"
+
+
+def test_dashboard_shared_state_and_time_format_contracts():
+    """状态展示复用共享 empty-state / loading-state / error-state；时间展示统一
+    UTC+8 格式化（chat.js:263-264 约定：服务端 UTC 存储、展示一律 UTC+8）。"""
+    # app.js 模块加载错误复用共享 error-state，module-error 类全仓清理
+    app_js = (STATIC_DIR / 'app.js').read_text()
+    assert "'module-error'" not in app_js
+    assert "'error-state'" in app_js
+    # tasks.js 加载失败复用共享 error-state，tasks-error 一次性 CSS 规则删除
+    tasks_js = (STATIC_DIR / 'tasks.js').read_text()
+    assert "'tasks-error'" not in tasks_js
+    css = (STATIC_DIR / 'styles.css').read_text()
+    assert '.tasks-error' not in css
+    assert '.module-error' not in css
+    # sessions.js / browser.js 空态复用共享 empty-state
+    sessions_js = (STATIC_DIR / 'sessions.js').read_text()
+    assert "empty.className = 'empty-state'" in sessions_js
+    browser_js = (STATIC_DIR / 'browser.js').read_text()
+    assert "el('div', 'empty-state')" in browser_js
+    # platforms.js 详情 Modal 加载/失败态复用共享 loading-state / error-state
+    platforms_js = (STATIC_DIR / 'platforms.js').read_text()
+    assert "loading.className = 'loading-state'" in platforms_js
+    assert "error.className = 'error-state'" in platforms_js
+    # external-memory.js 查看 Modal 加载/失败态复用共享 loading-state / error-state
+    external_memory_js = (STATIC_DIR / 'external-memory.js').read_text()
+    assert "ui.el('div', 'loading-state')" in external_memory_js
+    assert "ui.el('div', 'error-state')" in external_memory_js
+    # evaluation.js 待复核兼容页：导出入口与人工标注导航挂页头动作区，
+    # 队列空时导出按钮渲染为 disabled 占位
+    evaluation_js = (STATIC_DIR / 'evaluation.js').read_text()
+    review_body = evaluation_js[evaluation_js.index('async function renderReviewQueue'):]
+    assert 'evaluationsHeaderActions.appendChild(annotationEntryLink())' in review_body
+    assert 'exportPlaceholder.disabled = true' in review_body
+    # tools.js / plugin.js 时间展示走 UTC+8 格式化（host.js 同款 East-8 模式）
+    tools_js = (STATIC_DIR / 'tools.js').read_text()
+    assert 'function formatTime' in tools_js
+    assert '8 * 3600 * 1000' in tools_js
+    assert 'formatTime(site.last_probed_at)' in tools_js
+    assert tools_js.count('modalCloseButton(closeSchemaModal)') == 2
+    plugin_js = (STATIC_DIR / 'plugin.js').read_text()
+    assert 'function formatTime' in plugin_js
+    assert 'formatTime(plugin.last_scanned_at)' in plugin_js
+
+
 def test_index_html_links_assets(tmp_path):
     client = _client(tmp_path)
     html = client.get('/chat').text
@@ -2218,6 +2319,86 @@ def test_select_control_shared_dropdown_contract():
         'evaluation-executions.js 数据集下拉必须接入 .select-control'
     )
 
+    # 评估子域之外的表单/筛选下拉同样必须接入共享 .select-control（逐文件计数）。
+    # 每个条目为 (select 创建点模式, 预期创建处数)；新增下拉必须接入
+    # .select-control 并同步更新此处计数。
+    contracts = {
+        'tools.js': ("document.createElement('select')", 1),
+        'artifacts.js': ("el('select', ", 3),
+        'skills.js': ("ui.el('select'", 1),
+        'external-memory.js': ("document.createElement('select')", 1),
+        'external-memory-providers.js': ("document.createElement('select')", 2),
+        'knowledge.js': ("document.createElement('select')", 1),
+        'scheduled-tasks.js': ("document.createElement('select')", 1),
+    }
+    for name, (pattern, expected) in contracts.items():
+        source = (STATIC_DIR / name).read_text()
+        count = source.count(pattern)
+        assert count == expected, (
+            f'{name} 现有 {count} 处 "{pattern}" select 创建（预期 {expected}），'
+            '新增下拉必须接入 .select-control 并同步更新合同计数'
+        )
+        assert source.count('select-control') >= count, (
+            f'{name} 每个 select 创建点必须显式接入 .select-control'
+        )
+
+    index_html = (STATIC_DIR / 'index.html').read_text()
+    assert index_html.count('<select') == 1, (
+        'index.html 仅 provider 表单类型下拉一个 select，变化时更新合同'
+    )
+    assert '<select id="provider-type" class="select-control">' in index_html, (
+        'index.html provider 类型下拉必须接入 .select-control'
+    )
+
+
+def test_providers_form_checkbox_label_contract():
+    """providers-form 复选框选项 label 统一挂 .providers-form__checkbox：
+    该规则以行内居中布局压过全局 label 与 .providers-form label 的
+    flex-direction:column，checkbox 恢复自身宽度；JS/HTML 中出现该类名时
+    styles.css 必须存在对应规则。.mcp-tool-row 内的工具启用 checkbox 不在
+    providers-form 容器内，必须由同组选择器保证规则实际生效。"""
+    styles = (STATIC_DIR / 'styles.css').read_text()
+    for selector in (
+        '.providers-form label.providers-form__checkbox',
+        '.mcp-tool-row label.providers-form__checkbox',
+    ):
+        assert selector in styles, f'styles.css 缺少复选框选项 label 规则: {selector}'
+    rule_start = styles.index('.providers-form label.providers-form__checkbox')
+    for fragment in ('flex-direction: row', 'align-items: center', 'gap: 6px', 'width: auto'):
+        assert fragment in styles[rule_start:], (
+            f'styles.css .providers-form__checkbox 规则缺少合同片段: {fragment}'
+        )
+
+    # 各文件 providers-form__checkbox 挂载处计数（复选框选项 label 必须挂类）。
+    # 新增复选框选项 label 时同步更新计数。
+    expected_counts = {
+        'index.html': 1,
+        'tasks.js': 1,
+        'knowledge.js': 1,
+        'external-memory.js': 1,
+        'external-memory-providers.js': 1,
+        'skills.js': 1,
+        'tools.js': 2,
+        'evaluation.js': 2,
+    }
+    for name, expected in expected_counts.items():
+        body = (STATIC_DIR / name).read_text()
+        count = body.count('providers-form__checkbox')
+        assert count == expected, (
+            f'{name} 现有 {count} 处 providers-form__checkbox（预期 {expected}），'
+            '复选框选项 label 必须挂该类并同步更新合同计数'
+        )
+
+    # 配对断言：任何 JS/HTML 使用该类名时，styles.css 必须存在对应规则。
+    js_html = list(STATIC_DIR.glob('*.js'))
+    js_html.append(STATIC_DIR / 'index.html')
+    users = [path.name for path in js_html if 'providers-form__checkbox' in path.read_text()]
+    assert users, '至少一个 JS/HTML 使用 providers-form__checkbox，合同失去意义'
+    for name in users:
+        assert '.providers-form label.providers-form__checkbox' in styles, (
+            f'{name} 使用 providers-form__checkbox，但 styles.css 缺少对应规则'
+        )
+
 
 def test_modal_header_sticky_close_button_contract():
     """Modal 关闭按钮（modal-close ×）固定在弹窗右上角，不随弹窗纵向滚动移动。
@@ -2360,3 +2541,26 @@ def test_evaluation_score_revision_detail_contract():
     assert "m.provenance === 'calibration' ? '校准（诊断值）' : m.provenance" in body, (
         '运行详情评分来源须把 calibration 标记为诊断值'
     )
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="requires Node.js")
+def test_dependency_health_failure_reaches_retry_view():
+    script = """
+    const assert = require('node:assert/strict');
+    const root = {appendChild(child) { this.child = child; }};
+    global.document = {
+      getElementById: () => root,
+      createElement: () => ({children: [], append(...nodes) { this.children.push(...nodes); }, appendChild(n) { this.children.push(n); },
+                             addEventListener() {}}),
+    };
+    global.window = {NAGENT: {api: {
+      getHealth: async () => ({status: 'ok'}),
+      getDependencyHealth: async () => { throw Error('503'); },
+    }}};
+    require('./health.js');
+    window.NAGENT.status.refresh().then(() => {
+      assert.equal(root.child.className, 'error-state');
+      assert.equal(root.child.children[1].textContent, '重试');
+    }).catch(error => { console.error(error); process.exitCode = 1; });
+    """
+    subprocess.run(["node", "-e", script], cwd=STATIC_DIR, check=True)

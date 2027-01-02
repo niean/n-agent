@@ -20,6 +20,7 @@ any error. Budget ledger reserve/settle is handled by
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Mapping, Protocol
 from uuid import uuid4
 from app.domain.agent_run import RunCancelledError
@@ -28,6 +29,8 @@ from app.application.chat_service import ChatCompletionInput, ChatCompletionResu
 from app.domain.delegation import DelegationMember, DelegationResult, DelegationMemberStatus
 from app.domain.information_flow import SecretCatalog, redact_structured
 from app.domain.policy import ExecutionMode
+
+logger = logging.getLogger(__name__)
 
 # Tools that must never be granted to a child agent, regardless of the
 # member's allowed_tools. Mirrors DelegationPolicy.FORBIDDEN_CHILD_TOOLS.
@@ -110,6 +113,10 @@ class ChildAgentExecutor:
         except RunCancelledError:
             raise
         except Exception:
+            logger.exception(
+                "child agent execution failed: delegation=%s member=%s session=%s",
+                member.delegation_id, member.id, session_id,
+            )
             return DelegationResult(
                 status=DelegationMemberStatus.FAILED,
                 error_code="delegation_child_execution_error",

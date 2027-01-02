@@ -187,9 +187,12 @@
         const td2 = document.createElement('td'); td2.textContent = session.source || '-';
         const td3 = document.createElement('td'); td3.textContent = session.id;
         const td4 = document.createElement('td');
-        td4.className = 'row-actions';
-        td4.append(button('删除', 'btn', () => deleteSession(session.id)));
-        td4.append(button('详情', 'btn', () => openSessionDetailModal(session.id)));
+        td4.className = 'row-actions-cell';
+        const td4Group = document.createElement('div');
+        td4Group.className = 'row-actions';
+        td4Group.append(button('删除', 'btn', () => deleteSession(session.id)));
+        td4Group.append(button('详情', 'btn', () => openSessionDetailModal(session.id)));
+        td4.appendChild(td4Group);
         tr.append(td1, td2, td3, td4);
         tbody.appendChild(tr);
       });
@@ -244,9 +247,6 @@
 
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeSessionDetailModal();
-    });
     document.body.appendChild(backdrop);
     closeBtn.focus();
 
@@ -284,7 +284,7 @@
       const cH = document.createElement('h4'); cH.textContent = `Tool Calls (${calls.length})`;
       toolSection.appendChild(cH);
       if (!calls.length) {
-        const empty = document.createElement('div'); empty.className = 'muted'; empty.textContent = '暂无工具调用';
+        const empty = document.createElement('div'); empty.className = 'empty-state'; empty.textContent = '暂无工具调用';
         toolSection.appendChild(empty);
       } else {
         calls.forEach((call) => {

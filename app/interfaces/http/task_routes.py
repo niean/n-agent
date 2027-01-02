@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -75,10 +76,6 @@ _PATCH_ALLOWED_FIELDS = frozenset({
 })
 
 
-# Approval note length cap (trim'd). Defends worker_context budget.
-_NOTE_MAX = 2000
-
-
 # Fixed public error messages (never leak task id, str(exc), or db details).
 _MSG_TASK_NOT_FOUND = "task not found"
 _MSG_TASK_STATE_INVALID = "task state invalid"
@@ -102,7 +99,8 @@ def _extract_note(
       2. only the ``note`` field is allowed (extra fields rejected)
       3. note must be a string (if present)
       4. note is trimmed; empty note is None (or error if required)
-      5. note length <= _NOTE_MAX code points (after trim)
+
+    TaskService checks length against the current task configuration.
 
     Never calls str() on non-string input (rejects list/dict/number).
     """
@@ -127,8 +125,6 @@ def _extract_note(
         if required:
             return None, _MSG_TASK_INVALID
         return None, None
-    if len(note) > _NOTE_MAX:
-        return None, _MSG_TASK_INVALID
     return note, None
 
 
@@ -153,8 +149,8 @@ def register_task_routes(
     async def get_board():
         try:
             page = await task_service.list_tasks(limit=_LIST_LIMIT_MAX)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
         columns = _group_by_status(list(page.items))
         # Add per-column totals (capped)
         for col in columns:
@@ -170,8 +166,8 @@ def register_task_routes(
         try:
             snapshot = await task_run_service.dispatcher.inspect()
             return snapshot
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
 
     @router.post("/chat/tasks/dispatch")
     async def dispatch_tick():
@@ -179,8 +175,8 @@ def register_task_routes(
             return _task_error_response("task_state_invalid", "task_run_service not configured", 409)
         try:
             return await task_run_service.dispatch_once()
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
 
     # ---- list / create ----
     @router.get("/chat/tasks")
@@ -190,8 +186,8 @@ def register_task_routes(
     ):
         try:
             page = await task_service.list_tasks(limit=limit)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
         items = list(page.items)
         if status:
             items = [t for t in items if t.status.value == status]
@@ -259,8 +255,8 @@ def register_task_routes(
             return _task_error_response("task_invalid", str(exc), 422)
         except TaskConflictError as exc:
             return _task_error_response("task_conflict", str(exc), 409)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
         return _task_to_dict(task)
 
     # ---- attachments (static, before /{id}) ----
@@ -302,10 +298,11 @@ def register_task_routes(
         # Settings.task_attachment_max_bytes; the path is whitelisted).
         try:
             data = path.read_bytes()
-        except OSError as exc:
+        except OSError:
+            logger.exception("failed to read attachment: %s", att.id)
             return _task_error_response(
                 "attachment_not_found",
-                f"failed to read attachment: {exc}",
+                "attachment file unavailable",
                 404,
             )
         return Response(content=data, media_type=media_type, headers=headers)
@@ -317,8 +314,8 @@ def register_task_routes(
         # the Dashboard; production uses task-scoped list_runs.
         try:
             page = await task_service.list_tasks(limit=_LIST_LIMIT_MAX)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
         for task in page.items:
             runs = await task_service.list_runs(task.id, limit=200)
             for r in runs:
@@ -354,8 +351,8 @@ def register_task_routes(
             )
         except TaskStateError as exc:
             return _task_error_response("task_state_invalid", str(exc), 409)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
 
     # ---- WebSocket events ----
     @router.websocket("/chat/tasks/events")
@@ -411,8 +408,8 @@ def register_task_routes(
             return _task_error_response(
                 "task_not_found", f"task not found: {task_id}", 404,
             )
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
         if detail is None:
             return _task_error_response(
                 "task_not_found", f"task not found: {task_id}", 404,
@@ -460,8 +457,8 @@ def register_task_routes(
             return _task_error_response("task_conflict", str(exc), 409)
         except TaskValidationError as exc:
             return _task_error_response("task_invalid", str(exc), 422)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
         return _task_to_dict(task)
 
     @router.delete("/chat/tasks/{task_id}")
@@ -474,8 +471,8 @@ def register_task_routes(
             )
         except TaskStateError as exc:
             return _task_error_response("task_state_invalid", str(exc), 409)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
         if not ok:
             return _task_error_response(
                 "task_not_found", f"task not found: {task_id}", 404,
@@ -531,8 +528,8 @@ def register_task_routes(
             return _task_error_response("task_conflict", str(exc), 409)
         except TaskValidationError as exc:
             return _task_error_response("task_invalid", str(exc), 422)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
         return {"items": [_task_to_dict(t) for t in updated]}
 
     # ---- /{id}/comments ----
@@ -550,8 +547,8 @@ def register_task_routes(
             return _task_error_response(
                 "task_not_found", f"task not found: {task_id}", 404,
             )
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
 
     # ---- /{id}/propose-change, /{id}/approve, /{id}/reject, /{id}/cancel, /{id}/retry ----
     @router.post("/chat/tasks/{task_id}/propose-change")
@@ -571,8 +568,8 @@ def register_task_routes(
             return _task_error_response("task_state_invalid", str(exc), 409)
         except TaskValidationError as exc:
             return _task_error_response("task_invalid", str(exc), 422)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
 
     @router.post("/chat/tasks/{task_id}/approve")
     async def approve_change(task_id: str, payload: Any = Body(default=None)):
@@ -590,7 +587,7 @@ def register_task_routes(
         except TaskConflictError:
             return _task_error_response("task_conflict", _MSG_TASK_CONFLICT, 409)
         except Exception:
-            return _task_error_response("task_internal_error", _MSG_TASK_INTERNAL, 500)
+            return _task_internal_error()
 
     @router.post("/chat/tasks/{task_id}/reject")
     async def reject_change(task_id: str, payload: Any = Body(default=None)):
@@ -608,7 +605,7 @@ def register_task_routes(
         except TaskConflictError:
             return _task_error_response("task_conflict", _MSG_TASK_CONFLICT, 409)
         except Exception:
-            return _task_error_response("task_internal_error", _MSG_TASK_INTERNAL, 500)
+            return _task_internal_error()
 
     @router.post("/chat/tasks/{task_id}/revise")
     async def revise_change(task_id: str, payload: Any = Body(default=None)):
@@ -626,7 +623,7 @@ def register_task_routes(
         except TaskConflictError:
             return _task_error_response("task_conflict", _MSG_TASK_CONFLICT, 409)
         except Exception:
-            return _task_error_response("task_internal_error", _MSG_TASK_INTERNAL, 500)
+            return _task_internal_error()
 
     @router.post("/chat/tasks/{task_id}/cancel")
     async def cancel_task(task_id: str):
@@ -639,8 +636,8 @@ def register_task_routes(
         except TaskConflictError as exc:
             # 收敛重试耗尽（worker 心跳/状态迁移持续竞争版本）
             return _task_error_response("task_conflict", str(exc), 409)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
 
     @router.post("/chat/tasks/{task_id}/retry")
     async def retry_task(task_id: str):
@@ -650,8 +647,8 @@ def register_task_routes(
             return _task_error_response("task_not_found", f"task not found: {task_id}", 404)
         except TaskStateError as exc:
             return _task_error_response("task_state_invalid", str(exc), 409)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
 
     # ---- /{id}/attachments ----
     @router.get("/chat/tasks/{task_id}/attachments")
@@ -662,8 +659,8 @@ def register_task_routes(
             return _task_error_response(
                 "task_not_found", f"task not found: {task_id}", 404,
             )
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
         return {"items": [_attachment_to_dict(a) for a in attachments]}
 
     @router.post("/chat/tasks/{task_id}/attachments")
@@ -676,10 +673,8 @@ def register_task_routes(
         # at the service layer).
         try:
             content = await file.read()
-        except Exception as exc:
-            return _task_error_response(
-                "task_attachment_invalid", f"failed to read upload: {exc}", 422,
-            )
+        except Exception:
+            return _task_internal_error()
         try:
             attachment = await task_service.upload_attachment(
                 task_id=task_id,
@@ -700,8 +695,8 @@ def register_task_routes(
             return _task_error_response("task_attachment_invalid", msg, 422)
         except TaskAttachmentError as exc:
             return _task_error_response("task_attachment_invalid", str(exc), 422)
-        except Exception as exc:
-            return _task_error_response("task_internal_error", str(exc), 500)
+        except Exception:
+            return _task_internal_error()
         return _attachment_to_dict(attachment)
 
 
@@ -897,6 +892,11 @@ def _dt_str(dt: datetime | None) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def _task_internal_error() -> JSONResponse:
+    logger.exception("task request failed")
+    return _task_error_response("task_internal_error", _MSG_TASK_INTERNAL, 500)
+
+
 def _task_error_response(code: str, message: str, status_code: int) -> JSONResponse:
     """Build the unified error envelope.
 
@@ -914,7 +914,9 @@ def _scrub_message(message: str) -> str:
     """Best-effort scrub of internal details from error messages.
 
     Avoids leaking SQLite paths, SQL fragments, or absolute filesystem
-    paths. Keeps the short informative tail.
+    paths. SQLite error prefixes collapse to a stable registry error;
+    absolute-path-style tokens (leading ``/``) are replaced with
+    ``<path>``. Keeps the short informative tail.
     """
     if not isinstance(message, str):
         return "internal error"
@@ -922,4 +924,13 @@ def _scrub_message(message: str) -> str:
     for token in ("sqlite3.OperationalError:", "sqlite3.IntegrityError:"):
         if token in message:
             return "registry error"
-    return message
+    # Absolute-path-style tokens (e.g. /private/var/...) become <path>.
+    return _ABSOLUTE_PATH_PATTERN.sub("<path>", message)
+
+
+# Path token: a leading "/" followed by path-ish segments (letters, digits,
+# dot, underscore, dash). The lookbehind keeps "/" after "scheme:" (URLs)
+# and inside "//" out of the match.
+_ABSOLUTE_PATH_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9:._\-/])/(?:[A-Za-z0-9._\-]+/)*[A-Za-z0-9._\-]+"
+)

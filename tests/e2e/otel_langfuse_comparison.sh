@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Host orchestrates only; the model and all backend probes run in Docker.
 set -euo pipefail
+
+# 环境初始化（对齐 artifacts.sh / conversations.sh 标准模式）：source 后调用
+# e2e_environment。首次执行经 environment.sh 建立隔离环境（override 链经
+# COMPOSE_FILE 传入）并重建服务后重放本脚本；重放时幂等返回，继续原流程。
+# 本脚本原有的 COMPOSE_FILE 展开（见下文 base_compose_args）即消费该链。
+source "$(dirname "${BASH_SOURCE[0]}")/environment.sh"
+e2e_environment default "$0" "$@"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 report="$1"
 run_id="$2"

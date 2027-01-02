@@ -261,3 +261,35 @@ def test_refresh_skills_returns_warnings():
     body = res.json()
     assert body["skills_count"] == 2
     assert body["warnings"][0]["reason"] == "duplicate_name"
+
+
+def test_create_skill_unknown_error_uses_write_failed_code():
+    svc = _FakeSkillService()
+
+    async def boom(payload):
+        raise RuntimeError("write exploded at /private/var/secret")
+
+    svc.create_skill = boom
+    client = _build_app(svc)
+    res = client.post("/chat/skills", json={"name": "beta", "relative_path": "beta/SKILL.md", "description": "d", "frontmatter": {"name": "beta"}})
+    assert res.status_code == 500
+    body = res.json()
+    assert body["error"]["code"] == "skill_write_failed"
+    assert body["error"]["message"] == "skill operation failed"
+    assert "/private" not in res.text
+
+
+def test_refresh_skills_unknown_error_returns_scan_failed():
+    svc = _FakeSkillService()
+
+    async def boom():
+        raise RuntimeError("scan exploded at /private/var/secret")
+
+    svc.scan_now = boom
+    client = _build_app(svc)
+    res = client.post("/chat/skills/refresh")
+    assert res.status_code == 500
+    body = res.json()
+    assert body["error"]["code"] == "skill_scan_failed"
+    assert body["error"]["message"] == "skill scan failed"
+    assert "/private" not in res.text

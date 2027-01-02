@@ -130,9 +130,6 @@
 
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeCodeModal();
-    });
     document.body.appendChild(backdrop);
     closeBtn.focus();
   }
@@ -171,9 +168,6 @@
 
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeHistoryDetailModal();
-    });
     document.body.appendChild(backdrop);
     closeBtn.focus();
   }
@@ -291,8 +285,11 @@
       appendBadgeCell(tr, it.container_status || '-', containerStatusBadge(it.container_status));
       appendCell(tr, formatTime(it.last_used_at));
       const actions = document.createElement('td');
-      actions.className = 'row-actions';
-      actions.append(button('释放', 'btn', () => releaseSandbox(it.session_id)));
+      actions.className = 'row-actions-cell';
+      const actionGroup = document.createElement('div');
+      actionGroup.className = 'row-actions';
+      actionGroup.append(button('释放', 'btn', () => releaseSandbox(it.session_id)));
+      actions.appendChild(actionGroup);
       tr.appendChild(actions);
       tbody.appendChild(tr);
     });
@@ -327,8 +324,11 @@
       appendCell(tr, formatTime(it.released_at));
       appendCell(tr, releaseReasonLabel(it.reason));
       const actions = document.createElement('td');
-      actions.className = 'row-actions';
-      actions.append(button('删除', 'btn', () => deleteReleased(it.id)));
+      actions.className = 'row-actions-cell';
+      const actionGroup = document.createElement('div');
+      actionGroup.className = 'row-actions';
+      actionGroup.append(button('删除', 'btn', () => deleteReleased(it.id)));
+      actions.appendChild(actionGroup);
       tr.appendChild(actions);
       tbody.appendChild(tr);
     });
@@ -366,9 +366,12 @@
       appendBadgeCell(tr, it.status || '-', statusBadge(it.status));
       appendNumericCell(tr, it.duration_ms == null ? '-' : formatNumber(it.duration_ms));
       const actions = document.createElement('td');
-      actions.className = 'row-actions';
-      actions.append(button('删除', 'btn', () => deleteHistory(it.id)));
-      actions.append(button('详情', 'btn', () => openHistoryDetailModal(it)));
+      actions.className = 'row-actions-cell';
+      const actionGroup = document.createElement('div');
+      actionGroup.className = 'row-actions';
+      actionGroup.append(button('删除', 'btn', () => deleteHistory(it.id)));
+      actionGroup.append(button('详情', 'btn', () => openHistoryDetailModal(it)));
+      actions.appendChild(actionGroup);
       tr.appendChild(actions);
       tbody.appendChild(tr);
     });

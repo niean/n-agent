@@ -285,7 +285,12 @@ suite_rc=0
   # 1c. Create 2 TaskArtifacts by writing workspace files and registering
   # directly in the registry (simulates task-run artifact registration).
   echo "[Artifact E2E] 1c. register 2 task artifacts"
-  docker exec -i -e RUN_TAG="$RUN_TAG" -e TASK_ID="$TASK_ID" "$CONTAINER" python3 - <<'PYEOF'
+  # Stage the registration script via docker cp instead of piping it through
+  # docker exec stdin (no exec -i), mirroring the cp-then-exec pattern used
+  # by otel_langfuse_comparison.sh for its fixture scripts.
+  register_py_host="$TMP_DIR/${RUN_TAG}-register-artifacts.py"
+  register_py_container="/tmp/${RUN_TAG}-register-artifacts.py"
+  cat > "$register_py_host" <<'PYEOF'
 import asyncio
 import hashlib
 import os
@@ -331,6 +336,13 @@ async def main():
 
 asyncio.run(main())
 PYEOF
+  docker cp "$register_py_host" "$CONTAINER":"$register_py_container"
+  register_rc=0
+  docker exec -e RUN_TAG="$RUN_TAG" -e TASK_ID="$TASK_ID" "$CONTAINER" \
+    python3 "$register_py_container" || register_rc=$?
+  rm -f "$register_py_host"
+  docker exec "$CONTAINER" rm -f "$register_py_container" >/dev/null 2>&1 || true
+  [ "$register_rc" -eq 0 ] || exit "$register_rc"
   track_workspace_file "${RUN_TAG}-taskart-1.txt"
   track_workspace_file "${RUN_TAG}-taskart-2.txt"
 

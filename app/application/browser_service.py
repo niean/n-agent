@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -30,6 +29,7 @@ from app.domain.browser import (
     BrowserBackendType,
     BrowserElementSummary,
     BrowserSession,
+    BrowserSessionConflictError,
     BrowserSessionRegistry,
     BrowserSessionStatus,
     BrowserState,
@@ -251,20 +251,21 @@ class BrowserService:
             if session.status is BrowserSessionStatus.PENDING_AUTHORIZATION:
                 try:
                     await self._registry.create(session)
-                except sqlite3.IntegrityError:
+                except BrowserSessionConflictError:
                     # Concurrent create: fetch the existing.
                     existing = await self._registry.list_by_n_agent_session(n_agent_session_id)
                     for s in existing:
                         if s.backend_type is bt and s.status is not BrowserSessionStatus.CLOSED:
                             return s
+                    raise
                 return session
             raise PermissionError(f"browser session create denied: {decision.reason}")
 
-        # Try to create the registry record. On concurrent IntegrityError,
-        # fetch the existing session and return it.
+        # Try to create the registry record. On concurrent conflict, fetch
+        # the existing session and return it.
         try:
             await self._registry.create(session)
-        except sqlite3.IntegrityError:
+        except BrowserSessionConflictError:
             existing = await self._registry.list_by_n_agent_session(n_agent_session_id)
             for s in existing:
                 if s.backend_type is bt and s.status is not BrowserSessionStatus.CLOSED:

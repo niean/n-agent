@@ -18,6 +18,7 @@ members on the next tick -- closing the race between claim and kill.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Mapping, Protocol
 
 from app.application.telemetry_semantics import business_operation
@@ -30,6 +31,8 @@ from app.domain.delegation import (
     DelegationStatus,
     MutationOutcome,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class _ChildExecutorLike(Protocol):
@@ -195,6 +198,10 @@ class DelegationRunService:
         except asyncio.CancelledError:
             raise
         except Exception:
+            logger.exception(
+                "delegation member execution failed: delegation=%s member=%s session=%s",
+                member.delegation_id, member.id, member.execution_session_id,
+            )
             return DelegationResult(
                 status=DelegationMemberStatus.FAILED,
                 error_code="delegation_run_error",

@@ -44,6 +44,7 @@
     let input;
     if (options && options.type === 'select') {
       input = document.createElement('select');
+      input.className = 'select-control';
       (options.items || []).forEach((item) => {
         const option = document.createElement('option');
         option.value = item.value;
@@ -72,6 +73,7 @@
 
   function checkbox(form, name, labelText, checked) {
     const label = document.createElement('label');
+    label.className = 'providers-form__checkbox';
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.name = name;
@@ -270,15 +272,12 @@
     header.append(title, close);
     form.appendChild(header);
 
-    const loading = ui.el('div', '');
+    const loading = ui.el('div', 'loading-state');
     loading.textContent = '加载中...';
     form.appendChild(loading);
 
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeViewProjectForm();
-    });
     document.body.appendChild(backdrop);
 
     try {
@@ -340,7 +339,7 @@
     } catch (err) {
       ui.clear(form);
       form.appendChild(header);
-      const error = ui.el('div', 'badge badge--danger');
+      const error = ui.el('div', 'error-state');
       error.textContent = '加载失败: ' + (err && err.message ? err.message : err);
       form.appendChild(error);
       const actions = ui.el('div', 'providers-form__actions');

@@ -185,6 +185,11 @@ def test_script_grants_revoke_errors(mode, code):
     response = grant_client(FakeGrants(mode)).post('/chat/host/script-grants/1/revoke')
     assert response.status_code == code
     assert '/private' not in response.text
+    if mode == 'stale':
+        assert response.json()['error']['code'] == 'host_script_grants_stale_revision'
+    if mode == 'error':
+        assert response.json()['error']['code'] == 'host_script_grants_unavailable'
+        assert response.json()['error']['message'] == 'host script grants unavailable'
     if mode == 'pending':
         assert response.json()['success'] is False
         assert response.json()['state'] == 'pending_revoke'
@@ -195,6 +200,9 @@ def test_script_grants_list_error_and_invalid_revision():
     response = client.get('/chat/host/script-grants')
     assert response.status_code == 503
     assert '/private' not in response.text
+    body = response.json()
+    assert body['error']['code'] == 'host_script_grants_unavailable'
+    assert body['error']['message'] == 'host script grants unavailable'
     assert client.post('/chat/host/script-grants/nope/revoke').status_code == 422
 
 

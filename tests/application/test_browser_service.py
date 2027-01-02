@@ -1283,3 +1283,17 @@ async def test_navigate_recreates_closed_container_session():
     backend = backends[BrowserBackendType.CONTAINER]
     assert backend.close_calls == [original.id]
     assert len(backend.create_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_pending_conflict_without_existing_session_is_reraised(monkeypatch):
+    from app.domain.browser import BrowserSessionConflictError
+
+    service, registry, *_ = _make_service(default_backend=BrowserBackendType.HOST_CDP)
+
+    async def conflict(session):
+        raise BrowserSessionConflictError("concurrent session already closed")
+
+    monkeypatch.setattr(registry, "create", conflict)
+    with pytest.raises(BrowserSessionConflictError):
+        await service.get_or_create_session("nagent-1", BrowserBackendType.HOST_CDP, _run_ctx())

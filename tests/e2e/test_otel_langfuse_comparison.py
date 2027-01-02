@@ -110,7 +110,8 @@ def test_shell_missing_configuration_skips_but_probe_failure_has_failure_artifac
     root = tmp_path / "repo with spaces"
     scripts = root / "tests/e2e"
     scripts.mkdir(parents=True)
-    for name in ("result_report.py", "otel_langfuse_comparison.py", "otel_langfuse_comparison.sh"):
+    for name in ("result_report.py", "otel_langfuse_comparison.py",
+                 "otel_langfuse_comparison.sh", "environment.sh"):
         shutil.copy2(Path(__file__).with_name(name), scripts / name)
     fixtures = scripts / "fixtures"
     fixtures.mkdir()
@@ -129,7 +130,10 @@ def test_shell_missing_configuration_skips_but_probe_failure_has_failure_artifac
     tool = str(scripts / "result_report.py")
     subprocess.run(["python3", tool, str(report_dir), "init", "test-run"], check=True)
     result = subprocess.run(["bash", str(scripts / "otel_langfuse_comparison.sh"), str(report_dir), "test-run", "app"],
-                            env={**os.environ, "PATH": str(binaries) + os.pathsep + os.environ["PATH"]},
+                            env={**os.environ, "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
+                                 # 脚本入口已 source environment.sh 并调用 e2e_environment；
+                                 # 预置该标记使调用幂等返回（不触发 restart.sh/真实 compose）。
+                                 "N_AGENT_E2E_ENVIRONMENT": "default"},
                             text=True, capture_output=True)
     # 配置齐全时 Phase C 部署先于探针容器创建；沙箱内 n-kb compose 缺失 =>
     # 成本探测部署失败（exit 1），同样必须产出失败工件；未配置仍为显式 SKIP。

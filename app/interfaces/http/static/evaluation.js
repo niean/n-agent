@@ -3014,6 +3014,9 @@
 
   async function renderReviewQueue(body, token) {
     body.textContent = '';
+    // 页头动作区先清空，加载失败/切视图时不残留上一视图的动作按钮
+    // （与 renderExecutions 同机制）
+    if (body.evaluationsHeaderActions) body.evaluationsHeaderActions.textContent = '';
     const seq = ++viewRequestSeq.review;
     const wrap = el('div', 'evaluations-review');
     body.appendChild(wrap);
@@ -3106,13 +3109,21 @@
       '仅对本次返回窗口分页，最多 ' + REVIEW_WINDOW_LIMIT + ' 条。'));
 
     // 审核后受控导出：金标由审核人逐 case 提供（禁止自动生成），导出经
-    // T12 校验并记录审批来源；导出范围为当前展示页切片
-    if (reviewItems.length) {
-      const currentReviewPage = () => slicePage(reviewItems, reviewPageIndex).pageItems;
-      wrap.appendChild(actionButton('审核后导出数据集',
-        () => openExportModal(currentReviewPage(), () => renderReviewQueue(body, renderToken))));
+    // T12 校验并记录审批来源；导出范围为当前展示页切片。导出入口与人工
+    // 标注导航挂页头动作区（与执行任务视图同机制）；队列空时导出按钮
+    // 渲染为 disabled 占位而非隐藏，导航链接常显
+    if (body.evaluationsHeaderActions) {
+      if (reviewItems.length) {
+        const currentReviewPage = () => slicePage(reviewItems, reviewPageIndex).pageItems;
+        body.evaluationsHeaderActions.appendChild(actionButton('审核后导出数据集',
+          () => openExportModal(currentReviewPage(), () => renderReviewQueue(body, renderToken))));
+      } else {
+        const exportPlaceholder = actionButton('审核后导出数据集', () => {});
+        exportPlaceholder.disabled = true;
+        body.evaluationsHeaderActions.appendChild(exportPlaceholder);
+      }
+      body.evaluationsHeaderActions.appendChild(annotationEntryLink());
     }
-    wrap.appendChild(annotationEntryLink());
   }
 
   // 导出条目 id 归一：复核队列行携带 result_id，标注队列行只携带

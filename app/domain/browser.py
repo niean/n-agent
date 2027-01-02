@@ -282,6 +282,10 @@ class BrowserBackend(Protocol):
     async def end_takeover(self, session_id: str) -> None: ...
 
 
+class BrowserSessionConflictError(Exception):
+    """Browser 会话唯一约束冲突（并发创建同一会话）"""
+
+
 class BrowserSessionRegistry(Protocol):
     async def create(self, session: BrowserSession) -> None: ...
     async def get(self, session_id: str) -> BrowserSession | None: ...

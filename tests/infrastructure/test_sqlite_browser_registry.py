@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -10,6 +9,7 @@ import pytest
 from app.domain.browser import (
     BrowserBackendType,
     BrowserSession,
+    BrowserSessionConflictError,
     BrowserSessionStatus,
 )
 from app.infrastructure.browser.sqlite_browser_registry import SqliteBrowserSessionRegistry
@@ -143,11 +143,12 @@ def test_list_by_n_agent_session_empty(tmp_path):
 # Partial unique index: at most one non-closed per (n_agent_session_id, backend_type)
 # ---------------------------------------------------------------------------
 
-def test_duplicate_active_session_raises_integrity_error(tmp_path):
+def test_duplicate_active_session_raises_domain_conflict(tmp_path):
     registry = SqliteBrowserSessionRegistry(tmp_path / "b.db")
     asyncio.run(registry.create(_make_session("s1", "n1", "p1", BrowserBackendType.CONTAINER)))
-    # Same (n1, container) -> should violate partial unique index
-    with pytest.raises(sqlite3.IntegrityError):
+    # Same (n1, container) -> should violate partial unique index;
+    # the adapter translates sqlite3.IntegrityError into the domain exception.
+    with pytest.raises(BrowserSessionConflictError):
         asyncio.run(registry.create(_make_session("s2", "n1", "p2", BrowserBackendType.CONTAINER)))
 
 
@@ -458,3 +459,12 @@ def test_expire_host_grants_none_expired(tmp_path):
 
     count = asyncio.run(registry.expire_host_grants())
     assert count == 0
+
+
+def test_duplicate_session_id_for_unrelated_owner_is_not_a_create_race(tmp_path):
+    import sqlite3
+
+    registry = SqliteBrowserSessionRegistry(tmp_path / "b.db")
+    asyncio.run(registry.create(_make_session()))
+    with pytest.raises(sqlite3.IntegrityError):
+        asyncio.run(registry.create(_make_session(nagent_sid="other")))

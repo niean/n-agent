@@ -80,21 +80,24 @@
       activeBadge.textContent = p.is_active ? '启用' : '停用';
       td6.appendChild(activeBadge);
       const actions = document.createElement('td');
-      actions.className = 'row-actions';
+      actions.className = 'row-actions-cell';
+      const actionGroup = document.createElement('div');
+      actionGroup.className = 'row-actions';
       const enableBtn = makeButton('启用', 'primary', async () => {
         try { await api.activateProvider(p.id); await refreshProviders(); refreshModels(); }
         catch (err) { await modal.alert(`启用失败：${err.message}`); }
       });
       if (p.is_active) enableBtn.disabled = true;
-      actions.appendChild(enableBtn);
-      actions.appendChild(makeButton('编辑', '', () => showForm(p)));
+      actionGroup.appendChild(enableBtn);
+      actionGroup.appendChild(makeButton('编辑', '', () => showForm(p)));
       const deleteBtn = makeButton('删除', '', async () => {
         if (!(await modal.confirm(`确认删除 Provider「${p.name}」？`))) return;
         try { await api.deleteProvider(p.id); await refreshProviders(); }
         catch (err) { await modal.alert(`删除失败：${err.message}`); }
       });
       if (p.is_active) deleteBtn.disabled = true;
-      actions.appendChild(deleteBtn);
+      actionGroup.appendChild(deleteBtn);
+      actions.appendChild(actionGroup);
       tr.append(td1, td2, td3, td4, td5, tdVision, td6, actions);
       tbody.appendChild(tr);
     });

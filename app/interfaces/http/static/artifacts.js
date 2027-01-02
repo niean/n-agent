@@ -296,7 +296,7 @@
     });
     filterBar.appendChild(search);
 
-    const sk = el('select', 'artifacts-filter__source_kind');
+    const sk = el('select', 'artifacts-filter__source_kind select-control');
     sk.appendChild(makeOption('', '全部来源'));
     sk.appendChild(makeOption('manual', '手动'));
     sk.appendChild(makeOption('task_attachment', '任务附件'));
@@ -305,7 +305,7 @@
     sk.addEventListener('change', () => { state.filters.source_kind = sk.value; reloadList(); });
     filterBar.appendChild(sk);
 
-    const kd = el('select', 'artifacts-filter__kind');
+    const kd = el('select', 'artifacts-filter__kind select-control');
     kd.appendChild(makeOption('', '全部类型'));
     ['document', 'markdown', 'code', 'html', 'data', 'csv', 'json', 'text', 'image', 'pdf', 'other'].forEach((k) => {
       kd.appendChild(makeOption(k, kindLabel(k)));
@@ -313,7 +313,7 @@
     kd.addEventListener('change', () => { state.filters.kind = kd.value; reloadList(); });
     filterBar.appendChild(kd);
 
-    const st = el('select', 'artifacts-filter__status');
+    const st = el('select', 'artifacts-filter__status select-control');
     st.appendChild(makeOption('', '全部状态'));
     st.appendChild(makeOption('draft', '草稿'));
     st.appendChild(makeOption('published', '已发布'));
@@ -1149,9 +1149,7 @@
     // binary publish: explicit-PUBLIC confirmation (server does not scan
     // file-internal secrets).
     if (BINARY_KINDS.indexOf(detail.kind) !== -1) {
-      const confirmed = getModal() && typeof getModal().confirm === 'function'
-        ? await getModal().confirm('仅显式 PUBLIC，服务端不扫描文件内部秘密。确认发布该二进制制品？')
-        : global.confirm('仅显式 PUBLIC，服务端不扫描文件内部秘密。确认发布？');
+      const confirmed = await getModal().confirm('仅显式 PUBLIC，服务端不扫描文件内部秘密。确认发布该二进制制品？');
       if (!confirmed) return;
     }
     // re-publish confirm: if an active publish already exists (outdated --
@@ -1159,9 +1157,7 @@
     // replaces it and the old share link goes 410 immediately.
     const existing = !!(state.publish && (state.publish.status === 'active' || state.publish.status === 'published'));
     if (existing) {
-      const confirmed = getModal() && typeof getModal().confirm === 'function'
-        ? await getModal().confirm('当前已有发布版本，重新发布将使旧链接立即失效。确认发布当前版本？')
-        : global.confirm('当前已有发布版本，重新发布将使旧链接立即失效。确认发布当前版本？');
+      const confirmed = await getModal().confirm('当前已有发布版本，重新发布将使旧链接立即失效。确认发布当前版本？');
       if (!confirmed) return;
     }
     try {
@@ -1184,9 +1180,7 @@
   async function doDelete(detail) {
     if (!detail || !detail.id) return;
     const name = detail.name || detail.id;
-    const confirmed = getModal() && typeof getModal().confirm === 'function'
-      ? await getModal().confirm('确认删除制品「' + name + '」？删除后不可恢复。')
-      : global.confirm('确认删除制品「' + name + '」？删除后不可恢复。');
+    const confirmed = await getModal().confirm('确认删除制品「' + name + '」？删除后不可恢复。');
     if (!confirmed) return;
     try {
       await fetchDeleteArtifact(detail.id);
@@ -1303,7 +1297,6 @@
     dialog.appendChild(foot);
 
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => { if (event.target === backdrop) closeRevisionsModal(); });
     closeBtn.addEventListener('click', closeRevisionsModal);
     document.body.appendChild(backdrop);
 
@@ -1442,9 +1435,7 @@
       return;
     }
     const targetNum = rev.revision_number != null ? rev.revision_number : '?';
-    const confirmed = getModal() && typeof getModal().confirm === 'function'
-      ? await getModal().confirm('回滚到 v' + targetNum + '？将基于该版本创建一个新版本（不删除中间版本）。')
-      : global.confirm('回滚到 v' + targetNum + '？将基于该版本创建一个新版本。');
+    const confirmed = await getModal().confirm('回滚到 v' + targetNum + '？将基于该版本创建一个新版本（不删除中间版本）。');
     if (!confirmed) return;
     try {
       await rollbackArtifact(detail.id, rev.id, expected);

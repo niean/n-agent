@@ -147,14 +147,17 @@
     appendBadgeCell(tr, base.last_probe_status || 'unknown', statusBadge(base.last_probe_status));
     appendCell(tr, `top_k=${base.default_top_k == null ? '-' : base.default_top_k}, min_score=${base.default_min_score == null ? '-' : base.default_min_score}`);
     const actions = document.createElement('td');
-    actions.className = 'row-actions';
-    actions.append(
+    actions.className = 'row-actions-cell';
+    const actionGroup = document.createElement('div');
+    actionGroup.className = 'row-actions';
+    actionGroup.append(
       button(base.enabled ? '停用' : '启用', 'btn', () => toggleKb(base)),
       button('探活', 'btn', () => probeSaved(base)),
       button('编辑', 'btn', () => openKbForm(base)),
       button('删除', 'btn', () => deleteKb(base)),
       button('详情', 'btn', () => openKbViewForm(base)),
     );
+    actions.appendChild(actionGroup);
     tr.appendChild(actions);
     return tr;
   }
@@ -224,9 +227,6 @@
 
     dialog.appendChild(form);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeKbViewForm();
-    });
     document.body.appendChild(backdrop);
   }
 
@@ -236,6 +236,7 @@
     let input;
     if (options && options.type === 'select') {
       input = document.createElement('select');
+      input.className = 'select-control';
       (options.items || []).forEach((item) => {
         const option = document.createElement('option');
         option.value = item.value;
@@ -263,6 +264,7 @@
 
   function checkbox(form, name, labelText, checked) {
     const label = document.createElement('label');
+    label.className = 'providers-form__checkbox';
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.name = name;

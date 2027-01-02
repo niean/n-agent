@@ -206,6 +206,7 @@
     row.appendChild(lastCell);
 
     const actionCell = document.createElement('td');
+    actionCell.className = 'row-actions-cell';
     const actions = document.createElement('div');
     actions.className = 'row-actions';
     actions.appendChild(button(task.status === 'paused' || task.enabled === false ? '启用' : '停用', 'btn', () => toggleTask(task)));
@@ -521,6 +522,7 @@
     const label = document.createElement('label');
     appendText(label, 'span', labelText);
     const input = document.createElement('select');
+    input.className = 'select-control';
     options.forEach(([optionValue, optionLabel]) => {
       const option = document.createElement('option');
       option.value = optionValue;

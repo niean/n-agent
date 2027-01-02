@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from datetime import datetime
 from typing import Any
 
@@ -15,6 +17,8 @@ from app.application.platform_service import (
     PlatformView,
 )
 from app.domain.gateway import GatewayConversation
+
+logger = logging.getLogger(__name__)
 
 
 def create_platforms_router(platform_service: PlatformService) -> APIRouter:
@@ -60,7 +64,8 @@ def _platform_error_response(exc: Exception) -> JSONResponse:
         return JSONResponse(status_code=422, content={"error": {"code": "platform_invalid", "message": str(exc)}})
     if isinstance(exc, PlatformNotFoundError):
         return JSONResponse(status_code=404, content={"error": {"code": "platform_not_found", "message": str(exc)}})
-    return JSONResponse(status_code=500, content={"error": {"code": "platform_error", "message": str(exc)}})
+    logger.exception("platform request failed")
+    return JSONResponse(status_code=500, content={"error": {"code": "platform_error", "message": "platform operation failed"}})
 
 
 def _detail_to_dict(detail: PlatformDetail) -> dict[str, Any]:

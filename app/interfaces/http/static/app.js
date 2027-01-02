@@ -132,7 +132,7 @@
     try {
       container.replaceChildren();
       const div = document.createElement('div');
-      div.className = 'module-error';
+      div.className = 'error-state';
       div.textContent = '模块加载失败: ' + (error && error.message ? error.message : String(error));
       container.appendChild(div);
     } catch (_) { /* ignore render errors */ }

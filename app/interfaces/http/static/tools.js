@@ -17,6 +17,26 @@
     return 'warning';
   }
 
+  function formatTime(value) {
+    if (!value) return '-';
+    const d = new Date(value);
+    if (isNaN(d.getTime())) return String(value);
+    // East-8 (Asia/Shanghai) regardless of browser timezone, same as host.js
+    const tz = new Date(d.getTime() + 8 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${tz.getUTCFullYear()}-${pad(tz.getUTCMonth() + 1)}-${pad(tz.getUTCDate())} ${pad(tz.getUTCHours())}:${pad(tz.getUTCMinutes())}:${pad(tz.getUTCSeconds())}`;
+  }
+
+  function modalCloseButton(onClose) {
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'modal-close';
+    close.textContent = '×';
+    close.setAttribute('aria-label', '关闭');
+    close.addEventListener('click', onClose);
+    return close;
+  }
+
   function closeSchemaModal() {
     const existing = ui.byId('tools-schema-modal');
     if (existing) existing.remove();
@@ -56,9 +76,6 @@
     content.append(header, pre);
     dialog.appendChild(content);
     backdrop.appendChild(dialog);
-    backdrop.addEventListener('click', (event) => {
-      if (event.target === backdrop) closeSchemaModal();
-    });
     document.body.appendChild(backdrop);
     close.focus();
   }
@@ -185,8 +202,9 @@
       err.textContent = site.last_probe_error;
       status.appendChild(err);
     }
-    const probed = document.createElement('td'); probed.textContent = site.last_probed_at || '-';
+    const probed = document.createElement('td'); probed.textContent = formatTime(site.last_probed_at);
     const actions = document.createElement('td');
+    actions.className = 'row-actions-cell';
     const group = document.createElement('div');
     group.className = 'row-actions';
     const edit = actionButton('编辑', () => openSiteModal(site));
@@ -259,6 +277,7 @@
     const transport = document.createElement('label');
     transport.textContent = '传输类型';
     const select = document.createElement('select');
+    select.className = 'select-control';
     ['streamable_http', 'sse', 'stdio'].forEach((value) => {
       const option = document.createElement('option');
       option.value = value;
@@ -268,6 +287,7 @@
     });
     transport.appendChild(select);
     const enabled = document.createElement('label');
+    enabled.className = 'providers-form__checkbox';
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
     checkbox.checked = site ? site.enabled : true;
@@ -363,7 +383,7 @@
     header.className = 'modal-header';
     const title = document.createElement('h4');
     title.textContent = '探测到的 MCP 工具';
-    header.append(title, actionButton('×', closeSchemaModal));
+    header.append(title, modalCloseButton(closeSchemaModal));
     content.appendChild(header);
     if (!tools.length) ui.renderEmpty(content, '未探测到工具');
     tools.forEach((tool) => {
@@ -394,7 +414,7 @@
     header.className = 'modal-header';
     const title = document.createElement('h4');
     title.textContent = `${site.name} 工具`;
-    header.append(title, actionButton('×', closeSchemaModal));
+    header.append(title, modalCloseButton(closeSchemaModal));
     content.appendChild(header);
     if (!tools.length) ui.renderEmpty(content, '暂无工具');
     tools.forEach((tool) => {
@@ -403,6 +423,7 @@
       const name = document.createElement('strong'); name.textContent = tool.local_name;
       const remote = document.createElement('span'); remote.textContent = tool.remote_name;
       const enabled = document.createElement('label');
+      enabled.className = 'providers-form__checkbox';
       const toggle = document.createElement('input');
       toggle.type = 'checkbox';
       toggle.checked = tool.enabled;

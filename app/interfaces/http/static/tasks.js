@@ -183,7 +183,7 @@
     } catch (e) {
       if (state.view === 'list') {
         const root = document.getElementById('tasks-board');
-        if (root) { const msg = el('div', 'tasks-error'); msg.textContent = '加载看板失败：' + (e && e.message ? e.message : e); root.appendChild(msg); }
+        if (root) { const msg = el('div', 'error-state'); msg.textContent = '加载看板失败：' + (e && e.message ? e.message : e); root.appendChild(msg); }
       }
     }
     // Open task detail when navigated to /tasks/{id} (e.g. from an artifact's
@@ -248,9 +248,7 @@
   // the completed swimlanes to avoid clobbering in-flight work.
   async function removeTask(id) {
     try {
-      const confirmed = modal.confirm
-        ? await modal.confirm('确认删除任务 ' + id + '？删除后无法恢复。')
-        : window.confirm('确认删除任务 ' + id + '？删除后无法恢复。');
+      const confirmed = await modal.confirm('确认删除任务 ' + id + '？删除后无法恢复。');
       if (!confirmed) return;
       await api.task.remove(id);
       backToList();
@@ -293,7 +291,7 @@
   }
 
   function checkbox(form, name, labelText, checked) {
-    const label = el('label', '');
+    const label = el('label', 'providers-form__checkbox');
     const input = el('input', '');
     input.type = 'checkbox';
     input.name = name;
@@ -546,7 +544,7 @@
       return;
     }
     if (error) {
-      const err = el('div', 'tasks-error');
+      const err = el('div', 'error-state');
       err.textContent = '加载详情失败：' + (error && error.message ? error.message : error);
       page.appendChild(err);
       root.appendChild(page);
@@ -685,7 +683,7 @@
       noteLabel.textContent = '审批意见/指示/拒绝理由（可选）';
       const noteInput = el('textarea', '');
       noteInput.id = 'tasks-approval-note';
-      noteInput.maxLength = 2000;
+      // TaskService counts Unicode code points using the current task configuration.
       noteLabel.appendChild(noteInput);
       body.appendChild(noteLabel);
 
